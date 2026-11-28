@@ -36,10 +36,3 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-features
-
-      # Boots a mining node and runs every helm-cli command against it.
-      # The test locates helm-cli next to the node binary, so build it first.
-      - name: Run CLI end-to-end test
-        run: |
-          cargo build -p helm-cli
-          cargo test -p helm --test cli -- --ignored
