@@ -75,6 +75,12 @@ fn parse_hex_hash<const N: usize>(s: &str) -> Result<[u8; N], RpcError> {
     const_hex::decode_to_array(s).map_err(|e| RpcError::BadRequest(e.to_string()))
 }
 
+/// Number of confirmations for a transaction.
+///
+/// The block that contains the transaction counts as the first confirmation,
+/// so a transaction in the tip block reports `1`. The endpoint reports `0` only
+/// when the transaction is not in a known block; use
+/// `/transactions/{tx_hash}/block` to fetch the containing block.
 async fn get_confirmations(
     State(client): State<RpcClient>,
     Path(tx_hash_hex): Path<String>,

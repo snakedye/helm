@@ -2,7 +2,7 @@ mod api;
 mod indexer;
 
 use helm_core::{
-    Block, MAX_BLOCK_SIZE, Output, SecretKey, Transaction, Version, VirtualSize, commitment,
+    Block, MAX_BLOCK_SIZE, Output, SecretKey, Transaction, Version, VirtualSize,
     ledger::{Indexer, Query},
     miner,
 };
@@ -29,14 +29,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let public_key = config.public_key();
 
     // Create a ledger
+    // Index every output, not just the node's own wallet. Address queries are how
+    // wallets find their UTXOs and how `multisig::prepare` finds policy outputs;
+    // restricting the index to the node's key makes both invisible to clients.
     let mut indexer = config
         .index_db_path()
         .map(RedbIndexer::from)
         .unwrap_or_default()
-        .with_scanner(move |output| {
-            let commitment = commitment(&public_key, Some(output.data().as_slice()));
-            commitment.eq(output.address()) && output.version() == Version::ONE
-        });
+        .with_scanner(|_| true);
 
     // Store the public key in the recovery table
     indexer.store("public_key", public_key)?;

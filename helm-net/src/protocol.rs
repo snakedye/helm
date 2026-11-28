@@ -292,7 +292,11 @@ pub enum RpcRequest {
     /// Return basic network info (tip hash, height, available supply).
     GetNetworkInfo,
 
-    /// Return confirmations for a given transaction hash.
+    /// Return the number of confirmations for a given transaction hash.
+    ///
+    /// The block containing the transaction counts as the first confirmation,
+    /// so a transaction in the tip block has one confirmation. The response is
+    /// `0` only when the transaction is not in a known block.
     GetConfirmations { tx_hash: TransactionHash },
 
     /// Query UTXOs matching `Query`.
@@ -333,7 +337,8 @@ pub enum RpcResponse {
     /// Detailed network information.
     NetworkInfo(NodeInfo),
 
-    /// The number of confirmations for a given transaction hash.
+    /// The number of confirmations for a given transaction hash, counting the
+    /// containing block, or `0` when the transaction is not in a known block.
     Confirmations(u64),
 
     /// A list of matched UTXOs.

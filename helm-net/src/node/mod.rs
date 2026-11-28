@@ -75,7 +75,12 @@ impl RpcClient {
         }
     }
 
-    /// Return confirmations for a given transaction hash.
+    /// Return the number of confirmations for a given transaction hash.
+    ///
+    /// Confirmations count blocks on the canonical chain from the block that
+    /// contains the transaction through the tip, inclusive, so a transaction in
+    /// the tip block has one confirmation. The result is `0` only when the
+    /// transaction is not in a known block.
     pub async fn get_confirmations(&self, tx_hash: TransactionHash) -> Result<u64, RpcError> {
         match self
             .request(RpcRequest::GetConfirmations { tx_hash })
@@ -858,7 +863,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let confirmations = match (tip_metadata, tx_block_hash) {
                     (Some(tip), Some(block_hash)) => {
                         let block_metadata = idxer.get_block_metadata(&block_hash).unwrap();
-                        tip.height.saturating_sub(block_metadata.height) as u64
+                        tip.height.saturating_sub(block_metadata.height) as u64 + 1
                     }
                     _ => 0u64,
                 };
