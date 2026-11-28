@@ -317,8 +317,23 @@ pub fn create(
     let signing_key = keypair(secret_key);
     let public_key = signing_key.verifying_key().to_bytes();
     let funder_address = commitment(&public_key, Some(DATA.as_slice()));
-
     let fetched = indexer.query_outputs(&Query::Addresses(vec![funder_address]));
+
+    create_from_outputs(fetched, policy, amount, secret_key)
+}
+
+/// Builds and signs a funding transaction from previously fetched outputs.
+///
+/// This lets wallets sign locally after querying a node without exposing their
+/// secret key to the node. Only version 1 outputs are selected as funding.
+pub fn create_from_outputs(
+    fetched: Vec<OutputEntry>,
+    policy: &MultisigPolicy,
+    amount: u64,
+    secret_key: &SecretKey,
+) -> Result<(SpendPlan, Transaction), MultisigError> {
+    let signing_key = keypair(secret_key);
+    let public_key = signing_key.verifying_key().to_bytes();
     let funding: Vec<OutputEntry> = fetched
         .into_iter()
         .filter(|entry| entry.output.version() == Version::ONE)

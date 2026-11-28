@@ -123,28 +123,7 @@ pub struct MultisigSignature {
     pub signature: Signature,
 }
 
-/// Request to fund an m-of-n multisig policy output.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultisigCreateRequest {
-    /// Number of signatures required.
-    pub threshold: u8,
-    #[serde(
-        serialize_with = "serialize_hashes_to_hex",
-        deserialize_with = "deserialize_hashes_from_hex"
-    )]
-    /// Public keys taking part in the policy.
-    pub keys: Vec<PublicKey>,
-    /// Amount to lock in the policy output.
-    pub amount: u64,
-    #[serde(
-        serialize_with = "serialize_to_hex",
-        deserialize_with = "deserialize_arr"
-    )]
-    /// Secret key funding the transaction.
-    pub secret_key: SecretKey,
-}
-
-/// Policy, inputs, and outputs shared by multisig signing and aggregation.
+/// Policy, inputs, and outputs shared by multisig planning and aggregation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultisigSpend {
     /// Number of signatures required.
@@ -166,20 +145,6 @@ pub struct MultisigSpend {
     #[serde(default)]
     /// Optional inputs to pin. When empty the node selects every policy UTXO.
     pub inputs: Vec<OutputId>,
-}
-
-/// Request to sign a multisig spend with one policy key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultisigSignRequest {
-    /// The transaction to sign.
-    #[serde(flatten)]
-    pub spend: MultisigSpend,
-    #[serde(
-        serialize_with = "serialize_to_hex",
-        deserialize_with = "deserialize_arr"
-    )]
-    /// Secret key of one signer in the policy.
-    pub secret_key: SecretKey,
 }
 
 /// Request to aggregate signatures into a multisig spend.
@@ -252,28 +217,6 @@ impl From<helm_core::multisig::SpendPlan> for MultisigPlan {
     fn from(plan: helm_core::multisig::SpendPlan) -> Self {
         Self::new(&plan.policy, plan.inputs, plan.outputs, plan.sighash)
     }
-}
-
-/// One signer's authorization for a multisig spend.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultisigSignedSpend {
-    /// The exact transaction plan that was signed.
-    pub plan: MultisigPlan,
-    /// The indexed signature to pass to the aggregation step.
-    pub signature: MultisigSignature,
-}
-
-/// A broadcast multisig transaction together with its plan.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultisigReceipt {
-    /// The transaction plan.
-    pub plan: MultisigPlan,
-    #[serde(
-        serialize_with = "serialize_to_hex",
-        deserialize_with = "deserialize_arr"
-    )]
-    /// Hash of the broadcast transaction.
-    pub transaction_hash: TransactionHash,
 }
 
 fn serialize_opt_hex<S>(value: &Option<Hash>, serializer: S) -> Result<S::Ok, S::Error>
@@ -371,11 +314,8 @@ pub enum RpcRequest {
     /// Fetch the transactions in the mempool.
     GetMempool,
 
-    /// Fund an m-of-n multisig policy output and broadcast the transaction.
-    CreateMultisig { request: MultisigCreateRequest },
-
-    /// Build and sign a multisig spend with one policy key.
-    SignMultisig { request: MultisigSignRequest },
+    /// Build an unsigned multisig spend plan for local signing.
+    PlanMultisig { request: MultisigSpend },
 
     /// Aggregate independently created signatures into a multisig spend.
     SpendMultisig { request: MultisigSpendRequest },
@@ -411,11 +351,8 @@ pub enum RpcResponse {
     /// The summary of a block.
     BlockSummary(BlockSummary),
 
-    /// A multisig spend signed by one policy key.
-    MultisigSignedSpend(MultisigSignedSpend),
-
-    /// A broadcast multisig transaction and its plan.
-    MultisigReceipt(MultisigReceipt),
+    /// An unsigned multisig spend plan.
+    MultisigPlan(MultisigPlan),
 }
 
 /// Error returned by a request made with [`crate::RpcClient`].
@@ -486,18 +423,12 @@ mod tests {
         assert_eq!(decoded.signatures[0].signature, [6u8; 64]);
         assert_eq!(decoded.expected_sighash, Some([7u8; 32]));
 
-        let request = MultisigSignRequest {
-            spend: details,
-            secret_key: [8u8; 32],
-        };
-        let value = serde_json::to_value(&request).unwrap();
-        assert!(value.get("spend").is_none());
-        assert_eq!(value["secret_key"], const_hex::encode([8u8; 32]));
+        let value = serde_json::to_value(&details).unwrap();
+        assert!(value.get("secret_key").is_none());
         assert_eq!(value["keys"][0], const_hex::encode([1u8; 32]));
 
-        let decoded: MultisigSignRequest = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.secret_key, [8u8; 32]);
-        assert_eq!(decoded.spend.amount, 40);
+        let decoded: MultisigSpend = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.amount, 40);
     }
 
     #[test]

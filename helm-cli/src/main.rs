@@ -3,6 +3,7 @@ use const_hex as hex;
 use helm_core::{
     Hash, Input, Output, Transaction, TransactionHash, commitment, keypair,
     ledger::{OutputEntry, Query},
+    multisig::{MultisigPolicy, SpendPlan},
     sighash,
 };
 use serde::Deserialize;
@@ -322,10 +323,12 @@ struct MultisigSignedSpend {
     signature: MultisigSignature,
 }
 
-#[derive(Deserialize)]
-struct MultisigReceipt {
-    plan: MultisigPlan,
-    transaction_hash: String,
+fn multisig_policy(threshold: u8, key_hexes: &[String]) -> MultisigPolicy {
+    let keys = key_hexes
+        .iter()
+        .map(|key| hex::decode_to_array(key).expect("Invalid hex for multisig public key"))
+        .collect();
+    MultisigPolicy::new(threshold, keys).expect("Invalid multisig policy")
 }
 
 fn print_plan(plan: &MultisigPlan) {
@@ -379,23 +382,33 @@ fn cmd_multisig_create(
 ) {
     let base = base_url(peer);
     let client = build_client();
-    let body = serde_json::json!({
-        "threshold": threshold,
-        "keys": key_hexes,
-        "amount": amount,
-        "secret_key": secret_key_hex,
-    });
-    let receipt: MultisigReceipt = post_json(
-        &client,
-        format!("{base}/multisig/create"),
-        &body,
-        "create multisig transaction",
-    );
+    let secret_key: [u8; 32] =
+        hex::decode_to_array(secret_key_hex).expect("Invalid hex for secret key");
+    let signing_key = keypair(&secret_key);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let policy = multisig_policy(threshold, key_hexes);
 
-    print_plan(&receipt.plan);
+    let data = [0u8; 32];
+    let funder_address = commitment(&public_key, Some(data.as_slice()));
+    let query = Query::Addresses(vec![funder_address]);
+    let funding = fetch_outputs(&client, &base, &query);
+    let (plan, tx) =
+        helm_core::multisig::create_from_outputs(funding, &policy, amount, &secret_key)
+            .expect("Failed to build multisig funding transaction");
+    let plan = MultisigPlan {
+        threshold: plan.policy.threshold(),
+        keys: plan.policy.keys().iter().map(hex::encode).collect(),
+        address: hex::encode(plan.policy.script_output(0).address()),
+        inputs: plan.inputs,
+        outputs: plan.outputs,
+        sighash: hex::encode(plan.sighash),
+    };
+
+    let transaction_hash = broadcast_transaction(&client, &base, &tx);
+    print_plan(&plan);
     print_section("Broadcast Status");
     print_entry("Status", "✓ Success");
-    print_entry("Transaction Hash", &receipt.transaction_hash);
+    print_entry("Transaction Hash", &hex::encode(transaction_hash));
     print_end_section();
 }
 
@@ -446,14 +459,39 @@ fn multisig_spend_body(args: &MultisigSpendArgs) -> serde_json::Value {
 fn cmd_multisig_sign(peer: &str, args: &MultisigSpendArgs, secret_key: &str) {
     let base = base_url(peer);
     let client = build_client();
-    let mut body = multisig_spend_body(args);
-    body["secret_key"] = serde_json::Value::String(secret_key.to_string());
-    let signed: MultisigSignedSpend = post_json(
+    let body = multisig_spend_body(args);
+    let plan: MultisigPlan = post_json(
         &client,
-        format!("{base}/multisig/sign"),
+        format!("{base}/multisig/plan"),
         &body,
-        "sign multisig spend",
+        "build multisig spend plan",
     );
+
+    let digest = sighash(
+        plan.inputs.iter().map(|entry| &entry.id),
+        plan.outputs.iter(),
+    );
+    if plan.sighash.trim_start_matches("0x") != hex::encode(digest) {
+        panic!("Node returned a multisig plan with an invalid sighash");
+    }
+    let policy = multisig_policy(args.threshold, &args.keys);
+    let spend_plan = SpendPlan {
+        policy,
+        inputs: plan.inputs.clone(),
+        outputs: plan.outputs.clone(),
+        sighash: digest,
+    };
+    let secret_key: [u8; 32] =
+        hex::decode_to_array(secret_key).expect("Invalid hex for secret key");
+    let (index, signature) =
+        helm_core::multisig::sign(&spend_plan, &secret_key).expect("Failed to sign multisig spend");
+    let signed = MultisigSignedSpend {
+        plan,
+        signature: MultisigSignature {
+            index,
+            signature: hex::encode(signature),
+        },
+    };
 
     print_plan(&signed.plan);
     print_section("Signature");

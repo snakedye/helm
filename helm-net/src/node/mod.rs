@@ -159,24 +159,10 @@ impl RpcClient {
         }
     }
 
-    /// Build, sign, and broadcast a transaction funding a multisig policy.
-    pub async fn create_multisig(
-        &self,
-        request: MultisigCreateRequest,
-    ) -> Result<MultisigReceipt, RpcError> {
-        match self.request(RpcRequest::CreateMultisig { request }).await? {
-            RpcResponse::MultisigReceipt(receipt) => Ok(receipt),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
-        }
-    }
-
-    /// Build a multisig spend and sign it with one policy key.
-    pub async fn sign_multisig(
-        &self,
-        request: MultisigSignRequest,
-    ) -> Result<MultisigSignedSpend, RpcError> {
-        match self.request(RpcRequest::SignMultisig { request }).await? {
-            RpcResponse::MultisigSignedSpend(signed) => Ok(signed),
+    /// Build an unsigned multisig spend plan for local signing.
+    pub async fn plan_multisig(&self, request: MultisigSpend) -> Result<MultisigPlan, RpcError> {
+        match self.request(RpcRequest::PlanMultisig { request }).await? {
+            RpcResponse::MultisigPlan(plan) => Ok(plan),
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
@@ -197,34 +183,19 @@ fn multisig_policy(threshold: u8, keys: &[PublicKey]) -> Result<MultisigPolicy, 
     MultisigPolicy::new(threshold, keys.to_vec())
 }
 
-fn create_multisig(
+fn plan_multisig(
     indexer: &impl Indexer,
-    request: &MultisigCreateRequest,
-) -> Result<(MultisigPlan, Transaction), MultisigError> {
+    request: &MultisigSpend,
+) -> Result<MultisigPlan, MultisigError> {
     let policy = multisig_policy(request.threshold, &request.keys)?;
-    let (plan, transaction) =
-        helm_core::multisig::create(indexer, &policy, request.amount, &request.secret_key)?;
-    Ok((plan.into(), transaction))
-}
-
-fn sign_multisig(
-    indexer: &impl Indexer,
-    request: &MultisigSignRequest,
-) -> Result<MultisigSignedSpend, MultisigError> {
-    let policy = multisig_policy(request.spend.threshold, &request.spend.keys)?;
     let plan = helm_core::multisig::prepare(
         indexer,
         &policy,
-        request.spend.amount,
-        &request.spend.recipient,
-        &request.spend.inputs,
+        request.amount,
+        &request.recipient,
+        &request.inputs,
     )?;
-    let (index, signature) = helm_core::multisig::sign(&plan, &request.secret_key)?;
-
-    Ok(MultisigSignedSpend {
-        plan: plan.into(),
-        signature: MultisigSignature { index, signature },
-    })
+    Ok(plan.into())
 }
 
 fn build_multisig_spend(
@@ -964,23 +935,11 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let transaction_hash = self.broadcast_transaction(tx, swarm, &topic).await?;
                 Ok(RpcResponse::TransactionHash(transaction_hash))
             }
-            RpcRequest::CreateMultisig { request } => {
-                debug!("rpc_create_multisig");
-                let (plan, tx) = {
-                    let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                    create_multisig(&*idxer, &request).map_err(multisig_error)?
-                };
-                let transaction_hash = self.broadcast_transaction(tx, swarm, &topic).await?;
-                Ok(RpcResponse::MultisigReceipt(MultisigReceipt {
-                    plan,
-                    transaction_hash,
-                }))
-            }
-            RpcRequest::SignMultisig { request } => {
-                debug!("rpc_sign_multisig");
+            RpcRequest::PlanMultisig { request } => {
+                debug!("rpc_plan_multisig");
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                let signed = sign_multisig(&*idxer, &request).map_err(multisig_error)?;
-                Ok(RpcResponse::MultisigSignedSpend(signed))
+                let plan = plan_multisig(&*idxer, &request).map_err(multisig_error)?;
+                Ok(RpcResponse::MultisigPlan(plan))
             }
             RpcRequest::SpendMultisig { request } => {
                 debug!("rpc_spend_multisig");
