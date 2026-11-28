@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 mod block;
 pub mod ledger;
 pub mod miner;
+mod multisig;
 mod transaction;
 pub mod vm;
 
 pub use block::*;
 use const_hex as hex;
+pub use multisig::*;
 pub use transaction::*;
 
 pub use ed25519_dalek::Signer;
@@ -139,7 +141,11 @@ pub fn serialize_hashes_to_hex<S>(hashes: &[Hash], serializer: S) -> Result<S::O
 where
     S: serde::Serializer,
 {
-    hashes.iter().map(hex::encode).collect::<Vec<_>>().serialize(serializer)
+    hashes
+        .iter()
+        .map(hex::encode)
+        .collect::<Vec<_>>()
+        .serialize(serializer)
 }
 
 /// Deserialize a hexadecimal string into a fixed-size array.

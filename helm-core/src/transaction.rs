@@ -28,7 +28,7 @@ use std::fmt;
 pub type TransactionHash = Hash;
 
 /// Maximum allowed size for witness data in bytes.
-const MAX_WITNESS_SIZE: usize = 1024;
+pub(crate) const MAX_WITNESS_SIZE: usize = 1024;
 
 /// Maximum allowed number of inputs or outputs in a transaction.
 const MAX_ALLOWED: usize = 256;
@@ -398,6 +398,21 @@ impl Output {
         }
     }
 
+    /// Creates a new V2 output with an explicit script and commitment.
+    ///
+    /// Use this when the spending condition defines its own commitment rather
+    /// than `H(public_key || script)`. The caller is responsible for ensuring
+    /// that the script enforces the commitment. `MultisigPolicy` uses this to
+    /// bind the complete public key list to a multisig Script Output.
+    pub(crate) fn new_v2_with_commitment(amount: u64, script: &Hash, commitment: &Hash) -> Self {
+        Self {
+            version: Version::TWO,
+            amount,
+            data: *script,
+            commitment: *commitment,
+        }
+    }
+
     /// Creates a new THREE output (SegWit style).
     ///
     /// # Arguments
@@ -626,10 +641,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        Hash,
+        Hash, MultisigPolicy, PublicKey, Signature,
         block::{Block, BlockError},
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
-        vm::{p2pkh, p2wsh},
+        vm::{
+            op::r#const::{OP_CHECKMULTISIGVERIFY, OP_SIGHASH_ALL},
+            p2pkh, p2wsh,
+        },
     };
     use blake2::Blake2s256;
     use ed25519_dalek::Signer;
@@ -1168,5 +1186,507 @@ mod tests {
             Err(TransactionError::Execution { .. }) => {}
             other => panic!("Expected Execution error, got: {:?}", other),
         }
+    }
+
+    // ---- Multisig (issue #47) ----
+
+    fn ms_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn ms_pk(seed: u8) -> PublicKey {
+        ms_key(seed).verifying_key().to_bytes()
+    }
+
+    fn ms_policy(threshold: u8, seeds: &[u8]) -> MultisigPolicy {
+        MultisigPolicy::new(threshold, seeds.iter().copied().map(ms_pk).collect()).unwrap()
+    }
+
+    fn ms_outputs(amount: u64) -> Vec<Output> {
+        vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])]
+    }
+
+    fn ms_witness(
+        policy: &MultisigPolicy,
+        utxo_id: OutputId,
+        outputs: &[Output],
+        signers: &[(u8, &SigningKey)],
+    ) -> Vec<u8> {
+        let digest = sighash(&[utxo_id], outputs);
+        let signatures: Vec<(u8, Signature)> = signers
+            .iter()
+            .map(|(index, key)| (*index, key.sign(&digest).to_bytes()))
+            .collect();
+        policy.witness(&signatures).unwrap()
+    }
+
+    fn ms_spend(
+        policy: &MultisigPolicy,
+        utxo_id: OutputId,
+        outputs: &[Output],
+        signers: &[(u8, &SigningKey)],
+    ) -> Transaction {
+        let witness = ms_witness(policy, utxo_id, outputs, signers);
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .with_public_key(policy.keys()[0])
+            .with_witness(witness)
+            .build()
+            .unwrap();
+        Transaction::new(vec![input], outputs.to_vec())
+    }
+
+    #[test]
+    fn test_multisig_1_of_1_valid() {
+        let policy = ms_policy(1, &[11]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let key = ms_key(11);
+        let outputs = ms_outputs(amount);
+        let tx = ms_spend(&policy, utxo_id, &outputs, &[(1, &key)]);
+
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+    }
+
+    fn ms_ordered_keys(seeds: &[u8]) -> Vec<SigningKey> {
+        let mut keys: Vec<SigningKey> = seeds.iter().copied().map(ms_key).collect();
+        keys.sort_by_key(|key| key.verifying_key().to_bytes());
+        keys
+    }
+
+    fn ms_assemble_witness(keys_after_first: &[PublicKey], entries: &[(u8, Signature)]) -> Vec<u8> {
+        let mut witness = Vec::new();
+        for key in keys_after_first {
+            witness.extend_from_slice(key);
+        }
+        for (index, signature) in entries {
+            witness.push(*index);
+            witness.extend_from_slice(signature);
+        }
+        witness
+    }
+
+    fn ms_spend_with_witness(
+        policy: &MultisigPolicy,
+        utxo_id: OutputId,
+        outputs: &[Output],
+        witness: Vec<u8>,
+        signature: Signature,
+    ) -> Transaction {
+        let mut input = Input::builder()
+            .with_output_id(utxo_id)
+            .with_public_key(policy.keys()[0])
+            .with_witness(witness)
+            .build()
+            .unwrap();
+        input.signature = signature;
+        Transaction::new(vec![input], outputs.to_vec())
+    }
+
+    fn ms_script_output(amount: u64, script: &[u8]) -> Output {
+        let mut data = [0u8; 32];
+        data[..script.len()].copy_from_slice(script);
+        Output {
+            version: Version::TWO,
+            amount,
+            data,
+            commitment: [0u8; 32],
+        }
+    }
+
+    fn ms_assert_rejected(result: Result<(), TransactionError>) {
+        match result {
+            Err(TransactionError::Execution { .. }) => {}
+            other => panic!("Expected Execution error, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_multisig_2_of_3_non_adjacent_keys_valid() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let tx = ms_spend(&policy, utxo_id, &outputs, &[(1, &keys[0]), (3, &keys[2])]);
+
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+    }
+
+    #[test]
+    fn test_multisig_2_of_3_other_pair_valid() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let tx = ms_spend(&policy, utxo_id, &outputs, &[(2, &keys[1]), (3, &keys[2])]);
+
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+    }
+
+    #[test]
+    fn test_multisig_3_of_3_valid() {
+        let policy = ms_policy(3, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let tx = ms_spend(
+            &policy,
+            utxo_id,
+            &outputs,
+            &[(1, &keys[0]), (2, &keys[1]), (3, &keys[2])],
+        );
+
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+    }
+
+    #[test]
+    fn test_multisig_large_threshold_valid() {
+        let seeds: Vec<u8> = (1..=12u8).collect();
+        let policy = ms_policy(10, &seeds);
+        let keys = ms_ordered_keys(&seeds);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let signers: Vec<(u8, &SigningKey)> = keys
+            .iter()
+            .take(10)
+            .enumerate()
+            .map(|(i, key)| ((i + 1) as u8, key))
+            .collect();
+        let tx = ms_spend(&policy, utxo_id, &outputs, &signers);
+
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+    }
+
+    #[test]
+    fn test_multisig_unused_input_signature_is_ignored() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let mut tx = ms_spend(&policy, utxo_id, &outputs, &[(1, &keys[0]), (2, &keys[1])]);
+
+        assert_eq!(tx.inputs[0].signature, [0u8; 64]);
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+
+        tx.inputs[0].signature = [0xAB; 64];
+        assert!(matches!(tx.verify(&indexer), Ok(())));
+    }
+
+    fn ms_reject_witness(
+        policy: &MultisigPolicy,
+        witness: Vec<u8>,
+        outputs: &[Output],
+        indexer: &MockIndexer,
+        utxo_id: OutputId,
+    ) {
+        let tx = ms_spend_with_witness(policy, utxo_id, outputs, witness, [0u8; 64]);
+        ms_assert_rejected(tx.verify(indexer));
+    }
+
+    #[test]
+    fn test_multisig_fewer_than_threshold_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        let witness = ms_assemble_witness(
+            &policy.keys()[1..],
+            &[(1, keys[0].sign(&digest).to_bytes())],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_signature_attributed_to_wrong_index_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        // Key 2 signed, but the entry claims key index 1.
+        let witness = ms_assemble_witness(
+            &policy.keys()[1..],
+            &[
+                (1, keys[1].sign(&digest).to_bytes()),
+                (3, keys[2].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_duplicate_signature_index_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        let witness = ms_assemble_witness(
+            &policy.keys()[1..],
+            &[
+                (1, keys[0].sign(&digest).to_bytes()),
+                (1, keys[1].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_descending_signature_indexes_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        let witness = ms_assemble_witness(
+            &policy.keys()[1..],
+            &[
+                (3, keys[2].sign(&digest).to_bytes()),
+                (1, keys[0].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_out_of_range_signature_index_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        let witness = ms_assemble_witness(
+            &policy.keys()[1..],
+            &[
+                (1, keys[0].sign(&digest).to_bytes()),
+                (4, keys[1].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_duplicate_witness_key_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        let witness = ms_assemble_witness(
+            &[policy.keys()[1], policy.keys()[1]],
+            &[
+                (1, keys[0].sign(&digest).to_bytes()),
+                (2, keys[1].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_unsorted_witness_keys_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        let witness = ms_assemble_witness(
+            &[policy.keys()[2], policy.keys()[1]],
+            &[
+                (1, keys[0].sign(&digest).to_bytes()),
+                (2, keys[1].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_mismatched_commitment_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut output = policy.output(amount);
+        output.commitment = [0xAA; 32];
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, output);
+
+        let outputs = ms_outputs(amount);
+        let tx = ms_spend(&policy, utxo_id, &outputs, &[(1, &keys[0]), (2, &keys[1])]);
+
+        ms_assert_rejected(tx.verify(&indexer));
+    }
+
+    #[test]
+    fn test_multisig_truncated_witness_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let mut witness = ms_witness(&policy, utxo_id, &outputs, &[(1, &keys[0]), (2, &keys[1])]);
+        witness.pop();
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_trailing_witness_bytes_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let mut witness = ms_witness(&policy, utxo_id, &outputs, &[(1, &keys[0]), (2, &keys[1])]);
+        witness.push(0);
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    #[test]
+    fn test_multisig_wrong_sighash_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let mut tx = ms_spend(&policy, utxo_id, &outputs, &[(1, &keys[0]), (2, &keys[1])]);
+        // Change the outputs after signing so the sighash no longer matches.
+        tx.outputs = vec![Output::new_v1(amount, &[1u8; 32], &[2u8; 32])];
+
+        ms_assert_rejected(tx.verify(&indexer));
+    }
+
+    #[test]
+    fn test_multisig_signature_from_other_key_rejected() {
+        let policy = ms_policy(2, &[1, 2, 3]);
+        let keys = ms_ordered_keys(&[1, 2, 3]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, policy.output(amount));
+
+        let outputs = ms_outputs(amount);
+        let digest = sighash(&[utxo_id], &outputs);
+        // Slot 2 holds key 3's otherwise-valid signature.
+        let witness = ms_assemble_witness(
+            &policy.keys()[1..],
+            &[
+                (1, keys[0].sign(&digest).to_bytes()),
+                (2, keys[2].sign(&digest).to_bytes()),
+            ],
+        );
+
+        ms_reject_witness(&policy, witness, &outputs, &indexer, utxo_id);
+    }
+
+    fn ms_verify_script(script: &[u8]) {
+        let amount = 50;
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, ms_script_output(amount, script));
+
+        let outputs = ms_outputs(amount);
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .with_public_key([1u8; 32])
+            .build()
+            .unwrap();
+        let tx = Transaction::new(vec![input], outputs);
+
+        ms_assert_rejected(tx.verify(&indexer));
+    }
+
+    #[test]
+    fn test_multisig_zero_threshold_opcode_rejected() {
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 0, 3]);
+    }
+
+    #[test]
+    fn test_multisig_zero_key_count_opcode_rejected() {
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 1, 0]);
+    }
+
+    #[test]
+    fn test_multisig_threshold_above_key_count_opcode_rejected() {
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 3, 2]);
+    }
+
+    #[test]
+    fn test_multisig_oversized_declared_policy_rejected() {
+        // 1-of-31 needs 32 * 30 + 65 = 1,025 witness bytes, above the bound.
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 1, 31]);
+    }
+
+    #[test]
+    fn test_multisig_without_sighash_rejected() {
+        ms_verify_script(&[OP_CHECKMULTISIGVERIFY, 1, 1]);
     }
 }

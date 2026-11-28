@@ -11,9 +11,9 @@ use crate::vm::{
 };
 
 use super::op::{
-    OP_CHECKSIG, OP_CLONE, OP_ENDPRAGMA, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA, OP_PRAGMA,
-    OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_PK, OP_PUSH_SIG, OP_PUSH_U32, OP_SPLIT, OP_SWAP,
-    OP_VERIFY, OP_VERIFYSIG, Op,
+    OP_CHECKMULTISIGVERIFY, OP_CHECKSIG, OP_CLONE, OP_ENDPRAGMA, OP_OUT_AMT, OP_OUT_COMM,
+    OP_OUT_DATA, OP_PRAGMA, OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_PK, OP_PUSH_SIG, OP_PUSH_U32,
+    OP_SPLIT, OP_SWAP, OP_VERIFY, OP_VERIFYSIG, Op,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +101,15 @@ impl<'a> Iterator for Scanner<'a> {
             OP_SPLIT => match self.read_u8() {
                 Some(v) => Some(Op::Split(v).into()),
                 None => self.fail_eof(),
+            },
+            OP_CHECKMULTISIGVERIFY => match (self.read_u8(), self.read_u8()) {
+                (Some(m), Some(n)) => Some(Op::CheckMultisigVerify(m, n).into()),
+                // A truncated multisig instruction must never be treated as a
+                // successful end of script.
+                _ => {
+                    self.bytes = &[];
+                    Some(Op::Err.into())
+                }
             },
             OP_PUSH_BYTES => match self.read_u8() {
                 Some(n) => match self.read_exact(n as usize) {
@@ -344,5 +353,29 @@ mod tests {
         let mut s = Scanner::new(&bytes);
         assert_eq!(s.next(), None);
         assert_eq!(s.next(), None);
+    }
+
+    #[test]
+    fn scan_checkmultisigverify_immediates() {
+        let bytes = [OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 2, 3, OP_RETURN];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(
+            collected,
+            vec![Op::SighashAll, Op::CheckMultisigVerify(2, 3), Op::Return]
+        );
+    }
+
+    #[test]
+    fn truncated_checkmultisigverify_missing_n_fails_closed() {
+        let bytes = [OP_CHECKMULTISIGVERIFY, 2];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::Err]);
+    }
+
+    #[test]
+    fn truncated_checkmultisigverify_missing_m_and_n_fails_closed() {
+        let bytes = [OP_CHECKMULTISIGVERIFY];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::Err]);
     }
 }
