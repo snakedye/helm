@@ -862,10 +862,11 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let tx_block_hash = idxer.get_block_from_transaction(&tx_hash);
                 let confirmations = match (tip_metadata, tx_block_hash) {
                     (Some(tip), Some(block_hash)) => {
-                        let block_metadata = idxer.get_block_metadata(&block_hash).unwrap();
-                        tip.height.saturating_sub(block_metadata.height) as u64 + 1
+                        idxer.get_block_metadata(&block_hash).map_or(0, |block| {
+                            tip.height.saturating_sub(block.height) as u64 + 1
+                        })
                     }
-                    _ => 0u64,
+                    _ => 0,
                 };
                 Ok(RpcResponse::Confirmations(confirmations))
             }
