@@ -22,3 +22,6 @@ default = ["full"]
 protocol = ["serde", "const-hex", "ethnum"]
 full = ["libp2p", "tokio", "postcard", "tracing", "config", "protocol"]
 config = ["dotenv"]
+
+[dev-dependencies]
+serde_json = "1.0"

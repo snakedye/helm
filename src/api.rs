@@ -53,6 +53,9 @@ pub fn router(state: RpcClient) -> Router {
         .route("/outputs/search", post(search_outputs))
         .route("/blocks/{hash}", get(get_block))
         .route("/transactions", post(send_raw_tx))
+        .route("/multisig/create", post(create_multisig))
+        .route("/multisig/plan", post(plan_multisig_spend))
+        .route("/multisig/spend", post(spend_multisig))
         .with_state(state)
 }
 
@@ -117,4 +120,25 @@ async fn send_raw_tx(
     let body = Json(h);
     let resp = (StatusCode::CREATED, [(LOCATION, location.as_str())], body).into_response();
     Ok(resp)
+}
+
+async fn create_multisig(
+    State(client): State<RpcClient>,
+    Json(request): Json<protocol::MultisigCreateRequest>,
+) -> Result<Json<protocol::MultisigReceipt>, ApiError> {
+    Ok(Json(client.create_multisig(request).await?))
+}
+
+async fn plan_multisig_spend(
+    State(client): State<RpcClient>,
+    Json(request): Json<protocol::MultisigPlanRequest>,
+) -> Result<Json<protocol::MultisigPlan>, ApiError> {
+    Ok(Json(client.plan_multisig_spend(request).await?))
+}
+
+async fn spend_multisig(
+    State(client): State<RpcClient>,
+    Json(request): Json<protocol::MultisigSpendRequest>,
+) -> Result<Json<protocol::MultisigReceipt>, ApiError> {
+    Ok(Json(client.spend_multisig(request).await?))
 }

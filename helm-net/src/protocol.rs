@@ -110,6 +110,163 @@ pub struct MempoolEntry {
     pub fee: u64,
 }
 
+/// A signature entry for a multisig witness.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultisigSignature {
+    /// One-based index of the signing key in the sorted policy.
+    pub index: u8,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// The Ed25519 signature over the transaction sighash.
+    pub signature: Signature,
+}
+
+/// Request to fund an m-of-n multisig policy output.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultisigCreateRequest {
+    /// Number of signatures required.
+    pub threshold: u8,
+    #[serde(
+        serialize_with = "serialize_hashes_to_hex",
+        deserialize_with = "deserialize_hashes_from_hex"
+    )]
+    /// Public keys taking part in the policy.
+    pub keys: Vec<PublicKey>,
+    /// Amount to lock in the policy output.
+    pub amount: u64,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// Secret key funding the transaction.
+    pub secret_key: SecretKey,
+}
+
+/// Request to build a multisig spend plan without broadcasting it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultisigPlanRequest {
+    /// Number of signatures required.
+    pub threshold: u8,
+    #[serde(
+        serialize_with = "serialize_hashes_to_hex",
+        deserialize_with = "deserialize_hashes_from_hex"
+    )]
+    /// Public keys taking part in the policy.
+    pub keys: Vec<PublicKey>,
+    /// Amount to send to the recipient.
+    pub amount: u64,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// Recipient address (commitment hash).
+    pub recipient: Hash,
+    #[serde(default)]
+    /// Optional inputs to pin. When empty the node selects every policy UTXO.
+    pub inputs: Vec<OutputId>,
+}
+
+/// Request to build and broadcast a multisig spend.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultisigSpendRequest {
+    /// Number of signatures required.
+    pub threshold: u8,
+    #[serde(
+        serialize_with = "serialize_hashes_to_hex",
+        deserialize_with = "deserialize_hashes_from_hex"
+    )]
+    /// Public keys taking part in the policy.
+    pub keys: Vec<PublicKey>,
+    /// Amount to send to the recipient.
+    pub amount: u64,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// Recipient address (commitment hash).
+    pub recipient: Hash,
+    #[serde(default)]
+    /// Optional inputs to pin. When empty the node selects every policy UTXO.
+    pub inputs: Vec<OutputId>,
+    #[serde(default)]
+    /// Offline signatures, one per required signer.
+    pub signatures: Vec<MultisigSignature>,
+    #[serde(
+        default,
+        serialize_with = "serialize_opt_hex",
+        deserialize_with = "deserialize_opt_hex"
+    )]
+    /// Digest the signers used. The node rejects a mismatch before broadcasting.
+    pub expected_sighash: Option<Hash>,
+}
+
+/// A multisig transaction plan built by the node.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultisigPlan {
+    /// Number of signatures required.
+    pub threshold: u8,
+    #[serde(
+        serialize_with = "serialize_hashes_to_hex",
+        deserialize_with = "deserialize_hashes_from_hex"
+    )]
+    /// Sorted public keys with their one-based positions.
+    pub keys: Vec<PublicKey>,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// Address (commitment) of the policy.
+    pub address: Hash,
+    /// Inputs selected for the transaction.
+    pub inputs: Vec<OutputEntry>,
+    /// Outputs the transaction will create.
+    pub outputs: Vec<Output>,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// Sighash the inputs were signed against.
+    pub sighash: Hash,
+}
+
+/// A broadcast multisig transaction together with its plan.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultisigReceipt {
+    /// The transaction plan.
+    pub plan: MultisigPlan,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_arr"
+    )]
+    /// Hash of the broadcast transaction.
+    pub transaction_hash: TransactionHash,
+}
+
+fn serialize_opt_hex<S>(value: &Option<Hash>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(value) => serializer.serialize_some(&const_hex::encode(value)),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_opt_hex<'de, D>(deserializer: D) -> Result<Option<Hash>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    value
+        .map(|value| {
+            const_hex::decode_to_array(value.trim_start_matches("0x"))
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
+}
+
 /// Messages broadcast over gossipsub for all peers to see.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum GossipMessage {
@@ -182,6 +339,15 @@ pub enum RpcRequest {
     /// Fetch the transactions in the mempool.
     GetMempool,
 
+    /// Fund an m-of-n multisig policy output and broadcast the transaction.
+    CreateMultisig { request: MultisigCreateRequest },
+
+    /// Build a multisig spend plan without broadcasting it.
+    PlanMultisigSpend { request: MultisigPlanRequest },
+
+    /// Build and broadcast a multisig spend carrying offline signatures.
+    SpendMultisig { request: MultisigSpendRequest },
+
     /// Dial a remote peer by multiaddr.
     Dial { remote_multiaddr: String },
 }
@@ -209,6 +375,12 @@ pub enum RpcResponse {
 
     /// The summary of a block.
     BlockSummary(BlockSummary),
+
+    /// A built multisig spend plan.
+    MultisigPlan(MultisigPlan),
+
+    /// A broadcast multisig transaction and its plan.
+    MultisigReceipt(MultisigReceipt),
 }
 
 /// Error returned by a request made with [`crate::RpcClient`].
@@ -236,3 +408,68 @@ impl std::fmt::Display for RpcError {
 }
 
 impl std::error::Error for RpcError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multisig_requests_use_hex_on_the_wire() {
+        let request = MultisigSpendRequest {
+            threshold: 2,
+            keys: vec![[1u8; 32], [2u8; 32], [3u8; 32]],
+            amount: 40,
+            recipient: [4u8; 32],
+            inputs: vec![OutputId::new([5u8; 32], 7)],
+            signatures: vec![MultisigSignature {
+                index: 1,
+                signature: [6u8; 64],
+            }],
+            expected_sighash: Some([7u8; 32]),
+        };
+
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["keys"][0], const_hex::encode([1u8; 32]));
+        assert_eq!(value["recipient"], const_hex::encode([4u8; 32]));
+        assert_eq!(value["inputs"][0]["tx_hash"], const_hex::encode([5u8; 32]));
+        assert_eq!(value["inputs"][0]["index"], 7);
+        assert_eq!(
+            value["signatures"][0]["signature"],
+            const_hex::encode([6u8; 64])
+        );
+        assert_eq!(value["expected_sighash"], const_hex::encode([7u8; 32]));
+
+        let decoded: MultisigSpendRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.threshold, request.threshold);
+        assert_eq!(decoded.keys, request.keys);
+        assert_eq!(decoded.recipient, request.recipient);
+        assert_eq!(decoded.inputs, request.inputs);
+        assert_eq!(decoded.signatures[0].index, 1);
+        assert_eq!(decoded.signatures[0].signature, [6u8; 64]);
+        assert_eq!(decoded.expected_sighash, Some([7u8; 32]));
+    }
+
+    #[test]
+    fn multisig_plan_serializes_for_the_cli() {
+        let plan = MultisigPlan {
+            threshold: 2,
+            keys: vec![[1u8; 32], [2u8; 32]],
+            address: [3u8; 32],
+            inputs: vec![OutputEntry {
+                id: OutputId::new([4u8; 32], 0),
+                output: Output::new_v1(10, &[5u8; 32], &[0u8; 32]),
+            }],
+            outputs: vec![Output::to_address(5, &[6u8; 32], &[0u8; 32])],
+            sighash: [7u8; 32],
+        };
+
+        let value = serde_json::to_value(&plan).unwrap();
+        assert_eq!(value["address"], const_hex::encode([3u8; 32]));
+        assert_eq!(value["sighash"], const_hex::encode([7u8; 32]));
+        assert_eq!(value["keys"][1], const_hex::encode([2u8; 32]));
+        assert!(value["inputs"][0]["output"]["amount"].is_number());
+
+        let decoded: MultisigPlan = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.sighash, [7u8; 32]);
+    }
+}

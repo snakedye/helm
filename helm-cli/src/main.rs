@@ -1,17 +1,11 @@
-mod multisig;
-
 use clap::{Parser, Subcommand};
 use const_hex as hex;
-use helm_core::{Hash, MultisigPolicy, SecretKey, TransactionHash, Version, commitment, keypair};
 use helm_core::{
-    Input, Output, Transaction,
+    Hash, Input, Output, Transaction, TransactionHash, commitment, keypair,
     ledger::{OutputEntry, Query},
     sighash,
 };
-use multisig::{
-    build_create_inputs, build_create_outputs, build_spend_inputs, build_spend_outputs,
-    parse_policy, parse_signatures, policy_address, policy_utxos, select_inputs, total_amount,
-};
+use serde::Deserialize;
 use std::time::Duration;
 
 // ============================================================================
@@ -154,22 +148,38 @@ fn base_url(peer: &str) -> String {
     peer.trim_end_matches('/').to_string()
 }
 
+fn post_json<B, T>(client: &reqwest::blocking::Client, url: String, body: &B, action: &str) -> T
+where
+    B: serde::Serialize,
+    T: serde::de::DeserializeOwned,
+{
+    let resp = client
+        .post(url)
+        .json(body)
+        .send()
+        .unwrap_or_else(|error| panic!("Failed to {action}: {error}"));
+
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        panic!("Failed to {action}: {text}");
+    }
+
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("Failed to parse {action} response: {error}: {text}"))
+}
+
 fn fetch_outputs(
     client: &reqwest::blocking::Client,
     base: &str,
     query: &Query,
 ) -> Vec<OutputEntry> {
-    let resp = client
-        .post(format!("{base}/outputs/search"))
-        .json(query)
-        .send()
-        .expect("Failed to send UTXO query");
-
-    if !resp.status().is_success() {
-        panic!("Failed to fetch UTXOs: {}", resp.status());
-    }
-
-    resp.json().expect("Failed to parse outputs response")
+    post_json(
+        client,
+        format!("{base}/outputs/search"),
+        query,
+        "fetch UTXOs",
+    )
 }
 
 fn broadcast_transaction(
@@ -177,20 +187,12 @@ fn broadcast_transaction(
     base: &str,
     tx: &Transaction,
 ) -> TransactionHash {
-    let resp = client
-        .post(format!("{base}/transactions"))
-        .json(tx)
-        .send()
-        .expect("Failed to broadcast transaction");
-
-    if !resp.status().is_success() {
-        panic!(
-            "Failed to broadcast transaction: {:?}",
-            resp.text().unwrap_or_default()
-        );
-    }
-
-    resp.json().expect("Failed to parse broadcast response")
+    post_json(
+        client,
+        format!("{base}/transactions"),
+        tx,
+        "broadcast transaction",
+    )
 }
 
 // ============================================================================
@@ -305,15 +307,62 @@ fn cmd_broadcast(peer: &str, tx_json: &str) {
     print_end_section();
 }
 
-fn print_policy(policy: &MultisigPolicy) {
+#[derive(Deserialize)]
+struct MultisigPlan {
+    threshold: u8,
+    keys: Vec<String>,
+    address: String,
+    inputs: Vec<OutputEntry>,
+    outputs: Vec<Output>,
+    sighash: String,
+}
+
+#[derive(Deserialize)]
+struct MultisigReceipt {
+    plan: MultisigPlan,
+    transaction_hash: String,
+}
+
+fn print_plan(plan: &MultisigPlan) {
+    print_section("Multisig Policy");
     print_entry(
         "Threshold",
-        &format!("{}-of-{}", policy.threshold(), policy.key_count()),
+        &format!("{}-of-{}", plan.threshold, plan.keys.len()),
     );
-    print_entry("Address", &hex::encode_prefixed(policy_address(policy)));
-    for (index, key) in policy.keys().iter().enumerate() {
-        print_entry(&format!("Key {}", index + 1), &hex::encode_prefixed(key));
+    print_entry("Address", &plan.address);
+    for (index, key) in plan.keys.iter().enumerate() {
+        print_entry(&format!("Key {}", index + 1), key);
     }
+    print_end_section();
+
+    print_section("Inputs");
+    let mut total = 0u64;
+    for entry in &plan.inputs {
+        total = total.saturating_add(entry.output.amount());
+        print_entry(
+            &format!("{}:{}", hex::encode(entry.id.tx_hash), entry.id.index),
+            &format!("{} units", entry.output.amount()),
+        );
+    }
+    print_entry("Total", &format!("{} units", total));
+    print_end_section();
+
+    print_section("Outputs");
+    for (index, output) in plan.outputs.iter().enumerate() {
+        print_entry(
+            &format!("Output {}", index),
+            &format!(
+                "{} units to {}",
+                output.amount(),
+                hex::encode_prefixed(output.address())
+            ),
+        );
+    }
+    print_end_section();
+
+    print_section("Sighash");
+    print_entry("Digest", &plan.sighash);
+    print_end_section();
 }
 
 fn cmd_multisig_create(
@@ -325,161 +374,141 @@ fn cmd_multisig_create(
 ) {
     let base = base_url(peer);
     let client = build_client();
-    let policy = parse_policy(threshold, key_hexes)
-        .unwrap_or_else(|error| panic!("\n  ❌ Invalid multisig policy: {error}"));
-
-    let secret_key: SecretKey =
-        hex::decode_to_array(secret_key_hex).expect("Invalid hex for secret key");
-    let signing_key = keypair(&secret_key);
-    let public_key = signing_key.verifying_key().to_bytes();
-    let data = [0u8; 32];
-    let funder_address = commitment(&public_key, Some(data.as_slice()));
-
-    let fetched = fetch_outputs(&client, &base, &Query::Addresses(vec![funder_address]));
-    let fetched = fetched
-        .into_iter()
-        .filter(|entry| entry.output.version() == Version::ONE)
-        .collect::<Vec<_>>();
-    let utxos = select_inputs(fetched, &[]).unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    if utxos.is_empty() {
-        panic!(
-            "\n  ❌ No unspent outputs found for funding address {}",
-            hex::encode_prefixed(funder_address)
-        );
-    }
-    let balance = total_amount(&utxos);
-
-    print_section("Multisig Policy");
-    print_policy(&policy);
-    print_end_section();
-
-    print_section("Funding Wallet");
-    print_entry("Address", &hex::encode_prefixed(funder_address));
-    print_entry("Spendable Balance", &format!("{} units", balance));
-    print_end_section();
-
-    let outputs = build_create_outputs(&policy, &public_key, amount, balance)
-        .unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    let digest = sighash(utxos.iter().map(|entry| &entry.id), outputs.iter());
-    let inputs = build_create_inputs(&utxos, &secret_key, digest)
-        .unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    let tx = Transaction::new(inputs, outputs);
-
-    print_section("Transaction Details");
-    print_entry("Locked Amount", &format!("{} units", amount));
-    print_entry(
-        "Change",
-        &format!("{} units", balance.saturating_sub(amount)),
+    let body = serde_json::json!({
+        "threshold": threshold,
+        "keys": key_hexes,
+        "amount": amount,
+        "secret_key": secret_key_hex,
+    });
+    let receipt: MultisigReceipt = post_json(
+        &client,
+        format!("{base}/multisig/create"),
+        &body,
+        "create multisig transaction",
     );
-    print_entry("Inputs", &utxos.len().to_string());
-    print_entry("Sighash", &hex::encode_prefixed(digest));
-    print_end_section();
 
-    let broadcasted = broadcast_transaction(&client, &base, &tx);
+    print_plan(&receipt.plan);
     print_section("Broadcast Status");
     print_entry("Status", "✓ Success");
-    print_entry("Transaction Hash", &hex::encode_prefixed(broadcasted));
-    print_entry(
-        "Multisig Address",
-        &hex::encode_prefixed(policy_address(&policy)),
-    );
+    print_entry("Transaction Hash", &receipt.transaction_hash);
     print_end_section();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_multisig_plan(
+fn multisig_spend_body(
+    threshold: u8,
+    key_hexes: &[String],
+    amount: u64,
+    address: &str,
+    inputs: &[String],
+    signatures: Option<&[String]>,
+    expected_sighash: Option<&str>,
+) -> serde_json::Value {
+    let pinned: Vec<serde_json::Value> = inputs
+        .iter()
+        .map(|input| {
+            let (tx_hash, index) = input.split_once(':').unwrap_or_else(|| {
+                panic!("\n  ❌ Invalid input (expected TX_HASH:INDEX): {input}")
+            });
+            let index = index
+                .parse::<u8>()
+                .unwrap_or_else(|_| panic!("\n  ❌ Invalid input index: {index}"));
+            let _: [u8; 32] = hex::decode_to_array(tx_hash)
+                .unwrap_or_else(|_| panic!("\n  ❌ Invalid input transaction hash: {tx_hash}"));
+            serde_json::json!({ "tx_hash": tx_hash, "index": index })
+        })
+        .collect();
+
+    let mut body = serde_json::json!({
+        "threshold": threshold,
+        "keys": key_hexes,
+        "amount": amount,
+        "recipient": address,
+        "inputs": pinned,
+    });
+
+    if let Some(signatures) = signatures {
+        let signatures: Vec<serde_json::Value> = signatures
+            .iter()
+            .map(|entry| {
+                let (index, signature) = entry.split_once(':').unwrap_or_else(|| {
+                    panic!("\n  ❌ Invalid signature entry (expected INDEX:HEX): {entry}")
+                });
+                let index = index
+                    .parse::<u8>()
+                    .unwrap_or_else(|_| panic!("\n  ❌ Invalid signature index: {index}"));
+                let _: [u8; 64] = hex::decode_to_array(signature)
+                    .unwrap_or_else(|_| panic!("\n  ❌ Invalid signature hex: {signature}"));
+                serde_json::json!({ "index": index, "signature": signature })
+            })
+            .collect();
+        body["signatures"] = serde_json::Value::Array(signatures);
+
+        if let Some(expected) = expected_sighash {
+            body["expected_sighash"] = serde_json::Value::String(expected.to_string());
+        }
+    }
+
+    body
+}
+
+fn cmd_multisig_sighash(
     peer: &str,
     threshold: u8,
     key_hexes: &[String],
     amount: u64,
-    address_hex: &str,
-    input_specs: &[String],
-    signature_specs: Option<&[String]>,
+    address: &str,
+    inputs: &[String],
+) {
+    let base = base_url(peer);
+    let client = build_client();
+    let body = multisig_spend_body(threshold, key_hexes, amount, address, inputs, None, None);
+    let plan: MultisigPlan = post_json(
+        &client,
+        format!("{base}/multisig/plan"),
+        &body,
+        "plan multisig spend",
+    );
+
+    print_plan(&plan);
+    print_section("Offline Signing");
+    println!("│  Sign the digest with each key, then broadcast with:");
+    println!("│  multisig spend ... --signature INDEX:HEX");
+    print_end_section();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_multisig_spend(
+    peer: &str,
+    threshold: u8,
+    key_hexes: &[String],
+    amount: u64,
+    address: &str,
+    inputs: &[String],
+    signatures: &[String],
     expected_sighash: Option<&str>,
 ) {
     let base = base_url(peer);
     let client = build_client();
-    let policy = parse_policy(threshold, key_hexes)
-        .unwrap_or_else(|error| panic!("\n  ❌ Invalid multisig policy: {error}"));
-    let recipient: Hash =
-        hex::decode_to_array(address_hex).expect("Invalid hex for recipient address");
-    let policy_address = policy_address(&policy);
-
-    let fetched = fetch_outputs(&client, &base, &Query::Addresses(vec![policy_address]));
-    let fetched = policy_utxos(fetched, &policy);
-    let utxos =
-        select_inputs(fetched, input_specs).unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    if utxos.is_empty() {
-        panic!(
-            "\n  ❌ No unspent outputs found for multisig address {}",
-            hex::encode_prefixed(policy_address)
-        );
-    }
-    let balance = total_amount(&utxos);
-
-    let outputs = build_spend_outputs(&policy, &recipient, amount, balance)
-        .unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    let digest = sighash(utxos.iter().map(|entry| &entry.id), outputs.iter());
-
-    print_section("Multisig Policy");
-    print_policy(&policy);
-    print_end_section();
-
-    print_section("Inputs");
-    for entry in &utxos {
-        print_entry(
-            &format!("{}:{}", hex::encode(entry.id.tx_hash), entry.id.index),
-            &format!("{} units", entry.output.amount()),
-        );
-    }
-    print_entry("Total", &format!("{} units", balance));
-    print_end_section();
-
-    print_section("Outputs");
-    print_entry("Recipient", &hex::encode_prefixed(recipient));
-    print_entry("Amount", &format!("{} units", amount));
-    print_entry(
-        "Change To Policy",
-        &format!("{} units", balance.saturating_sub(amount)),
+    let body = multisig_spend_body(
+        threshold,
+        key_hexes,
+        amount,
+        address,
+        inputs,
+        Some(signatures),
+        expected_sighash,
     );
-    print_end_section();
+    let receipt: MultisigReceipt = post_json(
+        &client,
+        format!("{base}/multisig/spend"),
+        &body,
+        "spend multisig transaction",
+    );
 
-    print_section("Sighash");
-    print_entry("Digest", &hex::encode_prefixed(digest));
-    print_end_section();
-
-    if let Some(expected) = expected_sighash {
-        let expected: Hash = hex::decode_to_array(expected).expect("Invalid hex for sighash");
-        if expected != digest {
-            panic!(
-                "\n  ❌ Sighash mismatch: expected {} but rebuilt {}. The input set or outputs changed.",
-                hex::encode_prefixed(expected),
-                hex::encode_prefixed(digest)
-            );
-        }
-    }
-
-    let Some(signature_specs) = signature_specs else {
-        print_section("Offline Signing");
-        println!("│  Sign the digest above with each key, then broadcast with:");
-        println!("│  multisig spend ... --signature INDEX:HEX");
-        print_end_section();
-        return;
-    };
-
-    let signatures =
-        parse_signatures(signature_specs).unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    let witness = policy
-        .witness(&signatures)
-        .unwrap_or_else(|error| panic!("\n  ❌ Invalid signatures: {error}"));
-    let inputs = build_spend_inputs(&utxos, &policy, witness)
-        .unwrap_or_else(|error| panic!("\n  ❌ {error}"));
-    let tx = Transaction::new(inputs, outputs);
-
-    let broadcasted = broadcast_transaction(&client, &base, &tx);
+    print_plan(&receipt.plan);
     print_section("Broadcast Status");
     print_entry("Status", "✓ Success");
-    print_entry("Transaction Hash", &hex::encode_prefixed(broadcasted));
+    print_entry("Transaction Hash", &receipt.transaction_hash);
     print_end_section();
 }
 
@@ -531,9 +560,7 @@ fn main() {
                 amount,
                 address,
                 inputs,
-            } => cmd_multisig_plan(
-                &cli.peer, threshold, &keys, amount, &address, &inputs, None, None,
-            ),
+            } => cmd_multisig_sighash(&cli.peer, threshold, &keys, amount, &address, &inputs),
             MultisigCommand::Spend {
                 threshold,
                 keys,
@@ -542,14 +569,14 @@ fn main() {
                 inputs,
                 signatures,
                 expected_sighash,
-            } => cmd_multisig_plan(
+            } => cmd_multisig_spend(
                 &cli.peer,
                 threshold,
                 &keys,
                 amount,
                 &address,
                 &inputs,
-                Some(&signatures),
+                &signatures,
                 expected_sighash.as_deref(),
             ),
         },

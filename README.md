@@ -89,7 +89,9 @@ cargo run -p helm-cli -- --help
 ### Multisig transactions
 
 `helm-cli` can fund an m-of-n multisig output and spend it with offline
-signatures. The network must have `OP_CHECKMULTISIGVERIFY` activated.
+signatures. The node builds and broadcasts each transaction; the funding secret
+key and offline signatures are sent to the node, so use a trusted node. The
+network must have `OP_CHECKMULTISIGVERIFY` activated.
 
 ```sh
 # Lock funds in a 2-of-3 output.
