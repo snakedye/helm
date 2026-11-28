@@ -6,6 +6,10 @@ threshold and key count, and whose commitment binds the complete key list. It
 also encodes the canonical witness layout that the
 `OP_CHECKMULTISIGVERIFY` VM primitive consumes.
 
+[`create`], [`prepare`], [`sign`], and [`build_spend`] implement the complete
+transaction workflow. They operate on an [`Indexer`] and domain values, leaving
+wire request and response types to the API layer.
+
 # Consensus activation
 
 `OP_CHECKMULTISIGVERIFY` is a consensus change. Nodes that predate the opcode
@@ -28,15 +32,27 @@ may remain zero-filled.
 [`Input`]: crate::Input
 */
 
+use std::collections::BTreeMap;
+
 use blake2::{Blake2s256, Digest};
+use const_hex as hex;
 
 use crate::{
-    PublicKey, Signature,
-    transaction::{MAX_WITNESS_SIZE, Output},
+    Hash, Input, Output, OutputId, PublicKey, SecretKey, Signature, Signer, Transaction, Version,
+    commitment, keypair,
+    ledger::{Indexer, OutputEntry, Query},
+    sighash,
+    transaction::MAX_WITNESS_SIZE,
     vm::op::{OP_CHECKMULTISIGVERIFY, OP_SIGHASH_ALL},
 };
 
-/// Error returned by [`MultisigPolicy`] construction and witness encoding.
+/// Associated data used by single-key wallet and payment outputs.
+const DATA: Hash = [0u8; 32];
+
+/// Maximum inputs accepted by the node; matches the existing `send-to` limit.
+const MAX_INPUTS: usize = 255;
+
+/// Error returned while creating, signing, or building a multisig transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultisigError {
     /// The threshold is zero or exceeds the number of keys.
@@ -57,6 +73,22 @@ pub enum MultisigError {
     DuplicateSignatureIndex(u8),
     /// A signature index is outside `1..=n`.
     SignatureIndexOutOfRange { index: u8, key_count: usize },
+    /// The funding wallet has no single-key outputs.
+    NoFundingOutputs,
+    /// The policy has no unspent outputs.
+    NoPolicyOutputs,
+    /// The selected inputs do not cover the requested amount.
+    InsufficientBalance { balance: u64, amount: u64 },
+    /// More inputs were pinned than the protocol allows.
+    TooManyInputs(usize),
+    /// A pinned input is not an unspent output of the policy.
+    PinnedInputNotFound(OutputId),
+    /// An input could not be constructed.
+    InvalidInput,
+    /// The signing key does not belong to the policy.
+    KeyNotInPolicy(PublicKey),
+    /// The supplied signatures were made for a different transaction.
+    SighashMismatch { expected: Hash, actual: Hash },
 }
 
 impl core::fmt::Display for MultisigError {
@@ -94,11 +126,55 @@ impl core::fmt::Display for MultisigError {
                 f,
                 "multisig signature index {index} is outside 1..={key_count}"
             ),
+            MultisigError::NoFundingOutputs => {
+                write!(f, "no single-key outputs are available to fund the policy")
+            }
+            MultisigError::NoPolicyOutputs => {
+                write!(f, "no unspent outputs match the multisig policy")
+            }
+            MultisigError::InsufficientBalance { balance, amount } => write!(
+                f,
+                "insufficient balance: have {balance} but trying to spend {amount}"
+            ),
+            MultisigError::TooManyInputs(count) => {
+                write!(f, "cannot spend more than {MAX_INPUTS} inputs, got {count}")
+            }
+            MultisigError::PinnedInputNotFound(input) => {
+                write!(
+                    f,
+                    "pinned input {input} is not an unspent output of the policy"
+                )
+            }
+            MultisigError::InvalidInput => write!(f, "failed to build a transaction input"),
+            MultisigError::KeyNotInPolicy(key) => write!(
+                f,
+                "signing key {} does not belong to the multisig policy",
+                hex::encode_prefixed(key)
+            ),
+            MultisigError::SighashMismatch { expected, actual } => write!(
+                f,
+                "sighash mismatch: expected {}, rebuilt {}",
+                hex::encode_prefixed(expected),
+                hex::encode_prefixed(actual)
+            ),
         }
     }
 }
 
 impl std::error::Error for MultisigError {}
+
+/// A prepared multisig spend that can be signed and assembled into a transaction.
+#[derive(Clone, Debug)]
+pub struct SpendPlan {
+    /// The validated policy.
+    pub policy: MultisigPolicy,
+    /// Inputs selected for the transaction.
+    pub inputs: Vec<OutputEntry>,
+    /// Outputs the transaction will create.
+    pub outputs: Vec<Output>,
+    /// Sighash the inputs must be signed against.
+    pub sighash: Hash,
+}
 
 /// An m-of-n spending policy over a sorted, duplicate-free key list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +307,233 @@ impl MultisigPolicy {
     }
 }
 
+/// Builds and signs a transaction that funds an m-of-n policy output.
+pub fn create(
+    indexer: &impl Indexer,
+    policy: &MultisigPolicy,
+    amount: u64,
+    secret_key: &SecretKey,
+) -> Result<(SpendPlan, Transaction), MultisigError> {
+    let signing_key = keypair(secret_key);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let funder_address = commitment(&public_key, Some(DATA.as_slice()));
+
+    let fetched = indexer.query_outputs(&Query::Addresses(vec![funder_address]));
+    let funding: Vec<OutputEntry> = fetched
+        .into_iter()
+        .filter(|entry| entry.output.version() == Version::ONE)
+        .collect();
+    let inputs = select_inputs(funding, &[])?;
+    if inputs.is_empty() {
+        return Err(MultisigError::NoFundingOutputs);
+    }
+
+    let balance = total_amount(&inputs);
+    let outputs = build_create_outputs(policy, &public_key, amount, balance)?;
+    let digest = sighash(inputs.iter().map(|entry| &entry.id), outputs.iter());
+    let transaction_inputs = build_create_inputs(&inputs, secret_key, digest)?;
+    let transaction = Transaction::new(transaction_inputs, outputs.clone());
+
+    let plan = SpendPlan {
+        policy: policy.clone(),
+        inputs,
+        outputs,
+        sighash: digest,
+    };
+    Ok((plan, transaction))
+}
+
+/// Selects policy inputs and builds the exact spend that signers authorize.
+pub fn prepare(
+    indexer: &impl Indexer,
+    policy: &MultisigPolicy,
+    amount: u64,
+    recipient: &Hash,
+    pinned_inputs: &[OutputId],
+) -> Result<SpendPlan, MultisigError> {
+    let address = policy_address(policy);
+
+    let fetched = indexer.query_outputs(&Query::Addresses(vec![address]));
+    let policy_outputs = policy_utxos(fetched, policy);
+    let inputs = select_inputs(policy_outputs, pinned_inputs)?;
+    if inputs.is_empty() {
+        return Err(MultisigError::NoPolicyOutputs);
+    }
+
+    let balance = total_amount(&inputs);
+    let outputs = build_spend_outputs(policy, recipient, amount, balance)?;
+    let digest = sighash(inputs.iter().map(|entry| &entry.id), outputs.iter());
+
+    Ok(SpendPlan {
+        policy: policy.clone(),
+        inputs,
+        outputs,
+        sighash: digest,
+    })
+}
+
+/// Signs a prepared spend with one key from its policy.
+///
+/// Returns the one-based key index and the Ed25519 signature.
+pub fn sign(plan: &SpendPlan, secret_key: &SecretKey) -> Result<(u8, Signature), MultisigError> {
+    let signing_key = keypair(secret_key);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let index = plan
+        .policy
+        .keys()
+        .iter()
+        .position(|key| key == &public_key)
+        .ok_or(MultisigError::KeyNotInPolicy(public_key))? as u8
+        + 1;
+    let signature = signing_key.sign(&plan.sighash).to_bytes();
+
+    Ok((index, signature))
+}
+
+/// Builds the final multisig transaction by aggregating independent signatures.
+///
+/// This stops at the signed transaction; broadcasting is a separate step.
+pub fn build_spend(
+    plan: &SpendPlan,
+    signatures: &[(u8, Signature)],
+    expected_sighash: Option<Hash>,
+) -> Result<Transaction, MultisigError> {
+    if let Some(expected) = expected_sighash
+        && expected != plan.sighash
+    {
+        return Err(MultisigError::SighashMismatch {
+            expected,
+            actual: plan.sighash,
+        });
+    }
+
+    let witness = plan.policy.witness(signatures)?;
+    let inputs = build_spend_inputs(&plan.inputs, &plan.policy, witness)?;
+
+    Ok(Transaction::new(inputs, plan.outputs.clone()))
+}
+
+fn select_inputs(
+    entries: Vec<OutputEntry>,
+    pinned: &[OutputId],
+) -> Result<Vec<OutputEntry>, MultisigError> {
+    let mut available: BTreeMap<OutputId, OutputEntry> =
+        entries.into_iter().map(|entry| (entry.id, entry)).collect();
+
+    if pinned.is_empty() {
+        let mut all: Vec<OutputEntry> = available.into_values().collect();
+        all.truncate(MAX_INPUTS);
+        return Ok(all);
+    }
+    if pinned.len() > MAX_INPUTS {
+        return Err(MultisigError::TooManyInputs(pinned.len()));
+    }
+
+    let mut selected = Vec::with_capacity(pinned.len());
+    for id in pinned {
+        let entry = available
+            .remove(id)
+            .ok_or(MultisigError::PinnedInputNotFound(*id))?;
+        selected.push(entry);
+    }
+    selected.sort_by_key(|entry| entry.id);
+    Ok(selected)
+}
+
+fn total_amount(entries: &[OutputEntry]) -> u64 {
+    entries.iter().fold(0u64, |total, entry| {
+        total.saturating_add(entry.output.amount())
+    })
+}
+
+fn policy_address(policy: &MultisigPolicy) -> Hash {
+    *policy.script_output(0).address()
+}
+
+fn policy_utxos(entries: Vec<OutputEntry>, policy: &MultisigPolicy) -> Vec<OutputEntry> {
+    let template = policy.script_output(0);
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.output.version() == template.version()
+                && entry.output.data() == template.data()
+                && entry.output.address() == template.address()
+        })
+        .collect()
+}
+
+fn checked_change(balance: u64, amount: u64) -> Result<u64, MultisigError> {
+    if amount > balance {
+        return Err(MultisigError::InsufficientBalance { balance, amount });
+    }
+    Ok(balance - amount)
+}
+
+fn build_create_outputs(
+    policy: &MultisigPolicy,
+    funder: &PublicKey,
+    amount: u64,
+    balance: u64,
+) -> Result<Vec<Output>, MultisigError> {
+    let change = checked_change(balance, amount)?;
+    let mut outputs = vec![policy.script_output(amount)];
+    if change > 0 {
+        outputs.push(Output::new_v1(change, funder, &DATA));
+    }
+    Ok(outputs)
+}
+
+fn build_spend_outputs(
+    policy: &MultisigPolicy,
+    recipient: &Hash,
+    amount: u64,
+    balance: u64,
+) -> Result<Vec<Output>, MultisigError> {
+    let change = checked_change(balance, amount)?;
+    let mut outputs = vec![Output::to_address(amount, recipient, &DATA)];
+    if change > 0 {
+        outputs.push(policy.script_output(change));
+    }
+    Ok(outputs)
+}
+
+fn build_create_inputs(
+    entries: &[OutputEntry],
+    secret_key: &SecretKey,
+    digest: Hash,
+) -> Result<Vec<Input>, MultisigError> {
+    entries
+        .iter()
+        .map(|entry| {
+            Input::builder()
+                .with_output_id(entry.id)
+                .sign(secret_key, digest)
+                .build()
+                .ok_or(MultisigError::InvalidInput)
+        })
+        .collect()
+}
+
+fn build_spend_inputs(
+    entries: &[OutputEntry],
+    policy: &MultisigPolicy,
+    witness: Vec<u8>,
+) -> Result<Vec<Input>, MultisigError> {
+    let first_key = *policy.keys().first().ok_or(MultisigError::InvalidInput)?;
+
+    entries
+        .iter()
+        .map(|entry| {
+            Input::builder()
+                .with_output_id(entry.id)
+                .with_public_key(first_key)
+                .with_witness(witness.clone())
+                .build()
+                .ok_or(MultisigError::InvalidInput)
+        })
+        .collect()
+}
+
 /// Number of witness bytes occupied by keys 2..=n.
 pub(crate) fn witness_key_section_size(key_count: usize) -> usize {
     32 * key_count.saturating_sub(1)
@@ -244,6 +547,89 @@ pub(crate) fn witness_size(threshold: usize, key_count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Block, BlockError, ledger::BlockMetadata};
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MockIndexer {
+        utxos: HashMap<OutputId, Output>,
+    }
+
+    impl Indexer for MockIndexer {
+        fn add_block(&mut self, _block: &Block) -> Result<(), BlockError> {
+            unimplemented!()
+        }
+
+        fn get_block_metadata(&self, _hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
+            None
+        }
+
+        fn get_tip(&self) -> Option<Hash> {
+            None
+        }
+
+        fn get_output(&self, output_id: &OutputId) -> Option<Output> {
+            self.utxos.get(output_id).copied()
+        }
+
+        fn query_outputs(&self, query: &Query) -> Vec<OutputEntry> {
+            match query {
+                Query::Addresses(addresses) => self
+                    .utxos
+                    .iter()
+                    .filter(|(_, output)| {
+                        addresses.iter().any(|address| output.address() == address)
+                    })
+                    .map(|(id, output)| OutputEntry {
+                        id: *id,
+                        output: *output,
+                    })
+                    .collect(),
+                Query::TransactionID(tx_hash) => self
+                    .utxos
+                    .iter()
+                    .filter(|(id, _)| &id.tx_hash == tx_hash)
+                    .map(|(id, output)| OutputEntry {
+                        id: *id,
+                        output: *output,
+                    })
+                    .collect(),
+            }
+        }
+
+        fn get_block_from_output(&self, _output_id: &OutputId) -> Option<Hash> {
+            None
+        }
+    }
+
+    fn public_key(seed: u8) -> PublicKey {
+        keypair(&[seed; 32]).verifying_key().to_bytes()
+    }
+
+    fn policy_keys(seeds: &[u8]) -> Vec<PublicKey> {
+        seeds.iter().map(|seed| public_key(*seed)).collect()
+    }
+
+    fn funding_indexer(seed: u8, amount: u64) -> (MockIndexer, OutputId) {
+        let id = OutputId::new([seed.wrapping_add(1); 32], 0);
+        let output = Output::new_v1(amount, &public_key(seed), &DATA);
+        let mut indexer = MockIndexer::default();
+        indexer.utxos.insert(id, output);
+        (indexer, id)
+    }
+
+    fn policy_indexer(
+        threshold: u8,
+        seeds: &[u8],
+        amount: u64,
+    ) -> (MockIndexer, MultisigPolicy, OutputId) {
+        let policy = MultisigPolicy::new(threshold, policy_keys(seeds)).unwrap();
+        let id = OutputId::new([0x42; 32], 0);
+        let mut indexer = MockIndexer::default();
+        indexer.utxos.insert(id, policy.script_output(amount));
+        (indexer, policy, id)
+    }
 
     fn key(seed: u8) -> PublicKey {
         [seed; 32]
@@ -382,5 +768,179 @@ mod tests {
         hasher.update(key(3));
         let expected: [u8; 32] = hasher.finalize().into();
         assert_eq!(output.address(), &expected);
+    }
+
+    #[test]
+    fn create_builds_and_verifies_a_funding_transaction() {
+        let (indexer, funding_id) = funding_indexer(9, 100);
+        let policy = MultisigPolicy::new(2, policy_keys(&[3, 1, 2])).unwrap();
+
+        let (plan, transaction) = create(&indexer, &policy, 40, &[9u8; 32]).unwrap();
+
+        let mut expected_keys = policy_keys(&[1, 2, 3]);
+        expected_keys.sort();
+        assert_eq!(plan.inputs[0].id, funding_id);
+        assert_eq!(plan.policy.threshold(), 2);
+        assert_eq!(plan.policy.keys(), expected_keys);
+        assert_eq!(plan.outputs[0].version(), Version::TWO);
+        assert_eq!(plan.outputs[0].amount(), 40);
+        assert_eq!(plan.outputs[1].amount(), 60);
+        assert_eq!(transaction.verify(&indexer), Ok(()));
+    }
+
+    #[test]
+    fn create_rejects_an_empty_funding_wallet() {
+        let policy = MultisigPolicy::new(1, policy_keys(&[1])).unwrap();
+        assert!(matches!(
+            create(&MockIndexer::default(), &policy, 10, &[9u8; 32]),
+            Err(MultisigError::NoFundingOutputs)
+        ));
+    }
+
+    #[test]
+    fn create_rejects_an_amount_above_the_funding_balance() {
+        let (indexer, _) = funding_indexer(9, 10);
+        let policy = MultisigPolicy::new(1, policy_keys(&[1])).unwrap();
+        assert!(matches!(
+            create(&indexer, &policy, 40, &[9u8; 32]),
+            Err(MultisigError::InsufficientBalance {
+                balance: 10,
+                amount: 40
+            })
+        ));
+    }
+
+    #[test]
+    fn prepare_selects_policy_outputs_and_computes_change() {
+        let (indexer, policy, id) = policy_indexer(2, &[1, 2, 3], 100);
+
+        let prepared = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
+
+        assert_eq!(prepared.inputs.len(), 1);
+        assert_eq!(prepared.inputs[0].id, id);
+        assert_eq!(prepared.outputs[0].amount(), 40);
+        assert_eq!(prepared.outputs[0].address(), &[0xAA; 32]);
+        assert_eq!(prepared.outputs[1].amount(), 60);
+        assert_eq!(
+            prepared.outputs[1].address(),
+            prepared.policy.script_output(0).address()
+        );
+    }
+
+    #[test]
+    fn prepare_honours_pinned_inputs() {
+        let (mut indexer, policy, _) = policy_indexer(1, &[1], 50);
+        let second = OutputId::new([0x43; 32], 0);
+        indexer.utxos.insert(second, policy.script_output(70));
+
+        let prepared = prepare(&indexer, &policy, 40, &[0xAA; 32], &[second]).unwrap();
+
+        assert_eq!(prepared.inputs.len(), 1);
+        assert_eq!(prepared.inputs[0].id, second);
+        assert_eq!(prepared.outputs[1].amount(), 30);
+    }
+
+    #[test]
+    fn prepare_rejects_unknown_pinned_inputs() {
+        let (indexer, policy, _) = policy_indexer(1, &[1], 50);
+        let unknown = [OutputId::new([0xFF; 32], 0)];
+
+        assert!(matches!(
+            prepare(&indexer, &policy, 10, &[0xAA; 32], &unknown),
+            Err(MultisigError::PinnedInputNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn prepare_ignores_outputs_not_controlled_by_the_policy() {
+        let (mut indexer, policy, _) = policy_indexer(1, &[1], 50);
+        let address = policy_address(&policy);
+        let impostor = OutputId::new([0x44; 32], 0);
+        indexer
+            .utxos
+            .insert(impostor, Output::to_address(500, &address, &DATA));
+
+        let prepared = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
+
+        assert_eq!(prepared.inputs.len(), 1);
+        assert_eq!(prepared.inputs[0].output.version(), Version::TWO);
+    }
+
+    #[test]
+    fn prepare_rejects_an_amount_above_the_policy_balance() {
+        let (indexer, policy, _) = policy_indexer(1, &[1], 20);
+
+        assert!(matches!(
+            prepare(&indexer, &policy, 40, &[0xAA; 32], &[]),
+            Err(MultisigError::InsufficientBalance {
+                balance: 20,
+                amount: 40
+            })
+        ));
+    }
+
+    #[test]
+    fn prepare_caps_automatic_inputs_at_the_protocol_limit() {
+        let (mut indexer, policy, _) = policy_indexer(1, &[1], 1);
+        for seed in 0..=255u8 {
+            indexer
+                .utxos
+                .insert(OutputId::new([seed; 32], 0), policy.script_output(1));
+        }
+
+        let prepared = prepare(&indexer, &policy, 1, &[0xAA; 32], &[]).unwrap();
+
+        assert_eq!(prepared.inputs.len(), MAX_INPUTS);
+    }
+
+    #[test]
+    fn prepare_rejects_too_many_pinned_inputs() {
+        let (indexer, policy, _) = policy_indexer(1, &[1], 100);
+        let pinned: Vec<OutputId> = (0..=255u8)
+            .map(|seed| OutputId::new([seed; 32], 0))
+            .collect();
+
+        assert!(matches!(
+            prepare(&indexer, &policy, 10, &[0xAA; 32], &pinned),
+            Err(MultisigError::TooManyInputs(256))
+        ));
+    }
+
+    #[test]
+    fn independently_signed_spends_aggregate_into_a_valid_transaction() {
+        let (indexer, policy, _) = policy_indexer(2, &[1, 2, 3], 100);
+        let plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
+        let signatures: Vec<(u8, Signature)> = [1u8, 3]
+            .into_iter()
+            .map(|seed| sign(&plan, &[seed; 32]).unwrap())
+            .collect();
+
+        assert_ne!(signatures[0].0, signatures[1].0);
+
+        let transaction = build_spend(&plan, &signatures, Some(plan.sighash)).unwrap();
+
+        assert_eq!(transaction.verify(&indexer), Ok(()));
+    }
+
+    #[test]
+    fn sign_rejects_a_key_outside_the_policy() {
+        let (indexer, policy, _) = policy_indexer(2, &[1, 2, 3], 100);
+        let plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
+
+        assert!(matches!(
+            sign(&plan, &[9u8; 32]),
+            Err(MultisigError::KeyNotInPolicy(key)) if key == public_key(9)
+        ));
+    }
+
+    #[test]
+    fn build_spend_rejects_a_sighash_mismatch() {
+        let (indexer, policy, _) = policy_indexer(2, &[1, 2, 3], 100);
+        let plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
+
+        assert!(matches!(
+            build_spend(&plan, &[], Some([0xFF; 32])),
+            Err(MultisigError::SighashMismatch { .. })
+        ));
     }
 }

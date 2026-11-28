@@ -54,7 +54,7 @@ pub fn router(state: RpcClient) -> Router {
         .route("/blocks/{hash}", get(get_block))
         .route("/transactions", post(send_raw_tx))
         .route("/multisig/create", post(create_multisig))
-        .route("/multisig/plan", post(plan_multisig_spend))
+        .route("/multisig/sign", post(sign_multisig))
         .route("/multisig/spend", post(spend_multisig))
         .with_state(state)
 }
@@ -129,16 +129,16 @@ async fn create_multisig(
     Ok(Json(client.create_multisig(request).await?))
 }
 
-async fn plan_multisig_spend(
+async fn sign_multisig(
     State(client): State<RpcClient>,
-    Json(request): Json<protocol::MultisigPlanRequest>,
-) -> Result<Json<protocol::MultisigPlan>, ApiError> {
-    Ok(Json(client.plan_multisig_spend(request).await?))
+    Json(request): Json<protocol::MultisigSignRequest>,
+) -> Result<Json<protocol::MultisigSignedSpend>, ApiError> {
+    Ok(Json(client.sign_multisig(request).await?))
 }
 
 async fn spend_multisig(
     State(client): State<RpcClient>,
     Json(request): Json<protocol::MultisigSpendRequest>,
-) -> Result<Json<protocol::MultisigReceipt>, ApiError> {
+) -> Result<Json<Transaction>, ApiError> {
     Ok(Json(client.spend_multisig(request).await?))
 }

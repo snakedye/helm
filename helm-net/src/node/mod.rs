@@ -1,6 +1,5 @@
 mod behavior;
 pub mod mempool;
-pub mod multisig;
 
 use const_hex as hex;
 use ethnum::U256;
@@ -171,30 +170,86 @@ impl RpcClient {
         }
     }
 
-    /// Build a multisig spend plan without broadcasting it.
-    pub async fn plan_multisig_spend(
+    /// Build a multisig spend and sign it with one policy key.
+    pub async fn sign_multisig(
         &self,
-        request: MultisigPlanRequest,
-    ) -> Result<MultisigPlan, RpcError> {
-        match self
-            .request(RpcRequest::PlanMultisigSpend { request })
-            .await?
-        {
-            RpcResponse::MultisigPlan(plan) => Ok(plan),
+        request: MultisigSignRequest,
+    ) -> Result<MultisigSignedSpend, RpcError> {
+        match self.request(RpcRequest::SignMultisig { request }).await? {
+            RpcResponse::MultisigSignedSpend(signed) => Ok(signed),
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
 
-    /// Build and broadcast a multisig spend carrying offline signatures.
+    /// Aggregate independently created signatures into a multisig transaction.
     pub async fn spend_multisig(
         &self,
         request: MultisigSpendRequest,
-    ) -> Result<MultisigReceipt, RpcError> {
+    ) -> Result<Transaction, RpcError> {
         match self.request(RpcRequest::SpendMultisig { request }).await? {
-            RpcResponse::MultisigReceipt(receipt) => Ok(receipt),
+            RpcResponse::Transaction(tx) => Ok(tx),
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
+}
+
+fn multisig_policy(threshold: u8, keys: &[PublicKey]) -> Result<MultisigPolicy, MultisigError> {
+    MultisigPolicy::new(threshold, keys.to_vec())
+}
+
+fn create_multisig(
+    indexer: &impl Indexer,
+    request: &MultisigCreateRequest,
+) -> Result<(MultisigPlan, Transaction), MultisigError> {
+    let policy = multisig_policy(request.threshold, &request.keys)?;
+    let (plan, transaction) =
+        helm_core::multisig::create(indexer, &policy, request.amount, &request.secret_key)?;
+    Ok((plan.into(), transaction))
+}
+
+fn sign_multisig(
+    indexer: &impl Indexer,
+    request: &MultisigSignRequest,
+) -> Result<MultisigSignedSpend, MultisigError> {
+    let policy = multisig_policy(request.spend.threshold, &request.spend.keys)?;
+    let plan = helm_core::multisig::prepare(
+        indexer,
+        &policy,
+        request.spend.amount,
+        &request.spend.recipient,
+        &request.spend.inputs,
+    )?;
+    let (index, signature) = helm_core::multisig::sign(&plan, &request.secret_key)?;
+
+    Ok(MultisigSignedSpend {
+        plan: plan.into(),
+        signature: MultisigSignature { index, signature },
+    })
+}
+
+fn build_multisig_spend(
+    indexer: &impl Indexer,
+    request: &MultisigSpendRequest,
+) -> Result<Transaction, MultisigError> {
+    let policy = multisig_policy(request.spend.threshold, &request.spend.keys)?;
+    let plan = helm_core::multisig::prepare(
+        indexer,
+        &policy,
+        request.spend.amount,
+        &request.spend.recipient,
+        &request.spend.inputs,
+    )?;
+    let signatures: Vec<(u8, Signature)> = request
+        .signatures
+        .iter()
+        .map(|entry| (entry.index, entry.signature))
+        .collect();
+
+    helm_core::multisig::build_spend(&plan, &signatures, request.expected_sighash)
+}
+
+fn multisig_error(error: MultisigError) -> RpcError {
+    RpcError::BadRequest(error.to_string())
 }
 
 /// Represents a full node in the Helm network.
@@ -913,8 +968,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 debug!("rpc_create_multisig");
                 let (plan, tx) = {
                     let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                    multisig::create(&*idxer, &request)
-                        .map_err(|err| RpcError::BadRequest(err.to_string()))?
+                    create_multisig(&*idxer, &request).map_err(multisig_error)?
                 };
                 let transaction_hash = self.broadcast_transaction(tx, swarm, &topic).await?;
                 Ok(RpcResponse::MultisigReceipt(MultisigReceipt {
@@ -922,25 +976,19 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     transaction_hash,
                 }))
             }
-            RpcRequest::PlanMultisigSpend { request } => {
-                debug!("rpc_plan_multisig_spend");
+            RpcRequest::SignMultisig { request } => {
+                debug!("rpc_sign_multisig");
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                let plan = multisig::plan(&*idxer, &request)
-                    .map_err(|err| RpcError::BadRequest(err.to_string()))?;
-                Ok(RpcResponse::MultisigPlan(plan.into()))
+                let signed = sign_multisig(&*idxer, &request).map_err(multisig_error)?;
+                Ok(RpcResponse::MultisigSignedSpend(signed))
             }
             RpcRequest::SpendMultisig { request } => {
                 debug!("rpc_spend_multisig");
-                let (plan, tx) = {
+                let tx = {
                     let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                    multisig::spend(&*idxer, &request)
-                        .map_err(|err| RpcError::BadRequest(err.to_string()))?
+                    build_multisig_spend(&*idxer, &request).map_err(multisig_error)?
                 };
-                let transaction_hash = self.broadcast_transaction(tx, swarm, &topic).await?;
-                Ok(RpcResponse::MultisigReceipt(MultisigReceipt {
-                    plan,
-                    transaction_hash,
-                }))
+                Ok(RpcResponse::Transaction(tx))
             }
             RpcRequest::Dial { remote_multiaddr } => {
                 let remote_multiaddr = remote_multiaddr

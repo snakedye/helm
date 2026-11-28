@@ -101,13 +101,17 @@ enum MultisigCommand {
         secret_key: String,
     },
 
-    /// Print the exact input set and sighash for offline signing.
-    Sighash {
+    /// Sign a multisig spend with one key and print its indexed signature.
+    Sign {
         #[command(flatten)]
         args: MultisigSpendArgs,
+
+        /// Secret key of one signer in the policy (hex, 32 bytes).
+        #[arg(long)]
+        secret_key: String,
     },
 
-    /// Broadcast a multisig spend carrying offline signatures.
+    /// Aggregate independently created signatures and broadcast the spend.
     Spend {
         #[command(flatten)]
         args: MultisigSpendArgs,
@@ -116,7 +120,7 @@ enum MultisigCommand {
         #[arg(long = "signature", required = true)]
         signatures: Vec<String>,
 
-        /// Sighash printed by the `sighash` command. Aborts if the rebuilt transaction differs.
+        /// Sighash printed by the `sign` command. Aborts if the rebuilt transaction differs.
         #[arg(long = "sighash")]
         expected_sighash: Option<String>,
     },
@@ -307,6 +311,18 @@ struct MultisigPlan {
 }
 
 #[derive(Deserialize)]
+struct MultisigSignature {
+    index: u8,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct MultisigSignedSpend {
+    plan: MultisigPlan,
+    signature: MultisigSignature,
+}
+
+#[derive(Deserialize)]
 struct MultisigReceipt {
     plan: MultisigPlan,
     transaction_hash: String,
@@ -417,45 +433,40 @@ fn signature_entries(signatures: &[String]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn multisig_spend_body(
-    args: &MultisigSpendArgs,
-    signatures: Option<&[String]>,
-    expected_sighash: Option<&str>,
-) -> serde_json::Value {
-    let mut body = serde_json::json!({
+fn multisig_spend_body(args: &MultisigSpendArgs) -> serde_json::Value {
+    serde_json::json!({
         "threshold": args.threshold,
         "keys": &args.keys,
         "amount": args.amount,
         "recipient": &args.address,
         "inputs": pinned_inputs(&args.inputs),
-    });
-
-    if let Some(signatures) = signatures {
-        body["signatures"] = serde_json::Value::Array(signature_entries(signatures));
-
-        if let Some(expected) = expected_sighash {
-            body["expected_sighash"] = serde_json::Value::String(expected.to_string());
-        }
-    }
-
-    body
+    })
 }
 
-fn cmd_multisig_sighash(peer: &str, args: &MultisigSpendArgs) {
+fn cmd_multisig_sign(peer: &str, args: &MultisigSpendArgs, secret_key: &str) {
     let base = base_url(peer);
     let client = build_client();
-    let body = multisig_spend_body(args, None, None);
-    let plan: MultisigPlan = post_json(
+    let mut body = multisig_spend_body(args);
+    body["secret_key"] = serde_json::Value::String(secret_key.to_string());
+    let signed: MultisigSignedSpend = post_json(
         &client,
-        format!("{base}/multisig/plan"),
+        format!("{base}/multisig/sign"),
         &body,
-        "plan multisig spend",
+        "sign multisig spend",
     );
 
-    print_plan(&plan);
-    print_section("Offline Signing");
-    println!("│  Sign the digest with each key, then broadcast with:");
-    println!("│  multisig spend ... --signature INDEX:HEX");
+    print_plan(&signed.plan);
+    print_section("Signature");
+    print_entry("Key Index", &signed.signature.index.to_string());
+    print_entry(
+        "Entry",
+        &format!("{}:{}", signed.signature.index, signed.signature.signature),
+    );
+    println!("│  Collect m entries, then aggregate and broadcast with:");
+    println!(
+        "│  multisig spend ... --signature INDEX:HEX --sighash {}",
+        signed.plan.sighash
+    );
     print_end_section();
 }
 
@@ -467,18 +478,28 @@ fn cmd_multisig_spend(
 ) {
     let base = base_url(peer);
     let client = build_client();
-    let body = multisig_spend_body(args, Some(signatures), expected_sighash);
-    let receipt: MultisigReceipt = post_json(
+    let mut body = multisig_spend_body(args);
+    body["signatures"] = serde_json::Value::Array(signature_entries(signatures));
+    if let Some(expected) = expected_sighash {
+        body["expected_sighash"] = serde_json::Value::String(expected.to_string());
+    }
+    let tx: Transaction = post_json(
         &client,
         format!("{base}/multisig/spend"),
         &body,
-        "spend multisig transaction",
+        "build multisig transaction",
     );
 
-    print_plan(&receipt.plan);
+    print_section("Multisig Spend");
+    print_entry("Transaction Hash", &hex::encode_prefixed(tx.hash()));
+    print_entry("Inputs", &tx.inputs.len().to_string());
+    print_entry("Outputs", &tx.outputs.len().to_string());
+    print_end_section();
+
+    let broadcasted_hash = broadcast_transaction(&client, &base, &tx);
     print_section("Broadcast Status");
     print_entry("Status", "✓ Success");
-    print_entry("Transaction Hash", &receipt.transaction_hash);
+    print_entry("Transaction Hash", &hex::encode_prefixed(broadcasted_hash));
     print_end_section();
 }
 
@@ -524,7 +545,9 @@ fn main() {
                 amount,
                 secret_key,
             } => cmd_multisig_create(&cli.peer, threshold, &keys, amount, &secret_key),
-            MultisigCommand::Sighash { args } => cmd_multisig_sighash(&cli.peer, &args),
+            MultisigCommand::Sign { args, secret_key } => {
+                cmd_multisig_sign(&cli.peer, &args, &secret_key)
+            }
             MultisigCommand::Spend {
                 args,
                 signatures,
