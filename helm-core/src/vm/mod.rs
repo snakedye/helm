@@ -8,6 +8,7 @@ mod scanner;
 mod stack;
 
 use crate::ledger::Indexer;
+use crate::multisig::{witness_key_section_size, witness_size};
 use blake2::Digest;
 use ed25519_dalek::Verifier;
 use op::Op;
@@ -524,8 +525,8 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .address();
 
                     let witness = input.witness.as_slice();
-                    let key_bytes = 32 * (n - 1);
-                    let expected_len = key_bytes + 65 * m;
+                    let key_bytes = witness_key_section_size(n);
+                    let expected_len = witness_size(m, n);
                     if expected_len > MAX_WITNESS_SIZE || witness.len() != expected_len {
                         return Err(ExecError::new(op, &stack));
                     }

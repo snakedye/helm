@@ -141,11 +141,7 @@ pub fn serialize_hashes_to_hex<S>(hashes: &[Hash], serializer: S) -> Result<S::O
 where
     S: serde::Serializer,
 {
-    hashes
-        .iter()
-        .map(hex::encode)
-        .collect::<Vec<_>>()
-        .serialize(serializer)
+    hashes.iter().map(hex::encode).collect::<Vec<_>>().serialize(serializer)
 }
 
 /// Deserialize a hexadecimal string into a fixed-size array.

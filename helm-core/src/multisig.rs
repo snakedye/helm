@@ -6,20 +6,35 @@ threshold and key count, and whose commitment binds the complete key list. It
 also encodes the canonical witness layout that the
 `OP_CHECKMULTISIGVERIFY` VM primitive consumes.
 
+# Consensus activation
+
+`OP_CHECKMULTISIGVERIFY` is a consensus change. Nodes that predate the opcode
+treat its byte as the end of the script and accept the spend without verifying
+it. Do not use this policy on a live network until a coordinated activation
+makes every validating node enforce the opcode; otherwise an old node can
+accept a spend that upgraded nodes reject.
+
+# Caller obligations
+
 The key list is not recoverable from the 32-byte commitment. Callers must keep
 the [`MultisigPolicy`] off-chain to identify eligible keys and build witnesses.
+
+[`MultisigPolicy::witness`] returns only keys 2..=n and the indexed signature
+entries. The caller must also set the spending [`Input`]'s Public Key field to
+the first element of [`MultisigPolicy::keys`], so that the commitment covers
+the complete key list. The Input Signature field is unused by this policy and
+may remain zero-filled.
+
+[`Input`]: crate::Input
 */
 
 use blake2::{Blake2s256, Digest};
 
 use crate::{
     PublicKey, Signature,
-    transaction::Output,
+    transaction::{MAX_WITNESS_SIZE, Output},
     vm::op::{OP_CHECKMULTISIGVERIFY, OP_SIGHASH_ALL},
 };
-
-/// Maximum size of an input witness in bytes.
-pub const MAX_MULTISIG_WITNESS_SIZE: usize = 1024;
 
 /// Error returned by [`MultisigPolicy`] construction and witness encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +81,7 @@ impl core::fmt::Display for MultisigError {
                 size,
             } => write!(
                 f,
-                "{threshold}-of-{key_count} multisig witness is {size} bytes, exceeding {MAX_MULTISIG_WITNESS_SIZE}"
+                "{threshold}-of-{key_count} multisig witness is {size} bytes, exceeding {MAX_WITNESS_SIZE}"
             ),
             MultisigError::InvalidSignatureCount { expected, actual } => write!(
                 f,
@@ -117,8 +132,8 @@ impl MultisigPolicy {
             }
         }
 
-        let size = witness_size(threshold, keys.len());
-        if size > MAX_MULTISIG_WITNESS_SIZE {
+        let size = witness_size(threshold as usize, keys.len());
+        if size > MAX_WITNESS_SIZE {
             return Err(MultisigError::WitnessTooLarge {
                 threshold,
                 key_count: keys.len(),
@@ -145,7 +160,7 @@ impl MultisigPolicy {
     }
 
     /// Builds the version 2 Script Output controlled by this policy.
-    pub fn output(&self, amount: u64) -> Output {
+    pub fn script_output(&self, amount: u64) -> Output {
         Output::new_v2_with_commitment(amount, &self.script(), &self.commitment())
     }
 
@@ -155,6 +170,13 @@ impl MultisigPolicy {
     /// key index into [`MultisigPolicy::keys`] and the Ed25519 signature made
     /// by that key. Entries are sorted by index; duplicate and out-of-range
     /// indexes are rejected.
+    ///
+    /// The returned witness carries keys 2..=n but not the first key. The
+    /// caller must set the spending [`Input`]'s Public Key field to the first
+    /// element of [`MultisigPolicy::keys`]; otherwise the VM cannot rebuild
+    /// the committed key list and the spend is rejected.
+    ///
+    /// [`Input`]: crate::Input
     pub fn witness(&self, signatures: &[(u8, Signature)]) -> Result<Vec<u8>, MultisigError> {
         if signatures.len() != self.threshold as usize {
             return Err(MultisigError::InvalidSignatureCount {
@@ -179,7 +201,8 @@ impl MultisigPolicy {
             }
         }
 
-        let mut witness = Vec::with_capacity(witness_size(self.threshold, self.keys.len()));
+        let mut witness =
+            Vec::with_capacity(witness_size(self.threshold as usize, self.keys.len()));
         for key in &self.keys[1..] {
             witness.extend_from_slice(key);
         }
@@ -208,8 +231,14 @@ impl MultisigPolicy {
     }
 }
 
-fn witness_size(threshold: u8, key_count: usize) -> usize {
-    32 * (key_count - 1) + 65 * threshold as usize
+/// Number of witness bytes occupied by keys 2..=n.
+pub(crate) fn witness_key_section_size(key_count: usize) -> usize {
+    32 * key_count.saturating_sub(1)
+}
+
+/// Exact canonical witness length for an m-of-n policy.
+pub(crate) fn witness_size(threshold: usize, key_count: usize) -> usize {
+    witness_key_section_size(key_count) + 65 * threshold
 }
 
 #[cfg(test)]
@@ -337,7 +366,7 @@ mod tests {
     #[test]
     fn output_carries_script_layout_and_key_commitment() {
         let policy = MultisigPolicy::new(2, vec![key(3), key(1), key(2)]).unwrap();
-        let output = policy.output(42);
+        let output = policy.script_output(42);
 
         assert_eq!(output.amount(), 42);
         assert_eq!(output.version(), crate::Version::TWO);

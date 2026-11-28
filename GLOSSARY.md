@@ -92,8 +92,20 @@ The Ed25519 key revealed by an **Input** to satisfy a **Spending Condition**, an
 _Avoid_: account key
 
 **Witness**:
-Extra input data required by a witness-script **Spending Condition**, beyond the **Signature**.
+Extra input data required by a **Spending Condition**, beyond the **Signature**. A witness-script **Output** commits to it, and a **Multisig Policy** spend uses it to carry keys 2..=n and the indexed **Signatures**.
 _Avoid_: signature, proof
+
+**Multisig Policy**:
+An m-of-n **Spending Condition** committing to a sorted, duplicate-free list of **Public Keys**, where any m distinct keys may authorize a spend. It is encoded as a version 2 **Script Output** using `OP_CHECKMULTISIGVERIFY`.
+_Avoid_: multisig wallet, shared key
+
+**Threshold**:
+The number m of distinct **Signatures** a **Multisig Policy** requires, with `1 <= m <= n` for n committed keys.
+_Avoid_: quorum, minimum signatures
+
+**Key Index**:
+The one-based position of a **Public Key** in a **Multisig Policy**'s sorted key list. Each witness signature entry carries the **Key Index** of its signing key, and entries must be in strictly ascending index order.
+_Avoid_: key slot, signer number
 
 **Fee**:
 The value of a **Transaction**'s **Inputs** minus its **Outputs**, paid to the miner of the **Block** that includes it. The miner claims fees in the same output as the **Miner Reward**.

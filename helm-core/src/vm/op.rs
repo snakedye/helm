@@ -242,7 +242,12 @@ impl core::convert::TryFrom<u8> for Op<'_> {
             OP_PUSH_SIG => Ok(Op::PushSig),
 
             OP_CHECKSIG => Ok(Op::CheckSig),
-            OP_CHECKMULTISIGVERIFY => Ok(Op::CheckMultisigVerify(0, 0)), // placeholder; Scanner must read 2 bytes after opcode
+            // Opcodes with immediates are decoded by the Scanner, which reads
+            // the operand bytes and constructs the real operation. `TryFrom`
+            // only sees the opcode byte, so it necessarily returns a
+            // zero-operand placeholder here, as it does for other immediate
+            // opcodes.
+            OP_CHECKMULTISIGVERIFY => Ok(Op::CheckMultisigVerify(0, 0)),
             OP_HASH_B2 => Ok(Op::HashB2),
             OP_EQUAL => Ok(Op::Equal),
             OP_GREATER => Ok(Op::Greater),

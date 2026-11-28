@@ -115,6 +115,14 @@ Neither exists today. A new output version is unspendable on old nodes; they rej
 
 The whitepaper's statement that the VM enables multisig (`WHITEPAPER.md:54`) is true only in the co-signing and threshold-signature senses. It is not true for arbitrary m-of-n enforced by one output.
 
+## Deployment note for `OP_CHECKMULTISIGVERIFY` (issue #47)
+
+Issue #47 implements the general on-chain option as `OP_CHECKMULTISIGVERIFY` with immediate `m` and `n` operands, plus the public `MultisigPolicy` helper in `helm-core/src/multisig.rs`. It is a consensus change even though it fits the existing version 2 script field.
+
+Activation is a prerequisite, not part of this implementation. Until a coordinated upgrade makes every validating node run the new opcode, old nodes treat its byte as the end of the script (`helm-core/src/vm/scanner.rs`) and accept the spend without verifying the key commitment or signatures. Deploying an output that uses the opcode before activation therefore risks a consensus split: upgraded nodes reject spends that old nodes accept. Node operators and wallet developers must not create such outputs on a live network until activation is scheduled and enforced. Unknown-opcode fail-closed behavior remains a separate prerequisite.
+
+Wallet callers must also follow the witness convention exactly. `MultisigPolicy::witness` returns keys 2..=n followed by the indexed signature entries, and the caller must set the spending Input's Public Key field to the first sorted key from `MultisigPolicy::keys`. The Input Signature field is unused and may stay zero-filled.
+
 ## Recommendation
 
 For a transaction that needs several parties to sign the same payment, use multiple inputs. It needs no protocol change, each signature commits to the same outputs, and the transaction is atomic.
