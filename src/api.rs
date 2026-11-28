@@ -53,6 +53,8 @@ pub fn router(state: RpcClient) -> Router {
         .route("/outputs/search", post(search_outputs))
         .route("/blocks/{hash}", get(get_block))
         .route("/transactions", post(send_raw_tx))
+        .route("/multisig/plan", post(plan_multisig))
+        .route("/multisig/spend", post(spend_multisig))
         .with_state(state)
 }
 
@@ -117,4 +119,18 @@ async fn send_raw_tx(
     let body = Json(h);
     let resp = (StatusCode::CREATED, [(LOCATION, location.as_str())], body).into_response();
     Ok(resp)
+}
+
+async fn plan_multisig(
+    State(client): State<RpcClient>,
+    Json(request): Json<protocol::MultisigSpend>,
+) -> Result<Json<protocol::MultisigPlan>, ApiError> {
+    Ok(Json(client.plan_multisig(request).await?))
+}
+
+async fn spend_multisig(
+    State(client): State<RpcClient>,
+    Json(request): Json<protocol::MultisigSpendRequest>,
+) -> Result<Json<Transaction>, ApiError> {
+    Ok(Json(client.spend_multisig(request).await?))
 }

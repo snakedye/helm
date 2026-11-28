@@ -38,11 +38,15 @@ pub fn mining_solution(prev_block_hash: &Hash, pubkey: &PublicKey, nonce: &[u8])
 }
 
 /// Mines a new transaction to a specified public key.
+///
+/// `fees` is the total fee collected from the non-mining transactions included
+/// in the block. It is paid to the miner in the same output as the block reward.
 pub fn build_mining_tx<R>(
     secret_key: &[u8; 32],
     prev_block_hash: &Hash,
     prev_tx_hash: &TransactionHash,
     lead_output: &Output,
+    fees: u64,
     new_mask: Option<&Hash>,
     range: R,
 ) -> Option<Transaction>
@@ -61,7 +65,7 @@ where
         nonce[..8].copy_from_slice(&attempt.to_be_bytes());
         let solution = mining_solution(prev_block_hash, &pk_bytes, &nonce);
 
-        // Check mask against the raw public key bytes (WHITEPAPER semantics)
+        // Check the solution against the mask (every set mask bit must be zero).
         if matches_mask(&mask, &solution) {
             let lead_utxo_id = OutputId {
                 tx_hash: *prev_tx_hash,
@@ -71,9 +75,16 @@ where
             let reward = calculate_reward(&mask);
             let new_supply = lead_output.amount.saturating_sub(reward);
 
-            // Build outputs: new mint (carry forward mask) and miner reward
+            // Build outputs: new mint (carry forward mask) and miner reward + fees.
+            // Cap the miner output so the transaction cannot create more than the
+            // spent LUTXO plus the collected fees.
+            let max_miner_amount = lead_output
+                .amount
+                .saturating_add(fees)
+                .saturating_sub(new_supply);
+            let miner_amount = reward.saturating_add(fees).min(max_miner_amount);
             let new_mint_output = Output::new_v0(new_supply, new_mask.unwrap_or(&mask), &nonce);
-            let miner_reward_output = Output::new_v1(reward.min(new_supply), &pk_bytes, &[0; 32]);
+            let miner_reward_output = Output::new_v1(miner_amount, &pk_bytes, &[0; 32]);
             let outputs = vec![new_mint_output, miner_reward_output];
 
             // Compute sighash
@@ -116,6 +127,7 @@ pub fn build_next_block<L: Indexer>(
         &prev_block_hash,
         &lead_output_id.tx_hash,
         &lead_output,
+        0,
         mask,
         range,
     )?;
@@ -158,6 +170,7 @@ mod tests {
             &prev_block_hash,
             &prev_tx_hash,
             &prev_mint_output,
+            0,
             None,
             0..1,
         );
@@ -184,6 +197,38 @@ mod tests {
     }
 
     #[test]
+    fn test_build_mining_tx_claims_fees_with_reward() {
+        let mask = [0; 32];
+        let prev_mint_output = Output::new_v0(100, &mask, &[0; 32]);
+        let funding_tx = Transaction {
+            inputs: vec![],
+            outputs: vec![prev_mint_output],
+        };
+        let prev_tx_hash = funding_tx.hash();
+        let prev_block_hash = [0u8; 32];
+        let fees = 7;
+
+        let tx = build_mining_tx(
+            &[0u8; 32],
+            &prev_block_hash,
+            &prev_tx_hash,
+            &prev_mint_output,
+            fees,
+            None,
+            0..1,
+        )
+        .expect("mining should find a solution for a permissive mask");
+
+        let reward = calculate_reward(&mask);
+        assert_eq!(tx.outputs[0].amount(), 100u64.saturating_sub(reward));
+        assert_eq!(tx.outputs[1].amount(), reward + fees);
+        assert_eq!(
+            tx.outputs.iter().map(Output::amount).sum::<u64>(),
+            100 + fees
+        );
+    }
+
+    #[test]
     fn test_build_mining_tx_deterministic_zero_attempts_returns_none() {
         let mask = [0x00u8; 32];
         let prev_mint_output = Output {
@@ -204,6 +249,7 @@ mod tests {
             &prev_block_hash,
             &prev_tx_hash,
             &prev_mint_output,
+            0,
             None,
             0..0,
         );
@@ -241,6 +287,7 @@ mod tests {
             &prev_block_hash,
             &prev_tx_hash,
             &prev_mint_output,
+            0,
             None,
             0..max_attempts,
         );

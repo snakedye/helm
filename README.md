@@ -86,6 +86,43 @@ docker run -d --name helm-node \
 cargo run -p helm-cli -- --help
 ```
 
+### Multisig transactions
+
+`helm-cli` can fund an m-of-n multisig output, sign a spend independently with
+each policy key, and aggregate the signatures into one transaction. The node
+builds each transaction and broadcasts the funding step; the final spend is
+broadcast through the standard transaction endpoint. Signer secret keys and
+signatures are sent to the node, so use a trusted node. The network must have
+`OP_CHECKMULTISIGVERIFY` activated.
+
+```sh
+# Lock funds in a 2-of-3 output.
+helm-cli http://127.0.0.1:3000 multisig create \
+  --threshold 2 \
+  --key <PUBKEY_1> --key <PUBKEY_2> --key <PUBKEY_3> \
+  --amount 1000 \
+  --secret-key <FUNDING_SECRET>
+
+# Sign independently with each policy key. Run once per signer and collect the
+# INDEX:SIGNATURE entries. Every signer must use the same spend arguments.
+helm-cli http://127.0.0.1:3000 multisig sign \
+  --threshold 2 \
+  --key <PUBKEY_1> --key <PUBKEY_2> --key <PUBKEY_3> \
+  --amount 400 \
+  --address <RECIPIENT_ADDRESS> \
+  --secret-key <SIGNER_SECRET>
+
+# Aggregate m signatures and broadcast. Key indexes are one-based and follow
+# the sorted key list printed by the sign command.
+helm-cli http://127.0.0.1:3000 multisig spend \
+  --threshold 2 \
+  --key <PUBKEY_1> --key <PUBKEY_2> --key <PUBKEY_3> \
+  --amount 400 \
+  --address <RECIPIENT_ADDRESS> \
+  --signature 1:<SIGNATURE> --signature 3:<SIGNATURE> \
+  --sighash <SIGHASH>
+```
+
 ## Resources
 - [Bitcoin Whitepaper](https://bitcoin.org/bitcoin.pdf)
 - [HELM Whitepaper](./WHITEPAPER.md)

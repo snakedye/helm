@@ -8,6 +8,7 @@ mod scanner;
 mod stack;
 
 use crate::ledger::Indexer;
+use crate::multisig::{witness_key_section_size, witness_size};
 use blake2::Digest;
 use ed25519_dalek::Verifier;
 use op::Op;
@@ -15,7 +16,7 @@ use scanner::Scanner;
 use serde::Serialize;
 use stack::{Stack, TakeStackIter};
 
-use super::transaction::{Input, Output, Transaction, sighash};
+use super::transaction::{Input, MAX_WITNESS_SIZE, Output, Transaction, sighash};
 
 const MAX_VALUE_SIZE: usize = 1024;
 
@@ -500,6 +501,88 @@ impl<'a, I: Indexer> Vm<'a, I> {
 
                     let result = verifying_key.verify(sighash, &signature).is_ok();
                     return self.exec(iter, parent3.push(result.into()));
+                }
+                Op::CheckMultisigVerify(m, n) => {
+                    // Pops the 32-byte sighash; multisig verification does not
+                    // leave a boolean result on the stack.
+                    let (sighash_val, parent) = Self::pop_stack(op, stack)?;
+                    let sighash = match sighash_val {
+                        StackValue::Bytes(bytes) if bytes.len() == 32 => bytes,
+                        _ => return Err(ExecError::new(op, &stack)),
+                    };
+
+                    let m = m as usize;
+                    let n = n as usize;
+                    if m == 0 || n == 0 || m > n {
+                        return Err(ExecError::new(op, &stack));
+                    }
+
+                    let input = self.get_input();
+                    let commitment = *self
+                        .indexer
+                        .get_output(&input.output_id)
+                        .ok_or_else(|| ExecError::new(op, &stack))?
+                        .address();
+
+                    let witness = input.witness.as_slice();
+                    let key_bytes = witness_key_section_size(n);
+                    let expected_len = witness_size(m, n);
+                    if expected_len > MAX_WITNESS_SIZE || witness.len() != expected_len {
+                        return Err(ExecError::new(op, &stack));
+                    }
+
+                    // The input public key is key 1; the witness carries keys
+                    // 2..=n. The complete list must be strictly ascending.
+                    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(n);
+                    keys.push(input.public_key);
+                    let mut hasher = blake2::Blake2s256::new();
+                    hasher.update(input.public_key);
+                    let mut previous = input.public_key;
+                    for chunk in witness[..key_bytes].chunks_exact(32) {
+                        if chunk <= previous.as_slice() {
+                            return Err(ExecError::new(op, &stack));
+                        }
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(chunk);
+                        hasher.update(key);
+                        keys.push(key);
+                        previous = key;
+                    }
+                    let commitment_hash: [u8; 32] = hasher.finalize().into();
+                    if commitment_hash != commitment {
+                        return Err(ExecError::new(op, &stack));
+                    }
+
+                    // Validate the full signature layout and every index before
+                    // performing any signature verification.
+                    let mut entries: Vec<(usize, [u8; 64])> = Vec::with_capacity(m);
+                    let mut previous_index = 0usize;
+                    for entry in witness[key_bytes..].chunks_exact(65) {
+                        let index = entry[0] as usize;
+                        if index == 0
+                            || index > n
+                            || (!entries.is_empty() && index <= previous_index)
+                        {
+                            return Err(ExecError::new(op, &stack));
+                        }
+                        let mut signature = [0u8; 64];
+                        signature.copy_from_slice(&entry[1..]);
+                        entries.push((index, signature));
+                        previous_index = index;
+                    }
+
+                    for (index, signature) in entries {
+                        let signature = ed25519_dalek::Signature::from_slice(&signature)
+                            .map_err(|_| ExecError::new(op, &stack))?;
+                        let verifying_key =
+                            ed25519_dalek::VerifyingKey::from_bytes(&keys[index - 1])
+                                .map_err(|_| ExecError::new(op, &stack))?;
+                        if verifying_key.verify(sighash, &signature).is_err() {
+                            return Err(ExecError::new(op, &stack));
+                        }
+                    }
+
+                    return self.exec(iter, *parent);
                 }
                 Op::HashB2 => {
                     let (value, parent) = Self::pop_stack(op, stack)?;
@@ -1411,5 +1494,18 @@ mod tests {
         let code = [OP_PUSH_BYTE, data[0], OP_READ_BYTE];
 
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(0xAB)));
+    }
+
+    #[test]
+    fn test_truncated_checkmultisigverify_fails_execution() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        let missing_n = [OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 2];
+        let missing_both = [OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY];
+
+        assert!(vm.run(&missing_n).is_err());
+        assert!(vm.run(&missing_both).is_err());
     }
 }

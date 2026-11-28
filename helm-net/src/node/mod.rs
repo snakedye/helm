@@ -151,13 +151,76 @@ impl RpcClient {
         }
     }
 
-    /// Fetch the transactions in the mempool.
-    pub async fn get_mempool(&self) -> Result<Vec<Transaction>, RpcError> {
+    /// Fetch the transactions in the mempool, with their fees.
+    pub async fn get_mempool(&self) -> Result<Vec<MempoolEntry>, RpcError> {
         match self.request(RpcRequest::GetMempool).await? {
             RpcResponse::Transactions(txs) => Ok(txs),
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
+
+    /// Build an unsigned multisig spend plan for local signing.
+    pub async fn plan_multisig(&self, request: MultisigSpend) -> Result<MultisigPlan, RpcError> {
+        match self.request(RpcRequest::PlanMultisig { request }).await? {
+            RpcResponse::MultisigPlan(plan) => Ok(plan),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Aggregate independently created signatures into a multisig transaction.
+    pub async fn spend_multisig(
+        &self,
+        request: MultisigSpendRequest,
+    ) -> Result<Transaction, RpcError> {
+        match self.request(RpcRequest::SpendMultisig { request }).await? {
+            RpcResponse::Transaction(tx) => Ok(tx),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+}
+
+fn multisig_policy(threshold: u8, keys: &[PublicKey]) -> Result<MultisigPolicy, MultisigError> {
+    MultisigPolicy::new(threshold, keys.to_vec())
+}
+
+fn plan_multisig(
+    indexer: &impl Indexer,
+    request: &MultisigSpend,
+) -> Result<MultisigPlan, MultisigError> {
+    let policy = multisig_policy(request.threshold, &request.keys)?;
+    let plan = helm_core::multisig::prepare(
+        indexer,
+        &policy,
+        request.amount,
+        &request.recipient,
+        &request.inputs,
+    )?;
+    Ok(plan.into())
+}
+
+fn build_multisig_spend(
+    indexer: &impl Indexer,
+    request: &MultisigSpendRequest,
+) -> Result<Transaction, MultisigError> {
+    let policy = multisig_policy(request.spend.threshold, &request.spend.keys)?;
+    let plan = helm_core::multisig::prepare(
+        indexer,
+        &policy,
+        request.spend.amount,
+        &request.spend.recipient,
+        &request.spend.inputs,
+    )?;
+    let signatures: Vec<(u8, Signature)> = request
+        .signatures
+        .iter()
+        .map(|entry| (entry.index, entry.signature))
+        .collect();
+
+    helm_core::multisig::build_spend(&plan, &signatures, request.expected_sighash)
+}
+
+fn multisig_error(error: MultisigError) -> RpcError {
+    RpcError::BadRequest(error.to_string())
 }
 
 /// Represents a full node in the Helm network.
@@ -682,6 +745,52 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         }
     }
 
+    /// Adds a transaction to the mempool, gossips it, and returns its hash.
+    async fn broadcast_transaction(
+        &mut self,
+        tx: Transaction,
+        swarm: &mut Swarm<EuppBehaviour>,
+        topic: &gossipsub::IdentTopic,
+    ) -> Result<TransactionHash, RpcError>
+    where
+        I: Indexer,
+    {
+        let tx_hash = tx.hash();
+        // Keep the lock order consistent with block processing
+        // (indexer first, then mempool) to avoid deadlocks.
+        let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+        let mut mempool = self.mempool.write().map_err(|_| RpcError::LockError)?;
+        match mempool.add(tx.clone(), &*idxer) {
+            Ok(_) => {
+                let msg = GossipMessage::Transaction(tx);
+                if let Err(err) = swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
+                {
+                    debug!(
+                        tx_hash = %hex::encode(tx_hash),
+                        error = ?err,
+                        "gossip_tx_publish_failed",
+                    );
+                }
+                info!(
+                    tx_hash = %hex::encode(tx_hash),
+                    "rpc_broadcast_tx_accepted",
+                );
+                Ok(tx_hash)
+            }
+            Err(err) => {
+                debug!(
+                    tx_hash = %hex::encode(tx_hash),
+                    error = ?err,
+                    "rpc_broadcast_tx_rejected",
+                );
+                Err(RpcError::BadRequest(err.to_string()))
+            }
+        }
+    }
+
     /// Handles incoming internal RPC requests.
     async fn handle_rpc_event(
         &mut self,
@@ -763,9 +872,18 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             }
             RpcRequest::GetMempool => {
                 debug!("rpc_get_mempool");
+                // Keep the lock order consistent with block processing
+                // (indexer first, then mempool) to avoid deadlocks.
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
-                let mempool = mp.get_transactions().map(|tx| tx.into_owned());
-                Ok(RpcResponse::Transactions(mempool.collect()))
+                let mempool = mp
+                    .get_transactions()
+                    .map(|tx| MempoolEntry {
+                        fee: tx.fee(&*idxer),
+                        transaction: tx.into_owned(),
+                    })
+                    .collect();
+                Ok(RpcResponse::Transactions(mempool))
             }
             RpcRequest::BroadcastBlock { block } => {
                 let block_hash = hex::encode(block.header().hash());
@@ -814,39 +932,22 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 }
             }
             RpcRequest::BroadcastTransaction { tx } => {
-                // Attempt to add to local mempool, then gossip.
-                let tx_hash = tx.hash();
-                let mut mempool = self.mempool.write().unwrap();
-                let idxer = self.indexer.read().unwrap();
-                match mempool.add(tx.clone(), &*idxer) {
-                    Ok(_) => {
-                        let msg = GossipMessage::Transaction(tx);
-                        if let Err(err) = swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
-                        {
-                            debug!(
-                                tx_hash = %hex::encode(tx_hash),
-                                error = ?err,
-                                "gossip_tx_publish_failed",
-                            );
-                        }
-                        info!(
-                            tx_hash = %hex::encode(tx_hash),
-                            "rpc_broadcast_tx_accepted",
-                        );
-                        Ok(RpcResponse::TransactionHash(tx_hash))
-                    }
-                    Err(err) => {
-                        debug!(
-                            tx_hash = %hex::encode(tx_hash),
-                            error = ?err,
-                            "rpc_broadcast_tx_rejected",
-                        );
-                        Err(RpcError::BadRequest(err.to_string()))
-                    }
-                }
+                let transaction_hash = self.broadcast_transaction(tx, swarm, &topic).await?;
+                Ok(RpcResponse::TransactionHash(transaction_hash))
+            }
+            RpcRequest::PlanMultisig { request } => {
+                debug!("rpc_plan_multisig");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let plan = plan_multisig(&*idxer, &request).map_err(multisig_error)?;
+                Ok(RpcResponse::MultisigPlan(plan))
+            }
+            RpcRequest::SpendMultisig { request } => {
+                debug!("rpc_spend_multisig");
+                let tx = {
+                    let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                    build_multisig_spend(&*idxer, &request).map_err(multisig_error)?
+                };
+                Ok(RpcResponse::Transaction(tx))
             }
             RpcRequest::Dial { remote_multiaddr } => {
                 let remote_multiaddr = remote_multiaddr

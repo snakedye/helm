@@ -335,7 +335,7 @@ where
                 .and_then(|utxo| utxo.mask().copied())
                 .as_ref()
                 .map_or(0, mask_difficulty);
-            let block_work = U256::new(1) << block_difficulty as usize;
+            let block_work = U256::new(1) << block_difficulty.min(256);
 
             // Verify the block
             block.verify(self)?;
@@ -370,7 +370,7 @@ where
                 prev_block_hash: header.prev_block_hash,
                 merkle_root: header.merkle_root,
                 lead_output: OutputId::new(block.transactions[0].hash(), 0),
-                cumulative_work: prev_cumulative_work + block_work,
+                cumulative_work: prev_cumulative_work.saturating_add(block_work),
                 available_supply,
                 height,
                 cursor,

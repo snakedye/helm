@@ -1312,6 +1312,7 @@ dependencies = [
  "const-hex",
  "helm-core",
  "reqwest",
+ "serde",
  "serde_json",
  "urlencoding",
 ]
@@ -1349,6 +1350,7 @@ dependencies = [
  "libp2p",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
