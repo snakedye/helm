@@ -37,6 +37,10 @@ pub trait Mempool: Send + Sync {
 }
 
 /// A simple in-memory mempool implementation.
+///
+/// Entries are verified when added and are not revalidated when the chain tip
+/// changes. A transaction spending the previous block's Lead UTXO can remain
+/// here until a block error clears the pool.
 pub type SimpleMempool = HashMap<TransactionHash, Transaction>;
 
 impl Mempool for SimpleMempool {

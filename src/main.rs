@@ -126,6 +126,10 @@ fn set_n_bits(arr: &mut [u8; 32], n: usize) {
     }
 }
 
+/// Conservative upper bound on the virtual size of the mining transaction plus
+/// the block header. Used to reserve space before selecting mempool transactions.
+const MINING_TX_RESERVE: usize = 260;
+
 /// Mine a block with the given difficulty.
 async fn mining_loop(
     sync: SyncHandle,
@@ -145,8 +149,8 @@ async fn mining_loop(
             debug!("Node is syncing; skipping mining iteration");
             continue;
         }
-        if let Ok(txs) = rpc_client.get_mempool().await {
-            if txs.is_empty() {
+        if let Ok(entries) = rpc_client.get_mempool().await {
+            if entries.is_empty() {
                 debug!("Mempool is empty; skipping mining iteration");
                 continue;
             }
@@ -156,15 +160,38 @@ async fn mining_loop(
                         .get_outputs(Query::TransactionID(block_summary.lead_tx_hash))
                         .await
                     {
-                        // Process outputs here
+                        // Select transactions and total their fees before mining, so
+                        // the miner output can claim the reward and the fees together.
+                        let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
+                        let mut selected = Vec::new();
+                        let mut fees = 0u64;
+                        for entry in entries {
+                            let tx_vsize = entry.transaction.vsize();
+                            if tx_vsize > remaining {
+                                break;
+                            }
+                            remaining -= tx_vsize;
+                            fees = fees.saturating_add(entry.fee);
+                            selected.push(entry.transaction);
+                        }
+
+                        if selected.is_empty() {
+                            debug!("No mempool transactions fit; skipping mining iteration");
+                            continue;
+                        }
+
+                        let prev_block_hash = block_summary.hash;
+                        let lead_tx_hash = block_summary.lead_tx_hash;
+                        let lead_output = outputs[0].output;
                         let start = OsRng.try_next_u64().unwrap() as usize;
 
                         let result = tokio::task::spawn_blocking(move || {
                             miner::build_mining_tx(
                                 &secret_key,
-                                &block_summary.hash,
-                                &block_summary.lead_tx_hash,
-                                &outputs[0].output,
+                                &prev_block_hash,
+                                &lead_tx_hash,
+                                &lead_output,
+                                fees,
                                 Some(&mask),
                                 start..start + BATCH_SIZE,
                             )
@@ -174,18 +201,8 @@ async fn mining_loop(
                         .flatten();
 
                         if let Some(mining_tx) = result {
-                            let mut block = Block::new(Version::ZERO, block_summary.hash);
+                            let mut block = Block::new(Version::ZERO, prev_block_hash);
                             block.transactions.push(mining_tx);
-
-                            // Calculate the remaining virtual size for the block
-                            let remaining = MAX_BLOCK_SIZE.saturating_sub(block.vsize());
-                            let selected = txs.into_iter().scan(remaining, |remaining, tx| {
-                                // Select transactions for the block
-                                let tx_vsize = tx.vsize();
-                                *remaining = remaining.saturating_sub(tx_vsize);
-                                (*remaining > 0).then_some(tx)
-                            });
-                            // Add the selected transactions to the block
                             block.transactions.extend(selected);
 
                             if let Err(err) = rpc_client.broadcast_block(block).await {

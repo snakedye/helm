@@ -1,0 +1,240 @@
+# HELM
+
+HELM is a UTXO ledger in which consensus is expressed through a single mutable mint output — the Lead UTXO — and a mask-based proof of work, with spending conditions enforced by a small stack machine.
+
+## Language
+
+### Blocks and chain
+
+**Block**:
+An ordered batch of **Transactions** linked to its parent **Block** by hash. The first **Transaction** of every non-genesis **Block** is its **Mining Transaction**.
+_Avoid_: batch, page
+
+**Block Header**:
+The minimal commitment to a **Block**: its protocol version, parent hash, and **Merkle Root**. A **Block** is identified by the hash of its **Block Header**.
+_Avoid_: block id, block summary
+
+**Genesis Block**:
+The **Block** whose parent hash is zero. It creates the first **LUTXO** and contains no **Mining Transaction**.
+_Avoid_: first block
+
+**Tip**:
+The **Block** at the head of the **Canonical Chain**.
+_Avoid_: head, latest block
+
+**Canonical Chain**:
+The chain from the **Genesis Block** to the **Tip** with the greatest **Cumulative Work**.
+_Avoid_: main chain, best chain
+
+**Height**:
+The number of **Blocks** between the **Genesis Block** and a given **Block**, with the **Genesis Block** at zero.
+_Avoid_: depth, block number
+
+**Merkle Tree**:
+The binary hash tree over a **Block**'s **Transactions** whose root is the **Merkle Root**.
+
+**Merkle Root**:
+The root hash of a **Block**'s **Merkle Tree**, committed to by the **Block Header**.
+_Avoid_: tx root
+
+**Merkle Proof**:
+A sequence of sibling hashes proving that a **Transaction** belongs to a **Block**'s **Merkle Root**.
+_Avoid_: inclusion proof
+
+### Transactions and outputs
+
+**Transaction**:
+A set of **Inputs** that consume existing **UTXOs** and a set of **Outputs** that create new ones.
+_Avoid_: transfer, payment
+
+**Input**:
+A reference to an existing **Output**, carrying the **Public Key**, **Signature**, and **Witness** offered to satisfy that **Output**'s **Spending Condition**.
+_Avoid_: spend, source
+
+**Output**:
+A spendable amount tagged with an **Output Version**, 32 bytes of **Output Data**, and a 32-byte **Output Commitment**. The version decides what those fields mean and how the amount may be spent.
+_Avoid_: coin, note
+
+**UTXO**:
+An **Output** that exists in the **UTXO Set** and has not yet been consumed by an **Input**.
+_Avoid_: coin, unspent output
+
+**UTXO Set**:
+The set of all **UTXOs** against which **Transactions** are validated.
+_Avoid_: state, database
+
+**Output ID**:
+The pair of creating **Transaction** hash and output index that uniquely names an **Output**.
+_Avoid_: outpoint, UTXO id
+
+**Transaction Hash**:
+The hash that identifies a **Transaction** and, together with an output index, forms an **Output ID**. **Signatures** are excluded so a child transaction can reference a parent before the parent is signed; the **Witness** is included, and a witness-script output fixes it through its **Address**.
+_Avoid_: txid
+
+**Sighash**:
+The digest that an **Input**'s **Signature** commits to. It covers the input outpoints and the **Outputs**, but not the **Witness** or the signing key.
+_Avoid_: message hash, preimage
+
+**Sighash All**:
+The **Sighash** variant that covers every **Input** and **Output** of a **Transaction**.
+_Avoid_: full sighash
+
+**Sighash Out**:
+The **Sighash** variant that covers only the **Outputs** of a **Transaction**.
+_Avoid_: outputs-only sighash
+
+**Signature**:
+An Ed25519 signature over an **Input**'s **Sighash**.
+_Avoid_: witness, proof
+
+**Public Key**:
+The Ed25519 key revealed by an **Input** to satisfy a **Spending Condition**, and the miner identity mixed into the **Mining Solution**.
+_Avoid_: account key
+
+**Witness**:
+Extra input data required by a witness-script **Spending Condition**, beyond the **Signature**.
+_Avoid_: signature, proof
+
+**Fee**:
+The value of a **Transaction**'s **Inputs** minus its **Outputs**, paid to the miner of the **Block** that includes it. The miner claims fees in the same output as the **Miner Reward**.
+_Avoid_: commission, tip
+
+**Double Spend**:
+Consuming the same **UTXO** with more than one **Input**.
+_Avoid_: replay
+
+### Outputs and spending
+
+**Output Version**:
+The protocol variant that fixes an **Output**'s **Spending Condition** and the meaning of its **Output Data** and **Output Commitment**. Version 0 is the **LUTXO**; version 1 is single-key; version 2 is script; version 3 is witness-script.
+_Avoid_: output type, script version
+
+**Output Data**:
+The first 32-byte payload of an **Output**: the next **Mask** on a **LUTXO**, the associated data on a single-key output, or the script on a scripted output.
+_Avoid_: metadata, payload
+
+**Output Commitment**:
+The second 32-byte payload of an **Output**: the **Address** on a spendable output, or the **Nonce** on a **LUTXO**.
+_Avoid_: hash, pubkey hash
+
+**Address**:
+The **Output Commitment** value used to look up an **Output**. On a **Single-Key Output** or **Witness Output** it also locks the output; on a **Script Output** the **Script** must enforce it, so it is only an index key.
+_Avoid_: public key, account, wallet
+
+**Spending Condition**:
+The rule an **Input** must satisfy to consume an **Output**, fixed by the **Output Version**.
+_Avoid_: script, lock
+
+**Single-Key Output**:
+A version 1 **Output** spendable by a **Signature** from the key named by its **Address** (P2PKH-style).
+_Avoid_: P2PK output, normal output
+
+**Script Output**:
+A version 2 **Output** spendable by satisfying a **Script** carried in its **Output Data** (P2SH-style). The **Address** is not enforced unless the script checks it.
+_Avoid_: smart contract output
+
+**Witness Output**:
+A version 3 **Output** spendable by a **Witness** whose hash the **Address** commits to (P2WSH-style).
+_Avoid_: segwit output
+
+**Covenant**:
+A **Spending Condition** that inspects the spending **Transaction**'s **Outputs**, thereby constraining how the value may be re-created.
+_Avoid_: contract
+
+### Lead UTXO and supply
+
+**Lead UTXO (LUTXO)**:
+The single, unowned mutable **Output** at index 0 of a **Block**'s first **Transaction**. It holds the **Mint Pool** and the **Mask** for the next **Block**; any key that satisfies that **Mask** may spend it, and every **Mining Transaction** consumes and recreates it.
+_Avoid_: mint output, minting output, lead output, coinbase, treasury
+
+**Mining Transaction**:
+The first **Transaction** of a non-genesis **Block**; it consumes the previous **LUTXO**, creates the next **LUTXO**, and pays the **Miner Reward**.
+_Avoid_: coinbase, reward transaction
+
+**Mint Pool**:
+The unmined supply held by the **LUTXO**. It shrinks by the **Miner Reward** on each **Block** and may be replenished by **Fees**.
+_Avoid_: reserve, treasury
+
+**Locked Supply**:
+The amount held by the current **LUTXO**, i.e. the size of the **Mint Pool**.
+_Avoid_: balance, reserve
+
+**Available Supply**:
+The **Indexer**'s running total of **Mint Pool** decreases since the **Genesis Block**.
+_Avoid_: circulating supply, total supply, money supply
+
+**Miner Reward**:
+The newly issued amount paid to a **Block**'s miner, set by the **Reward Curve** from the **Mask**'s **Difficulty** and taken from the **Mint Pool**.
+_Avoid_: block reward, subsidy, coinbase reward
+
+**Reward Curve**:
+The asymptotic function from a **Mask**'s **Difficulty** to the **Miner Reward**, with a minimum at zero difficulty and an upper cap.
+_Avoid_: emission schedule
+
+**Supply Preservation**:
+The rule that a **Block**'s new **LUTXO** amount must fall between the previous amount minus the maximum reward and the previous amount plus collected **Fees**.
+_Avoid_: inflation check, balance check
+
+### Consensus and mining
+
+**Chained Mask Proof of Work**:
+The consensus mechanism in which each **LUTXO** carries the **Mask** that the next **Block**'s miner must satisfy.
+_Avoid_: mining algorithm
+
+**Mask**:
+A 32-byte bit pattern defining a **Mining Challenge**; each set bit constrains the corresponding bit of the **Mining Solution** to zero.
+_Avoid_: target, threshold
+
+**Difficulty**:
+The number of set bits in a **Mask**, i.e. the number of constraints a miner must satisfy.
+_Avoid_: difficulty target
+
+**Mining Challenge**:
+The **Mask** that a **Block**'s miner must satisfy, carried by the previous **LUTXO**.
+_Avoid_: puzzle
+
+**Nonce**:
+The miner-chosen value combined with the previous **Block Header** hash and the miner's **Public Key** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
+_Avoid_: counter, salt
+
+**Mining Solution**:
+The hash of the previous **Block Header** hash, the miner's **Public Key**, and the **Nonce**, tested against the **Mask**.
+_Avoid_: proof, hash attempt
+
+**Proof of Work**:
+A **Mining Solution** that satisfies the **Mask**; publishing it in the new **LUTXO** proves the work.
+_Avoid_: puzzle solution
+
+**Cumulative Work**:
+The sum over a chain of `2^Difficulty` per **Block**; the **Canonical Chain** is the chain with the greatest **Cumulative Work**.
+_Avoid_: chain weight, total difficulty
+
+### Scripting and validation
+
+**VM**:
+The stack machine that evaluates **Spending Conditions** against a **Transaction** and the **UTXO Set**.
+_Avoid_: interpreter, engine
+
+**Script**:
+Bytecode evaluated by the **VM** to decide whether an **Input** may consume an **Output**.
+_Avoid_: program, code
+
+**Opcode**:
+A single **VM** instruction.
+_Avoid_: instruction code
+
+**Macro**:
+A bytecode sequence that the scanner expands into **Opcodes** before execution.
+_Avoid_: function, builtin
+
+**Ledger**:
+The authoritative record of all **Blocks**.
+_Avoid_: database, chain
+
+**Indexer**:
+The validating view of the **Ledger**'s state: the **UTXO Set**, **Block Metadata**, and **Tip**, used to check **Blocks** and **Transactions**.
+_Avoid_: database, store
+
+**Block Metadata**:
+The **Indexer**'s summary of a **Block**: **Height**, parent, **Cumulative Work**, **Available Supply**, **LUTXO** reference, and **Merkle Root**.
+_Avoid_: header, block info

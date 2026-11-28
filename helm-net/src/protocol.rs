@@ -101,6 +101,15 @@ impl<T: AsRef<BlockMetadata>> From<T> for BlockSummary {
     }
 }
 
+/// A mempool transaction together with the fee it pays.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MempoolEntry {
+    /// The transaction waiting in the mempool.
+    pub transaction: Transaction,
+    /// The fee paid by the transaction.
+    pub fee: u64,
+}
+
 /// Messages broadcast over gossipsub for all peers to see.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum GossipMessage {
@@ -195,8 +204,8 @@ pub enum RpcResponse {
     /// The hash of the broadcasted transaction.
     TransactionHash(TransactionHash),
 
-    /// All transactions currently in the mempool.
-    Transactions(Vec<Transaction>),
+    /// All transactions currently in the mempool, with their fees.
+    Transactions(Vec<MempoolEntry>),
 
     /// The summary of a block.
     BlockSummary(BlockSummary),

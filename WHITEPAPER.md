@@ -24,7 +24,17 @@ Policy summary:
   
 $$ S_{prev} - Reward \leq S_{next} \leq S_{prev} + \sum Fees $$
 
-Fees are the difference between input and output totals for non-mining transactions in a block; miners collect fees and may roll them back into the LUTXO to replenish the mint pool.
+Fees are the difference between input and output totals for non-mining transactions in a block; miners collect fees and may roll them back into the LUTXO to replenish the mint pool. The reference miner claims the collected fees in the same output as the block reward.
+
+### 2.3 Merkle commitment
+
+The block header commits to its transactions with a binary Merkle tree over their hashes. The construction is:
+
+- zero transactions: the root is 32 zero bytes;
+- one transaction: the root is that transaction's hash;
+- more than one: split the list at `floor(n / 2)`, compute the left and right roots recursively, and set the root to `Blake2s256(left_root || right_root)`.
+
+The last element is not duplicated when a level has an odd number of nodes. A Merkle proof is the list of sibling hashes from the leaf to the root, each tagged with whether it is the left or right sibling; verification recomputes the root in that order and compares it to the header.
 
 ## 3. Programmability: the HELM VM
 
@@ -51,16 +61,16 @@ HELM defines mining as a mask-based proof: miners must produce a candidate that 
 
 At a high level:
 
-- A mask encodes which bits in a miner's candidate are constrained: more set bits imply a stricter challenge.
+- A mask encodes which bits in a miner's candidate must be zero: each set bit adds one constraint, so more set bits imply a stricter challenge.
 - A miner's candidate (solution) is derived from the previous block context, the miner's identity (e.g., public key), and an arbitrary nonce; this candidate is tested against the mask.
 - When a miner finds a valid candidate, they include the corresponding proof/commitment in the new LUTXO created by their mining transaction.
 
-This design makes the mining challenge part of the spending semantics: to mine, a miner must legitimately spend the prior LUTXO and publish the proof as part of the new LUTXO.
+This design makes the mining challenge part of the spending semantics: the LUTXO is unowned, so any key that satisfies the carried mask may spend it, and the miner publishes the proof as part of the new LUTXO.
 
 #### 4.1.1 Proof-of-Work Verification
 
 $$
-\text{hash}(H(B_{n-1}), pk, nonce) \land M = M
+\text{hash}(H(B_{n-1}), pk, nonce) \land M = 0
 $$
 
 Where:
@@ -70,7 +80,7 @@ Where:
 - $nonce$ is an arbitrary value chosen by the miner,
 - $M$ is the mask defining the mining challenge,
 
-This equation ensures that the resulting hash, when masked, matches the mask $M$, thereby proving that the miner has met the required difficulty constraints.
+Here $\land$ is bitwise AND. Every bit set in $M$ must be zero in the resulting hash, so the masked hash is all zeroes. This proves that the miner has met the required difficulty constraints. Difficulty is the number of set bits in $M$; the direction of the constraint (zero rather than one) does not change the difficulty.
 
 
 

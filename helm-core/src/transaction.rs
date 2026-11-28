@@ -559,7 +559,7 @@ impl Transaction {
                     }
                     vm.run(&p2wsh()).and_then(|_| vm.run(&input.witness))
                 }
-                _ => unreachable!(),
+                _ => return Err(TransactionError::InvalidVersion(utxo.version.inner())),
             }
             .map_err(|err| TransactionError::Execution {
                 output_id: input.output_id,
@@ -845,6 +845,37 @@ mod tests {
         match spending_tx.verify(&indexer) {
             Err(TransactionError::Execution { .. }) => {}
             other => panic!("Expected Execution error, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_transaction_verify_unknown_output_version() {
+        let utxo_id = OutputId::new([1u8; 32], 0);
+        let mut indexer = MockIndexer::default();
+        indexer.insert(
+            utxo_id,
+            Output {
+                version: Version(4),
+                amount: 100,
+                data: [0u8; 32],
+                commitment: [0u8; 32],
+            },
+        );
+
+        let spending_tx = Transaction {
+            inputs: vec![
+                Input::builder()
+                    .with_output_id(utxo_id)
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            outputs: vec![Output::new_v1(99, &[0u8; 32], &[0u8; 32])],
+        };
+
+        match spending_tx.verify(&indexer) {
+            Err(TransactionError::InvalidVersion(4)) => {}
+            other => panic!("Expected InvalidVersion(4), got: {:?}", other),
         }
     }
 

@@ -151,8 +151,8 @@ impl RpcClient {
         }
     }
 
-    /// Fetch the transactions in the mempool.
-    pub async fn get_mempool(&self) -> Result<Vec<Transaction>, RpcError> {
+    /// Fetch the transactions in the mempool, with their fees.
+    pub async fn get_mempool(&self) -> Result<Vec<MempoolEntry>, RpcError> {
         match self.request(RpcRequest::GetMempool).await? {
             RpcResponse::Transactions(txs) => Ok(txs),
             resp => Err(RpcError::UnexpectedResponse(resp)),
@@ -763,9 +763,18 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             }
             RpcRequest::GetMempool => {
                 debug!("rpc_get_mempool");
+                // Keep the lock order consistent with block processing
+                // (indexer first, then mempool) to avoid deadlocks.
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
-                let mempool = mp.get_transactions().map(|tx| tx.into_owned());
-                Ok(RpcResponse::Transactions(mempool.collect()))
+                let mempool = mp
+                    .get_transactions()
+                    .map(|tx| MempoolEntry {
+                        fee: tx.fee(&*idxer),
+                        transaction: tx.into_owned(),
+                    })
+                    .collect();
+                Ok(RpcResponse::Transactions(mempool))
             }
             RpcRequest::BroadcastBlock { block } => {
                 let block_hash = hex::encode(block.header().hash());
