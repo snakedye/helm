@@ -927,7 +927,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let plan = multisig::plan(&*idxer, &request)
                     .map_err(|err| RpcError::BadRequest(err.to_string()))?;
-                Ok(RpcResponse::MultisigPlan(plan.into_plan()))
+                Ok(RpcResponse::MultisigPlan(plan.into()))
             }
             RpcRequest::SpendMultisig { request } => {
                 debug!("rpc_spend_multisig");

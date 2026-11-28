@@ -231,6 +231,25 @@ pub struct MultisigPlan {
     pub sighash: Hash,
 }
 
+impl MultisigPlan {
+    /// Builds a plan for `policy` from its selected inputs, outputs, and sighash.
+    pub fn new(
+        policy: &MultisigPolicy,
+        inputs: Vec<OutputEntry>,
+        outputs: Vec<Output>,
+        sighash: Hash,
+    ) -> Self {
+        Self {
+            threshold: policy.threshold(),
+            keys: policy.keys().to_vec(),
+            address: *policy.script_output(0).address(),
+            inputs,
+            outputs,
+            sighash,
+        }
+    }
+}
+
 /// A broadcast multisig transaction together with its plan.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultisigReceipt {

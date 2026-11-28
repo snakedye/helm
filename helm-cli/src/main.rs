@@ -57,6 +57,29 @@ enum Command {
     Info,
 }
 
+#[derive(clap::Args, Debug)]
+struct MultisigSpendArgs {
+    /// Number of signatures required (m).
+    #[arg(long)]
+    threshold: u8,
+
+    /// Public key taking part in the policy (hex, 32 bytes). Repeat for each key.
+    #[arg(long = "key", required = true)]
+    keys: Vec<String>,
+
+    /// Amount to send to the recipient.
+    #[arg(long)]
+    amount: u64,
+
+    /// Recipient address (commitment hash, hex, 32 bytes).
+    #[arg(long)]
+    address: String,
+
+    /// Pin an input as TX_HASH:INDEX. Repeat to spend a subset; defaults to every policy UTXO.
+    #[arg(long = "input")]
+    inputs: Vec<String>,
+}
+
 #[derive(Subcommand, Debug)]
 enum MultisigCommand {
     /// Lock funds from a single-key wallet in an m-of-n multisig output.
@@ -80,48 +103,14 @@ enum MultisigCommand {
 
     /// Print the exact input set and sighash for offline signing.
     Sighash {
-        /// Number of signatures required (m).
-        #[arg(long)]
-        threshold: u8,
-
-        /// Public key taking part in the policy (hex, 32 bytes). Repeat for each key.
-        #[arg(long = "key", required = true)]
-        keys: Vec<String>,
-
-        /// Amount to send to the recipient.
-        #[arg(long)]
-        amount: u64,
-
-        /// Recipient address (commitment hash, hex, 32 bytes).
-        #[arg(long)]
-        address: String,
-
-        /// Pin an input as TX_HASH:INDEX. Repeat to spend a subset; defaults to every policy UTXO.
-        #[arg(long = "input")]
-        inputs: Vec<String>,
+        #[command(flatten)]
+        args: MultisigSpendArgs,
     },
 
     /// Broadcast a multisig spend carrying offline signatures.
     Spend {
-        /// Number of signatures required (m).
-        #[arg(long)]
-        threshold: u8,
-
-        /// Public key taking part in the policy (hex, 32 bytes). Repeat for each key.
-        #[arg(long = "key", required = true)]
-        keys: Vec<String>,
-
-        /// Amount to send to the recipient.
-        #[arg(long)]
-        amount: u64,
-
-        /// Recipient address (commitment hash, hex, 32 bytes).
-        #[arg(long)]
-        address: String,
-
-        /// Pin an input as TX_HASH:INDEX. Repeat to spend a subset; defaults to every policy UTXO.
-        #[arg(long = "input")]
-        inputs: Vec<String>,
+        #[command(flatten)]
+        args: MultisigSpendArgs,
 
         /// One-based key index and signature as INDEX:HEX. Repeat exactly m times.
         #[arg(long = "signature", required = true)]
@@ -394,16 +383,8 @@ fn cmd_multisig_create(
     print_end_section();
 }
 
-fn multisig_spend_body(
-    threshold: u8,
-    key_hexes: &[String],
-    amount: u64,
-    address: &str,
-    inputs: &[String],
-    signatures: Option<&[String]>,
-    expected_sighash: Option<&str>,
-) -> serde_json::Value {
-    let pinned: Vec<serde_json::Value> = inputs
+fn pinned_inputs(inputs: &[String]) -> Vec<serde_json::Value> {
+    inputs
         .iter()
         .map(|input| {
             let (tx_hash, index) = input.split_once(':').unwrap_or_else(|| {
@@ -416,32 +397,41 @@ fn multisig_spend_body(
                 .unwrap_or_else(|_| panic!("\n  ❌ Invalid input transaction hash: {tx_hash}"));
             serde_json::json!({ "tx_hash": tx_hash, "index": index })
         })
-        .collect();
+        .collect()
+}
 
+fn signature_entries(signatures: &[String]) -> Vec<serde_json::Value> {
+    signatures
+        .iter()
+        .map(|entry| {
+            let (index, signature) = entry.split_once(':').unwrap_or_else(|| {
+                panic!("\n  ❌ Invalid signature entry (expected INDEX:HEX): {entry}")
+            });
+            let index = index
+                .parse::<u8>()
+                .unwrap_or_else(|_| panic!("\n  ❌ Invalid signature index: {index}"));
+            let _: [u8; 64] = hex::decode_to_array(signature)
+                .unwrap_or_else(|_| panic!("\n  ❌ Invalid signature hex: {signature}"));
+            serde_json::json!({ "index": index, "signature": signature })
+        })
+        .collect()
+}
+
+fn multisig_spend_body(
+    args: &MultisigSpendArgs,
+    signatures: Option<&[String]>,
+    expected_sighash: Option<&str>,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
-        "threshold": threshold,
-        "keys": key_hexes,
-        "amount": amount,
-        "recipient": address,
-        "inputs": pinned,
+        "threshold": args.threshold,
+        "keys": &args.keys,
+        "amount": args.amount,
+        "recipient": &args.address,
+        "inputs": pinned_inputs(&args.inputs),
     });
 
     if let Some(signatures) = signatures {
-        let signatures: Vec<serde_json::Value> = signatures
-            .iter()
-            .map(|entry| {
-                let (index, signature) = entry.split_once(':').unwrap_or_else(|| {
-                    panic!("\n  ❌ Invalid signature entry (expected INDEX:HEX): {entry}")
-                });
-                let index = index
-                    .parse::<u8>()
-                    .unwrap_or_else(|_| panic!("\n  ❌ Invalid signature index: {index}"));
-                let _: [u8; 64] = hex::decode_to_array(signature)
-                    .unwrap_or_else(|_| panic!("\n  ❌ Invalid signature hex: {signature}"));
-                serde_json::json!({ "index": index, "signature": signature })
-            })
-            .collect();
-        body["signatures"] = serde_json::Value::Array(signatures);
+        body["signatures"] = serde_json::Value::Array(signature_entries(signatures));
 
         if let Some(expected) = expected_sighash {
             body["expected_sighash"] = serde_json::Value::String(expected.to_string());
@@ -451,17 +441,10 @@ fn multisig_spend_body(
     body
 }
 
-fn cmd_multisig_sighash(
-    peer: &str,
-    threshold: u8,
-    key_hexes: &[String],
-    amount: u64,
-    address: &str,
-    inputs: &[String],
-) {
+fn cmd_multisig_sighash(peer: &str, args: &MultisigSpendArgs) {
     let base = base_url(peer);
     let client = build_client();
-    let body = multisig_spend_body(threshold, key_hexes, amount, address, inputs, None, None);
+    let body = multisig_spend_body(args, None, None);
     let plan: MultisigPlan = post_json(
         &client,
         format!("{base}/multisig/plan"),
@@ -476,28 +459,15 @@ fn cmd_multisig_sighash(
     print_end_section();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cmd_multisig_spend(
     peer: &str,
-    threshold: u8,
-    key_hexes: &[String],
-    amount: u64,
-    address: &str,
-    inputs: &[String],
+    args: &MultisigSpendArgs,
     signatures: &[String],
     expected_sighash: Option<&str>,
 ) {
     let base = base_url(peer);
     let client = build_client();
-    let body = multisig_spend_body(
-        threshold,
-        key_hexes,
-        amount,
-        address,
-        inputs,
-        Some(signatures),
-        expected_sighash,
-    );
+    let body = multisig_spend_body(args, Some(signatures), expected_sighash);
     let receipt: MultisigReceipt = post_json(
         &client,
         format!("{base}/multisig/spend"),
@@ -554,31 +524,12 @@ fn main() {
                 amount,
                 secret_key,
             } => cmd_multisig_create(&cli.peer, threshold, &keys, amount, &secret_key),
-            MultisigCommand::Sighash {
-                threshold,
-                keys,
-                amount,
-                address,
-                inputs,
-            } => cmd_multisig_sighash(&cli.peer, threshold, &keys, amount, &address, &inputs),
+            MultisigCommand::Sighash { args } => cmd_multisig_sighash(&cli.peer, &args),
             MultisigCommand::Spend {
-                threshold,
-                keys,
-                amount,
-                address,
-                inputs,
+                args,
                 signatures,
                 expected_sighash,
-            } => cmd_multisig_spend(
-                &cli.peer,
-                threshold,
-                &keys,
-                amount,
-                &address,
-                &inputs,
-                &signatures,
-                expected_sighash.as_deref(),
-            ),
+            } => cmd_multisig_spend(&cli.peer, &args, &signatures, expected_sighash.as_deref()),
         },
         Command::Info => cmd_info(&cli.peer),
     }

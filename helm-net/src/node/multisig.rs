@@ -98,17 +98,15 @@ pub struct PreparedSpend {
     pub sighash: Hash,
 }
 
-impl PreparedSpend {
-    /// Converts the plan into the wire representation.
-    pub fn into_plan(self) -> MultisigPlan {
-        MultisigPlan {
-            threshold: self.policy.threshold(),
-            keys: self.policy.keys().to_vec(),
-            address: policy_address(&self.policy),
-            inputs: self.inputs,
-            outputs: self.outputs,
-            sighash: self.sighash,
-        }
+impl From<PreparedSpend> for MultisigPlan {
+    fn from(spend: PreparedSpend) -> Self {
+        let PreparedSpend {
+            policy,
+            inputs,
+            outputs,
+            sighash,
+        } = spend;
+        Self::new(&policy, inputs, outputs, sighash)
     }
 }
 
@@ -139,14 +137,7 @@ pub fn create(
     let transaction = Transaction::new(transaction_inputs, outputs.clone());
 
     Ok((
-        MultisigPlan {
-            threshold: policy.threshold(),
-            keys: policy.keys().to_vec(),
-            address: policy_address(&policy),
-            inputs,
-            outputs,
-            sighash: digest,
-        },
+        MultisigPlan::new(&policy, inputs, outputs, digest),
         transaction,
     ))
 }
@@ -212,7 +203,7 @@ pub fn spend(
     let inputs = build_spend_inputs(&prepared.inputs, &prepared.policy, witness)?;
     let transaction = Transaction::new(inputs, prepared.outputs.clone());
 
-    Ok((prepared.into_plan(), transaction))
+    Ok((prepared.into(), transaction))
 }
 
 fn select_inputs(
@@ -264,18 +255,21 @@ fn policy_utxos(entries: Vec<OutputEntry>, policy: &MultisigPolicy) -> Vec<Outpu
         .collect()
 }
 
+fn checked_change(balance: u64, amount: u64) -> Result<u64, MultisigError> {
+    if amount > balance {
+        return Err(MultisigError::InsufficientBalance { balance, amount });
+    }
+    Ok(balance - amount)
+}
+
 fn build_create_outputs(
     policy: &MultisigPolicy,
     funder: &PublicKey,
     amount: u64,
     balance: u64,
 ) -> Result<Vec<Output>, MultisigError> {
-    if amount > balance {
-        return Err(MultisigError::InsufficientBalance { balance, amount });
-    }
-
+    let change = checked_change(balance, amount)?;
     let mut outputs = vec![policy.script_output(amount)];
-    let change = balance - amount;
     if change > 0 {
         outputs.push(Output::new_v1(change, funder, &DATA));
     }
@@ -288,12 +282,8 @@ fn build_spend_outputs(
     amount: u64,
     balance: u64,
 ) -> Result<Vec<Output>, MultisigError> {
-    if amount > balance {
-        return Err(MultisigError::InsufficientBalance { balance, amount });
-    }
-
+    let change = checked_change(balance, amount)?;
     let mut outputs = vec![Output::to_address(amount, recipient, &DATA)];
-    let change = balance - amount;
     if change > 0 {
         outputs.push(policy.script_output(change));
     }
