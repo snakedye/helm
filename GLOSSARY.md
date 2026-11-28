@@ -30,6 +30,10 @@ _Avoid_: main chain, best chain
 The number of **Blocks** between the **Genesis Block** and a given **Block**, with the **Genesis Block** at zero.
 _Avoid_: depth, block number
 
+**Confirmation**:
+A **Block** on the **Canonical Chain** that includes a given **Transaction**, counting from the containing **Block** through the **Tip**. The containing **Block** is the first **Confirmation**, so a **Transaction** in the **Tip** has one; a **Transaction** not in a known **Block** has none.
+_Avoid_: depth, inclusion count
+
 **Merkle Tree**:
 The binary hash tree over a **Block**'s **Transactions** whose root is the **Merkle Root**.
 
