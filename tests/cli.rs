@@ -1,12 +1,16 @@
-//! End-to-end test: boot a mining `helm` node and drive every `helm-cli`
-//! command against its HTTP API.
+//! End-to-end tests: each test boots a fresh mining `helm` node and drives one
+//! `helm-cli` command (or one multisig workflow) against its HTTP API.
 //!
-//! Ignored by default because it needs the `helm-cli` binary and waits on real
-//! block production (about a minute). Run it with:
+//! Ignored by default because they need the `helm-cli` binary and wait on real
+//! block production. Run them with:
 //!
 //! ```sh
 //! cargo build -p helm-cli && cargo test -p helm --test cli -- --ignored
 //! ```
+//!
+//! Tests hold a process-wide lock for their whole body. Nodes on the same host
+//! share one mDNS namespace, so concurrent nodes would discover and sync each
+//! other's chains even though each runs on its own port and directory.
 
 use const_hex as hex;
 use helm_core::{
@@ -20,6 +24,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Output as ProcessOutput},
+    sync::{Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -122,15 +127,28 @@ impl Node {
         String::from_utf8(output.stdout).expect("helm-cli stdout is UTF-8")
     }
 
+    /// [`Node::cli`] with owned arguments, for plans built at runtime.
+    fn cli_owned(&self, args: &[String]) -> String {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.cli(&args)
+    }
+
     /// Run `helm-cli <url> <args>` and return stderr, failing the test if it succeeds.
     fn cli_fails(&self, args: &[&str]) -> String {
         let output = self.run_cli(args);
         assert!(
             !output.status.success(),
-            "helm-cli {args:?} unexpectedly succeeded\n--- stdout ---\n{}",
+            "helm-cli {args:?} unexpectedly succeeded\n--- stdout ---\n{}\n--- stderr ---\n{}",
             String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
         String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    /// [`Node::cli_fails`] with owned arguments, for plans built at runtime.
+    fn cli_fails_owned(&self, args: &[String]) -> String {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.cli_fails(&args)
     }
 
     fn run_cli(&self, args: &[&str]) -> ProcessOutput {
@@ -279,31 +297,31 @@ fn field<'a>(output: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no `{key}` field in helm-cli output:\n{output}"))
 }
 
-#[test]
-#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
-fn every_cli_command_against_a_live_node() {
+/// Held for the whole body of every test: nodes share the host's mDNS
+/// namespace, so two live nodes would sync each other's chains.
+static NODE_LOCK: Mutex<()> = Mutex::new(());
+
+fn exclusive_node() -> MutexGuard<'static, ()> {
+    // Ignore poisoning so one failing test does not cascade into the rest.
+    NODE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The three keys of the 2-of-3 multisig policy used by the spend tests.
+fn signers() -> [Wallet; 3] {
+    [Wallet::new(4), Wallet::new(5), Wallet::new(6)]
+}
+
+/// Start a node and mine the two bootstrap blocks that fund the miner.
+///
+/// The miner only builds a block when the mempool is non-empty. A zero-amount
+/// self-send from an empty wallet is valid (no inputs, zero outputs), so it
+/// starts the chain. Block 1 pays the genesis mask's minimum reward; block 2
+/// pays the full reward under the configured difficulty.
+fn funded_node() -> (Node, Wallet) {
     let miner = Wallet::new(1);
-    let bob = Wallet::new(2);
-    let alice = Wallet::new(3);
-    let carol = Wallet::new(7);
-    let signers = [Wallet::new(4), Wallet::new(5), Wallet::new(6)];
-
-    cli_binary();
     let node = Node::start(&miner);
-
-    // --- info ---
-    let out = node.cli(&["info"]);
-    assert!(
-        out.contains(&miner.public_hex()),
-        "info should report the node's public key:\n{out}"
-    );
-    assert_eq!(node.info()["tip_height"], 0);
-
-    // --- send-to (self, bootstrap) ---
-    // The miner only builds a block when the mempool is non-empty. A zero-amount
-    // self-send from an empty wallet is valid (no inputs, zero outputs), so it
-    // starts the chain. Block 1 pays the genesis mask's minimum reward; block 2
-    // pays the full reward under the configured difficulty.
     for _ in 0..2 {
         let out = node.cli(&[
             "send-to",
@@ -319,28 +337,178 @@ fn every_cli_command_against_a_live_node() {
         funded >= 100_000,
         "miner should be funded after two blocks, has {funded}"
     );
+    (node, miner)
+}
 
-    // --- send-to (recipient) ---
+/// Send `amount` from `from` to `to` through `helm-cli` and wait for confirmation.
+fn send(node: &Node, from: &Wallet, to: &Wallet, amount: u64) -> String {
     let out = node.cli(&[
         "send-to",
         "--secret-key",
-        &miner.secret_hex(),
+        &from.secret_hex(),
         "--address",
-        &hex::encode(bob.address()),
+        &hex::encode(to.address()),
         "--amount",
-        "10000",
+        &amount.to_string(),
     ]);
-    let send_hash = field(&out, "Transaction Hash").to_owned();
-    node.wait_confirmed(&send_hash);
-    let sent = node.tx_outputs(&send_hash);
-    assert_eq!(sent[0], (bob.address(), 10_000));
+    let hash = field(&out, "Transaction Hash").to_owned();
+    node.wait_confirmed(&hash);
+    hash
+}
+
+/// A 2-of-3 policy created on-chain and worth 50_000.
+struct Policy {
+    policy: MultisigPolicy,
+    address: Hash,
+    create_hash: String,
+    keys: Vec<String>,
+}
+
+/// Run `multisig create` funded from `miner` and wait for it to confirm.
+fn create_policy(node: &Node, miner: &Wallet, signers: &[Wallet; 3]) -> Policy {
+    let policy = MultisigPolicy::new(2, signers.iter().map(|signer| signer.public).collect())
+        .expect("valid 2-of-3 policy");
+    let address = policy.script_output(0).address().to_owned();
+    let keys: Vec<String> = signers.iter().map(Wallet::public_hex).collect();
+
+    let mut args = vec![
+        "multisig".to_owned(),
+        "create".to_owned(),
+        "--threshold".to_owned(),
+        "2".to_owned(),
+    ];
+    for key in &keys {
+        args.push("--key".to_owned());
+        args.push(key.clone());
+    }
+    args.push("--amount".to_owned());
+    args.push("50000".to_owned());
+    args.push("--secret-key".to_owned());
+    args.push(miner.secret_hex());
+
+    let out = node.cli_owned(&args);
+    assert_eq!(field(&out, "Address"), hex::encode(address));
+    let create_hash = field(&out, "Transaction Hash").to_owned();
+    node.wait_confirmed(&create_hash);
+    assert_eq!(node.tx_outputs(&create_hash)[0], (address, 50_000));
+
+    Policy {
+        policy,
+        address,
+        create_hash,
+        keys,
+    }
+}
+
+/// Arguments shared by `multisig sign` and `multisig spend`.
+fn plan_args(policy: &Policy, amount: u64, recipient: &Wallet, input: Option<&str>) -> Vec<String> {
+    let mut args = vec!["--threshold".to_owned(), "2".to_owned()];
+    for key in &policy.keys {
+        args.push("--key".to_owned());
+        args.push(key.clone());
+    }
+    args.push("--amount".to_owned());
+    args.push(amount.to_string());
+    args.push("--address".to_owned());
+    args.push(hex::encode(recipient.address()));
+    if let Some(input) = input {
+        args.push("--input".to_owned());
+        args.push(input.to_owned());
+    }
+    args
+}
+
+/// Run `multisig sign` and return its `(Entry, Digest)` fields.
+fn sign_entry(node: &Node, signer: &Wallet, plan: &[String]) -> (String, String) {
+    let mut args = vec!["multisig".to_owned(), "sign".to_owned()];
+    args.extend_from_slice(plan);
+    args.push("--secret-key".to_owned());
+    args.push(signer.secret_hex());
+    let out = node.cli_owned(&args);
+    (
+        field(&out, "Entry").to_owned(),
+        field(&out, "Digest").to_owned(),
+    )
+}
+
+/// Build `multisig spend` arguments from a plan and its signature entries.
+fn spend_args(plan: &[String], entries: &[String], digest: &str) -> Vec<String> {
+    let mut args = vec!["multisig".to_owned(), "spend".to_owned()];
+    args.extend_from_slice(plan);
+    for entry in entries {
+        args.push("--signature".to_owned());
+        args.push(entry.clone());
+    }
+    args.push("--sighash".to_owned());
+    args.push(digest.to_owned());
+    args
+}
+
+/// Prefix of the signature entry for `signer`: its one-based position in the
+/// sorted policy keys.
+fn entry_index(policy: &Policy, signer: &Wallet) -> String {
+    let position = policy
+        .policy
+        .keys()
+        .iter()
+        .position(|key| key == &signer.public)
+        .expect("signer is in the policy");
+    format!("{}:", position + 1)
+}
+
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_info_reports_the_node_key() {
+    let _guard = exclusive_node();
+    let miner = Wallet::new(1);
+    let node = Node::start(&miner);
+
+    let out = node.cli(&["info"]);
+    assert!(
+        out.contains(&miner.public_hex()),
+        "info should report the node's public key:\n{out}"
+    );
+    assert_eq!(node.info()["tip_height"], 0);
+}
+
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_send_to_self_funds_the_miner() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+
+    let funded = node.balance(miner.address());
+    assert!(
+        funded >= 100_000,
+        "miner should be funded after two blocks, has {funded}"
+    );
+}
+
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_send_to_recipient() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let bob = Wallet::new(2);
+
+    let send_hash = send(&node, &miner, &bob, 10_000);
+    assert_eq!(node.tx_outputs(&send_hash)[0], (bob.address(), 10_000));
     // Address search is not limited to the node's key.
     assert_eq!(node.balance(bob.address()), 10_000);
     // A transaction in the tip block has a confirmation; an unknown hash has none.
     assert!(node.confirmations(&send_hash) >= 1);
     assert_eq!(node.confirmations(&hex::encode([0xAB; 32])), 0);
+}
 
-    // --- broadcast ---
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_broadcast() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let bob = Wallet::new(2);
+    let alice = Wallet::new(3);
+    let send_hash = send(&node, &miner, &bob, 10_000);
+
     // Build and sign a P2PKH transaction spending Bob's output outside the CLI,
     // then hand it over as JSON.
     let utxos: Vec<OutputEntry> = node
@@ -373,134 +541,130 @@ fn every_cli_command_against_a_live_node() {
         node.tx_outputs(&hex::encode(tx.hash())),
         [(alice.address(), 4_000), (bob.address(), 6_000)]
     );
+}
 
-    // --- send-to (key the node does not own) ---
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_send_to_key_the_node_does_not_own() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let bob = Wallet::new(2);
+    let alice = Wallet::new(3);
+    send(&node, &miner, &bob, 10_000);
+
     // Address search covers every output, so a remote wallet can find and spend
     // its own UTXOs through the node.
-    let out = node.cli(&[
-        "send-to",
-        "--secret-key",
-        &bob.secret_hex(),
-        "--address",
-        &hex::encode(alice.address()),
-        "--amount",
-        "6000",
-    ]);
-    let bob_send_hash = field(&out, "Transaction Hash").to_owned();
-    node.wait_confirmed(&bob_send_hash);
+    let bob_send_hash = send(&node, &bob, &alice, 6_000);
     assert_eq!(node.tx_outputs(&bob_send_hash)[0], (alice.address(), 6_000));
+}
 
-    // --- multisig create ---
-    let policy = MultisigPolicy::new(2, signers.iter().map(|s| s.public).collect())
-        .expect("valid 2-of-3 policy");
-    let policy_address = policy.script_output(0).address().to_owned();
-    let keys: Vec<String> = signers.iter().map(Wallet::public_hex).collect();
-    let key_args: Vec<&str> = keys
-        .iter()
-        .flat_map(|key| ["--key", key.as_str()])
-        .collect();
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_multisig_create() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
 
-    let mut args = vec!["multisig", "create", "--threshold", "2"];
-    args.extend(&key_args);
-    let miner_secret = miner.secret_hex();
-    args.extend(["--amount", "50000", "--secret-key", &miner_secret]);
-    let out = node.cli(&args);
-    assert_eq!(field(&out, "Address"), hex::encode(policy_address));
-    let create_hash = field(&out, "Transaction Hash").to_owned();
-    node.wait_confirmed(&create_hash);
-    assert_eq!(node.tx_outputs(&create_hash)[0], (policy_address, 50_000));
+    let policy = create_policy(&node, &miner, &signers());
+    assert_eq!(
+        node.tx_outputs(&policy.create_hash)[0],
+        (policy.address, 50_000)
+    );
+}
 
-    // --- multisig sign (keys 1 and 3, independently) ---
-    let carol_address = hex::encode(carol.address());
-    let pinned = format!("{create_hash}:0"); // the policy output is output 0
-    let mut spend_args = vec!["--threshold", "2"];
-    spend_args.extend(&key_args);
-    spend_args.extend([
-        "--amount",
-        "20000",
-        "--address",
-        &carol_address,
-        "--input",
-        &pinned,
-    ]);
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_multisig_sign() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let signers = signers();
+    let policy = create_policy(&node, &miner, &signers);
+    let carol = Wallet::new(7);
 
-    let sign = |signer: &Wallet, spend: &[&str]| {
-        let secret = signer.secret_hex();
-        let mut args = vec!["multisig", "sign"];
-        args.extend(spend);
-        args.extend(["--secret-key", &secret]);
-        let out = node.cli(&args);
-        (
-            field(&out, "Entry").to_owned(),
-            field(&out, "Digest").to_owned(),
-        )
-    };
-    let (entry_1, digest_1) = sign(&signers[0], &spend_args);
-    let (entry_3, digest_3) = sign(&signers[2], &spend_args);
+    let pinned = format!("{}:0", policy.create_hash); // the policy output is output 0
+    let plan = plan_args(&policy, 20_000, &carol, Some(&pinned));
+    let (entry_1, digest_1) = sign_entry(&node, &signers[0], &plan);
+    let (entry_3, digest_3) = sign_entry(&node, &signers[2], &plan);
+
     // Entries carry the signer's one-based position in the sorted policy keys.
-    let index_of = |signer: &Wallet| {
-        let position = policy.keys().iter().position(|key| key == &signer.public);
-        format!("{}:", position.expect("signer is in the policy") + 1)
-    };
     assert!(
-        entry_1.starts_with(&index_of(&signers[0])),
+        entry_1.starts_with(&entry_index(&policy, &signers[0])),
         "signer 1 entry: {entry_1}"
     );
     assert!(
-        entry_3.starts_with(&index_of(&signers[2])),
+        entry_3.starts_with(&entry_index(&policy, &signers[2])),
         "signer 3 entry: {entry_3}"
     );
     assert_eq!(digest_1, digest_3, "both signers must sign the same plan");
+}
 
-    // --- multisig spend ---
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_multisig_spend_below_threshold() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let signers = signers();
+    let policy = create_policy(&node, &miner, &signers);
+    let carol = Wallet::new(7);
+
+    let pinned = format!("{}:0", policy.create_hash);
+    let plan = plan_args(&policy, 20_000, &carol, Some(&pinned));
+    let (entry_1, digest_1) = sign_entry(&node, &signers[0], &plan);
+
     // Below threshold: the node refuses to assemble the transaction.
-    let mut args = vec!["multisig", "spend"];
-    args.extend(&spend_args);
-    args.extend(["--signature", &entry_1, "--sighash", &digest_1]);
-    node.cli_fails(&args);
+    let args = spend_args(&plan, &[entry_1], &digest_1);
+    let stderr = node.cli_fails_owned(&args);
+    assert!(
+        stderr.contains("needs exactly 2 signatures"),
+        "below-threshold spend should name the missing signature count:\n{stderr}"
+    );
+}
 
-    let mut args = vec!["multisig", "spend"];
-    args.extend(&spend_args);
-    args.extend([
-        "--signature",
-        &entry_1,
-        "--signature",
-        &entry_3,
-        "--sighash",
-        &digest_1,
-    ]);
-    let out = node.cli(&args);
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_multisig_spend() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let signers = signers();
+    let policy = create_policy(&node, &miner, &signers);
+    let carol = Wallet::new(7);
+
+    let pinned = format!("{}:0", policy.create_hash);
+    let plan = plan_args(&policy, 20_000, &carol, Some(&pinned));
+    let (entry_1, digest_1) = sign_entry(&node, &signers[0], &plan);
+    let (entry_3, digest_3) = sign_entry(&node, &signers[2], &plan);
+    assert_eq!(digest_1, digest_3, "both signers must sign the same plan");
+
+    let args = spend_args(&plan, &[entry_1, entry_3], &digest_1);
+    let out = node.cli_owned(&args);
     let spend_hash = field(&out, "Transaction Hash").to_owned();
     node.wait_confirmed(&spend_hash);
     assert_eq!(
         node.tx_outputs(&spend_hash),
-        [(carol.address(), 20_000), (policy_address, 30_000)]
+        [(carol.address(), 20_000), (policy.address, 30_000)]
     );
+}
 
-    // --- multisig spend without a pinned input ---
-    // The node finds the policy's change output through address search.
-    let mut unpinned_args = vec!["--threshold", "2"];
-    unpinned_args.extend(&key_args);
-    unpinned_args.extend(["--amount", "10000", "--address", &carol_address]);
-    let (entry_1, digest_1) = sign(&signers[0], &unpinned_args);
-    let (entry_3, digest_3) = sign(&signers[2], &unpinned_args);
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_multisig_spend_without_a_pinned_input() {
+    let _guard = exclusive_node();
+    let (node, miner) = funded_node();
+    let signers = signers();
+    let policy = create_policy(&node, &miner, &signers);
+    let carol = Wallet::new(7);
+
+    // The node finds the policy's UTXO through address search.
+    let plan = plan_args(&policy, 10_000, &carol, None);
+    let (entry_1, digest_1) = sign_entry(&node, &signers[0], &plan);
+    let (entry_3, digest_3) = sign_entry(&node, &signers[2], &plan);
     assert_eq!(digest_1, digest_3, "both signers must sign the same plan");
 
-    let mut args = vec!["multisig", "spend"];
-    args.extend(&unpinned_args);
-    args.extend([
-        "--signature",
-        &entry_1,
-        "--signature",
-        &entry_3,
-        "--sighash",
-        &digest_1,
-    ]);
-    let out = node.cli(&args);
-    let unpinned_hash = field(&out, "Transaction Hash").to_owned();
-    node.wait_confirmed(&unpinned_hash);
+    let args = spend_args(&plan, &[entry_1, entry_3], &digest_1);
+    let out = node.cli_owned(&args);
+    let spend_hash = field(&out, "Transaction Hash").to_owned();
+    node.wait_confirmed(&spend_hash);
     assert_eq!(
-        node.tx_outputs(&unpinned_hash),
-        [(carol.address(), 10_000), (policy_address, 20_000)]
+        node.tx_outputs(&spend_hash),
+        [(carol.address(), 10_000), (policy.address, 40_000)]
     );
 }
