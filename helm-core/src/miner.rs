@@ -46,6 +46,7 @@ pub fn mining_solution(
 }
 
 /// Computes the legacy version 0 mining solution.
+#[deprecated(note = "version 0 mining is deprecated and will be removed in a future release")]
 pub(crate) fn legacy_mining_solution(
     prev_block_hash: &Hash,
     pubkey: &PublicKey,
