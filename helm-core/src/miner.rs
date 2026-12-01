@@ -2,22 +2,24 @@
 
 This module provides functions for mining new transactions and assembling blocks
 in a proof-of-work style system. It includes:
-- Mining solution computation based on a previous block hash, public key, and nonce.
+- Mining solution computation based on a previous block hash, public key, mining root, and nonce.
 - Mining transaction construction that spends the previous minting output and rewards the miner.
 - Block assembly by including a valid mining transaction.
 - Utilities for mask-based mining difficulty and reward calculation.
 
-The mining process attempts to find a nonce such that the hash of the previous block,
-the miner's public key, and the nonce matches a difficulty mask. Upon success, a new
-minting output and a miner reward output are created and included in a new block.
+The mining process blinds the nonce in leaf 0 of the block's Merkle tree, then attempts
+to find a nonce such that the hash of the previous block, the miner's public key, that
+mining root, and the nonce matches a difficulty mask. Upon success, a new minting output
+and a miner reward output are created and included in a new block.
 */
 
 use blake2::{Blake2s256, Digest};
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 
 use crate::{
     PublicKey,
+    block::merkle_root,
     transaction::{Input, Output, OutputId, Transaction},
 };
 
@@ -28,8 +30,27 @@ use super::{
     transaction::{TransactionHash, sighash},
 };
 
-/// Computes the mining solution for a given public key, previous block hash, and nonce.
-pub fn mining_solution(prev_block_hash: &Hash, pubkey: &PublicKey, nonce: &[u8]) -> Hash {
+/// Computes the version 1 mining solution, binding the work to the block body.
+pub fn mining_solution(
+    prev_block_hash: &Hash,
+    pubkey: &PublicKey,
+    mining_root: &Hash,
+    nonce: &[u8],
+) -> Hash {
+    let mut h = Blake2s256::new();
+    h.update(prev_block_hash);
+    h.update(pubkey);
+    h.update(mining_root);
+    h.update(nonce);
+    h.finalize().into()
+}
+
+/// Computes the legacy version 0 mining solution.
+pub(crate) fn legacy_mining_solution(
+    prev_block_hash: &Hash,
+    pubkey: &PublicKey,
+    nonce: &[u8],
+) -> Hash {
     let mut h = Blake2s256::new();
     h.update(prev_block_hash);
     h.update(pubkey);
@@ -41,6 +62,7 @@ pub fn mining_solution(prev_block_hash: &Hash, pubkey: &PublicKey, nonce: &[u8])
 ///
 /// `fees` is the total fee collected from the non-mining transactions included
 /// in the block. It is paid to the miner in the same output as the block reward.
+/// `transaction_hashes` contains the hashes of those transactions in block order.
 pub fn build_mining_tx<R>(
     secret_key: &[u8; 32],
     prev_block_hash: &Hash,
@@ -48,6 +70,7 @@ pub fn build_mining_tx<R>(
     lead_output: &Output,
     fees: u64,
     new_mask: Option<&Hash>,
+    transaction_hashes: &[TransactionHash],
     range: R,
 ) -> Option<Transaction>
 where
@@ -59,50 +82,50 @@ where
     let signing_key = SigningKey::from_bytes(secret_key);
     let verifying_key = signing_key.verifying_key();
     let pk_bytes = verifying_key.to_bytes();
+    let lead_utxo_id = OutputId {
+        tx_hash: *prev_tx_hash,
+        index: 0,
+    };
+
+    // Build the complete template before starting the nonce search.
+    let reward = calculate_reward(&mask);
+    let new_supply = lead_output.amount.saturating_sub(reward);
+    let max_miner_amount = lead_output
+        .amount
+        .saturating_add(fees)
+        .saturating_sub(new_supply);
+    let miner_amount = reward.saturating_add(fees).min(max_miner_amount);
+    let outputs = vec![
+        Output::new_v0(new_supply, new_mask.unwrap_or(&mask), &[0; 32]),
+        Output::new_v1(miner_amount, &pk_bytes, &[0; 32]),
+    ];
+    let input = Input::builder()
+        .with_output_id(lead_utxo_id)
+        .with_public_key(pk_bytes)
+        .build()
+        .unwrap();
+    let mut transaction = Transaction {
+        inputs: vec![input],
+        outputs,
+    };
+
+    let mut leaf_hashes = Vec::with_capacity(transaction_hashes.len() + 1);
+    leaf_hashes.push(transaction.mining_template_hash());
+    leaf_hashes.extend_from_slice(transaction_hashes);
+    let mining_root = merkle_root(&leaf_hashes, &mut Vec::new()).1;
 
     for attempt in range {
         let mut nonce = [0u8; 32];
         nonce[..8].copy_from_slice(&attempt.to_be_bytes());
-        let solution = mining_solution(prev_block_hash, &pk_bytes, &nonce);
+        let solution = mining_solution(prev_block_hash, &pk_bytes, &mining_root, &nonce);
 
         // Check the solution against the mask (every set mask bit must be zero).
         if matches_mask(&mask, &solution) {
-            let lead_utxo_id = OutputId {
-                tx_hash: *prev_tx_hash,
-                index: 0,
-            };
-            // Calculate block reward
-            let reward = calculate_reward(&mask);
-            let new_supply = lead_output.amount.saturating_sub(reward);
-
-            // Build outputs: new mint (carry forward mask) and miner reward + fees.
-            // Cap the miner output so the transaction cannot create more than the
-            // spent LUTXO plus the collected fees.
-            let max_miner_amount = lead_output
-                .amount
-                .saturating_add(fees)
-                .saturating_sub(new_supply);
-            let miner_amount = reward.saturating_add(fees).min(max_miner_amount);
-            let new_mint_output = Output::new_v0(new_supply, new_mask.unwrap_or(&mask), &nonce);
-            let miner_reward_output = Output::new_v1(miner_amount, &pk_bytes, &[0; 32]);
-            let outputs = vec![new_mint_output, miner_reward_output];
-
-            // Compute sighash
-            let sighash = sighash(&[lead_utxo_id], &outputs);
-
-            // Build input revealing pk and signature
-            let input = Input::builder()
-                .with_output_id(lead_utxo_id)
-                .sign(signing_key.as_bytes(), sighash)
-                .build()
-                .unwrap();
-
-            let tx = Transaction {
-                inputs: vec![input],
-                outputs,
-            };
-
-            return Some(tx);
+            transaction.outputs[0].commitment = nonce;
+            let sighash = sighash(&[lead_utxo_id], &transaction.outputs);
+            let signature = signing_key.sign(&sighash).to_bytes();
+            transaction.inputs[0].set_signature(signature);
+            return Some(transaction);
         }
     }
 
@@ -129,14 +152,13 @@ pub fn build_next_block<L: Indexer>(
         &lead_output,
         0,
         mask,
+        &[],
         range,
     )?;
 
     // Create a new block.
-    let mut block = crate::block::Block::new(
-        crate::Version::ZERO,
-        indexer.get_last_block_metadata()?.hash,
-    );
+    let mut block =
+        crate::block::Block::new(crate::Version::ONE, indexer.get_last_block_metadata()?.hash);
 
     // Include the mining transaction as the first transaction in the block
     block.transactions.push(mining_tx);
@@ -172,6 +194,7 @@ mod tests {
             &prev_mint_output,
             0,
             None,
+            &[],
             0..1,
         );
         assert!(
@@ -186,7 +209,12 @@ mod tests {
 
         let input = &tx.inputs[0];
         let output = &tx.outputs[0];
-        let solution = mining_solution(&prev_block_hash, &input.public_key, &output.commitment);
+        let solution = mining_solution(
+            &prev_block_hash,
+            &input.public_key,
+            &tx.mining_template_hash(),
+            &output.commitment,
+        );
         assert!(matches_mask(&mask, &solution));
 
         // Verify the signature over the sighash using the revealed public key
@@ -215,6 +243,7 @@ mod tests {
             &prev_mint_output,
             fees,
             None,
+            &[],
             0..1,
         )
         .expect("mining should find a solution for a permissive mask");
@@ -251,6 +280,7 @@ mod tests {
             &prev_mint_output,
             0,
             None,
+            &[],
             0..0,
         );
         assert_eq!(tx_opt, None, "Expected None when max_attempts is zero");
@@ -289,6 +319,7 @@ mod tests {
             &prev_mint_output,
             0,
             None,
+            &[],
             0..max_attempts,
         );
         let elapsed = start.elapsed();
@@ -312,7 +343,12 @@ mod tests {
 
         let input = &tx.inputs[0];
         let output = &tx.outputs[0];
-        let solution = mining_solution(&prev_block_hash, &input.public_key, &output.commitment);
+        let solution = mining_solution(
+            &prev_block_hash,
+            &input.public_key,
+            &tx.mining_template_hash(),
+            &output.commitment,
+        );
         assert!(matches_mask(&mask, &solution));
 
         // Verify the signature over the sighash using the revealed public key

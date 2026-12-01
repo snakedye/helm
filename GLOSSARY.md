@@ -209,12 +209,18 @@ _Avoid_: difficulty target
 The **Mask** that a **Block**'s miner must satisfy, carried by the previous **LUTXO**.
 _Avoid_: puzzle
 
+**Mining Template Hash**:
+The **Transaction Hash** of a **Mining Transaction** with the new **LUTXO**'s **Output Commitment** replaced by 32 zero bytes. Blinding the **Nonce** breaks the circular dependency between mining and the **Merkle Root**.
+
+**Mining Root**:
+The **Merkle Root** whose leaf 0 is the **Mining Template Hash** and whose remaining leaves are the other **Transaction Hashes**. Version 1 proof of work commits to it, binding the work to every **Block** field covered by those hashes except the **Nonce**.
+
 **Nonce**:
-The miner-chosen value combined with the previous **Block Header** hash and the miner's **Public Key** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
+The miner-chosen value combined with the previous **Block Header** hash, the miner's **Public Key**, and, in version 1, the **Mining Root** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
 _Avoid_: counter, salt
 
 **Mining Solution**:
-The hash of the previous **Block Header** hash, the miner's **Public Key**, and the **Nonce**, tested against the **Mask**.
+The hash of the previous **Block Header** hash, the miner's **Public Key**, and the **Nonce** in version 0, with the **Mining Root** inserted before the **Nonce** in version 1, tested against the **Mask**.
 _Avoid_: proof, hash attempt
 
 **Proof of Work**:

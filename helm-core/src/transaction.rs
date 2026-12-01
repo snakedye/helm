@@ -527,6 +527,18 @@ impl Transaction {
         hasher.finalize().into()
     }
 
+    /// Calculates the transaction hash with the lead output's nonce blinded.
+    ///
+    /// This is leaf 0 of a block's mining tree. Blinding only
+    /// `outputs[0].commitment` keeps the nonce search from changing the root.
+    pub fn mining_template_hash(&self) -> TransactionHash {
+        let mut template = self.clone();
+        if let Some(lead_output) = template.outputs.first_mut() {
+            lead_output.commitment = [0; 32];
+        }
+        template.hash()
+    }
+
     /// Verifies the transaction against the indexer.
     pub fn verify<L: Indexer>(&self, indexer: &L) -> Result<(), TransactionError> {
         let mut total_input_amount = 0_u64;
@@ -795,6 +807,30 @@ mod tests {
         let expected: [u8; 32] = hasher.finalize().as_slice().try_into().unwrap();
 
         assert_eq!(tx_hash, expected);
+    }
+
+    #[test]
+    fn test_mining_template_hash_blinds_only_the_nonce() {
+        let input = Input::builder()
+            .with_output_id(OutputId::new([1; 32], 0))
+            .with_public_key([2; 32])
+            .build()
+            .unwrap();
+        let mut transaction = Transaction::new(
+            vec![input],
+            vec![
+                Output::new_v0(100, &[3; 32], &[4; 32]),
+                Output::new_v1(1, &[5; 32], &[6; 32]),
+            ],
+        );
+        let template_hash = transaction.mining_template_hash();
+
+        transaction.outputs[0].commitment = [7; 32];
+        assert_eq!(transaction.mining_template_hash(), template_hash);
+        assert_ne!(transaction.hash(), template_hash);
+
+        transaction.outputs[0].data = [8; 32];
+        assert_ne!(transaction.mining_template_hash(), template_hash);
     }
 
     #[test]

@@ -62,23 +62,29 @@ HELM defines mining as a mask-based proof: miners must produce a candidate that 
 At a high level:
 
 - A mask encodes which bits in a miner's candidate must be zero: each set bit adds one constraint, so more set bits imply a stricter challenge.
-- A miner's candidate (solution) is derived from the previous block context, the miner's identity (e.g., public key), and an arbitrary nonce; this candidate is tested against the mask.
+- A miner's candidate (solution) is derived from the previous block context, the miner's identity (e.g., public key), a nonce-blinded Merkle root of the block, and an arbitrary nonce; this candidate is tested against the mask.
 - When a miner finds a valid candidate, they include the corresponding proof/commitment in the new LUTXO created by their mining transaction.
 
 This design makes the mining challenge part of the spending semantics: the LUTXO is unowned, so any key that satisfies the carried mask may spend it, and the miner publishes the proof as part of the new LUTXO.
 
 #### 4.1.1 Proof-of-Work Verification
 
+For a version 1 block:
+
 $$
-\text{hash}(H(B_{n-1}), pk, nonce) \land M = 0
+\text{hash}(H(B_{n-1}) \,\|\, pk \,\|\, \tilde{R} \,\|\, nonce) \land M = 0
 $$
 
 Where:
 
 - $H(B_{n-1})$ is the hash of the previous block,
 - $pk$ is the miner's public key,
+- $\tilde{R}$ is the mining root: the block's Merkle root with leaf 0 replaced by the mining template hash,
+- the mining template hash is the mining transaction's hash with the new LUTXO's nonce replaced by 32 zero bytes,
 - $nonce$ is an arbitrary value chosen by the miner,
 - $M$ is the mask defining the mining challenge,
+
+Version 0 blocks retain the legacy $\text{hash}(H(B_{n-1}) \,\|\, pk \,\|\, nonce)$ rule. In version 1, changing any transaction or the next mask changes $\tilde{R}$ and requires new work. Changing only the nonce leaves $\tilde{R}$ unchanged.
 
 Here $\land$ is bitwise AND. Every bit set in $M$ must be zero in the resulting hash, so the masked hash is all zeroes. This proves that the miner has met the required difficulty constraints. Difficulty is the number of set bits in $M$; the direction of the constraint (zero rather than one) does not change the difficulty.
 

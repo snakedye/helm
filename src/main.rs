@@ -180,6 +180,8 @@ async fn mining_loop(
                             continue;
                         }
 
+                        let transaction_hashes =
+                            selected.iter().map(Transaction::hash).collect::<Vec<_>>();
                         let prev_block_hash = block_summary.hash;
                         let lead_tx_hash = block_summary.lead_tx_hash;
                         let lead_output = outputs[0].output;
@@ -193,6 +195,7 @@ async fn mining_loop(
                                 &lead_output,
                                 fees,
                                 Some(&mask),
+                                &transaction_hashes,
                                 start..start + BATCH_SIZE,
                             )
                         })
@@ -201,7 +204,7 @@ async fn mining_loop(
                         .flatten();
 
                         if let Some(mining_tx) = result {
-                            let mut block = Block::new(Version::ZERO, prev_block_hash);
+                            let mut block = Block::new(Version::ONE, prev_block_hash);
                             block.transactions.push(mining_tx);
                             block.transactions.extend(selected);
 

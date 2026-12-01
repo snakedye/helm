@@ -34,7 +34,7 @@ use std::error::Error;
 
 use crate::{
     Version,
-    miner::mining_solution,
+    miner::{legacy_mining_solution, mining_solution},
     transaction::{OutputId, TransactionError},
 };
 
@@ -228,7 +228,17 @@ impl Block {
                 .mask()
                 .zip(this_lead_utxo.nonce())
                 .ok_or_else(|| TransactionError::InvalidVersion(prev_lead_utxo.version.inner()))?;
-            let solution = mining_solution(&prev_block_hash, &lead_input.public_key, nonce);
+            let solution = match self.version {
+                Version::ZERO => {
+                    legacy_mining_solution(&prev_block_hash, &lead_input.public_key, nonce)
+                }
+                _ => mining_solution(
+                    &prev_block_hash,
+                    &lead_input.public_key,
+                    &self.mining_root(),
+                    nonce,
+                ),
+            };
             if !matches_mask(mask, &solution) {
                 return Err(BlockError::ChallengeError);
             }
@@ -313,15 +323,37 @@ impl Block {
             .map(|input| &input.output_id)
     }
 
+    fn transaction_hashes(&self) -> Vec<TransactionHash> {
+        self.transactions.iter().map(Transaction::hash).collect()
+    }
+
     /// Returns the merkle root of the transactions in the block.
     pub(crate) fn merkle_root(&self) -> TransactionHash {
-        merkle_root(&self.transactions, &mut Vec::new()).1
+        merkle_root(&self.transaction_hashes(), &mut Vec::new()).1
+    }
+
+    /// Returns the nonce-blinded merkle root committed to by the proof of work.
+    pub fn mining_root(&self) -> TransactionHash {
+        let hashes = self
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(index, transaction)| {
+                if index == 0 {
+                    transaction.mining_template_hash()
+                } else {
+                    transaction.hash()
+                }
+            })
+            .collect::<Vec<_>>();
+        merkle_root(&hashes, &mut Vec::new()).1
     }
 
     /// Returns the merkle proof for a given transaction hash.
     pub fn merkle_proof(&self, tx_hash: &TransactionHash) -> Option<Vec<Leaf>> {
+        let hashes = self.transaction_hashes();
         let mut proof = vec![Leaf::new(*tx_hash)];
-        merkle_root(&self.transactions, &mut proof);
+        merkle_root(&hashes, &mut proof);
         if proof.len() > 1 { Some(proof) } else { None }
     }
 }
@@ -352,12 +384,15 @@ impl Leaf {
     }
 }
 
-/// Computes the Merkle root of a list of transactions and generates a Merkle proof for a specific transaction.
-fn merkle_root(transactions: &[Transaction], proof: &mut Vec<Leaf>) -> (bool, TransactionHash) {
-    match transactions.len() {
+/// Computes a Merkle root from leaf hashes and generates a proof for a specific leaf.
+pub(crate) fn merkle_root(
+    hashes: &[TransactionHash],
+    proof: &mut Vec<Leaf>,
+) -> (bool, TransactionHash) {
+    match hashes.len() {
         0 => (false, [0; 32]),
         1 => {
-            let hash = transactions[0].hash();
+            let hash = hashes[0];
             (
                 proof
                     .first()
@@ -368,7 +403,7 @@ fn merkle_root(transactions: &[Transaction], proof: &mut Vec<Leaf>) -> (bool, Tr
         }
         _ => {
             let mut hasher = Blake2s256::new();
-            let (a, b) = transactions.split_at(transactions.len().div_euclid(2));
+            let (a, b) = hashes.split_at(hashes.len().div_euclid(2));
             let ((found_a, merkle_root_a), (found_b, merkle_root_b)) =
                 (merkle_root(a, proof), merkle_root(b, proof));
             hasher.update(&merkle_root_a);
@@ -550,12 +585,80 @@ mod tests {
         let mut proof = vec![Leaf::new(tx_hash_n)];
 
         // Call the merkle_proof function
-        let (found, merkle_root) = merkle_root(&transactions, &mut proof);
+        let hashes = transactions
+            .iter()
+            .map(Transaction::hash)
+            .collect::<Vec<_>>();
+        let (found, merkle_root) = merkle_root(&hashes, &mut proof);
 
         assert!(found, "Transaction not found in the merkle tree");
 
         // Verify the proof
         verify_proof(&merkle_root, &proof).unwrap();
+    }
+
+    #[test]
+    fn test_mining_root_blinds_nonce_and_binds_block_contents() {
+        let sk = [0; 32];
+        let mut block = Block::new(Version::ONE, [1; 32]);
+        block.transactions.push(mining_transaction(1, [2; 32], &sk));
+        block.transactions.push(Transaction::new(
+            vec![],
+            vec![Output::new_v1(0, &[3; 32], &[4; 32])],
+        ));
+
+        let root = block.mining_root();
+        block.transactions[0].outputs[0].commitment = [9; 32];
+        assert_eq!(block.mining_root(), root);
+
+        block.transactions[0].outputs[0].data = [8; 32];
+        assert_ne!(block.mining_root(), root);
+
+        let mut block = Block::new(Version::ONE, [1; 32]);
+        block.transactions.push(mining_transaction(1, [2; 32], &sk));
+        block.transactions.push(Transaction::new(
+            vec![],
+            vec![Output::new_v1(0, &[3; 32], &[4; 32])],
+        ));
+        let root = block.mining_root();
+        block.transactions[1].outputs[0].data = [5; 32];
+        assert_ne!(block.mining_root(), root);
+    }
+
+    #[test]
+    fn test_version_one_rejects_body_swap_after_mining() {
+        let mut mask = [0; 32];
+        mask[0] = 1;
+        let genesis = genesis_block(mask);
+        let first_tx_hash = genesis.transactions[0].hash();
+        let lead_output = genesis.transactions[0].outputs[0];
+        let indexer = MockIndexer::default().with_genesis(&genesis);
+        let other = Transaction::new(vec![], vec![Output::new_v1(0, &[3; 32], &[4; 32])]);
+        let other_hash = other.hash();
+        let mining_tx = crate::miner::build_mining_tx(
+            &[0; 32],
+            &genesis.header().hash(),
+            &first_tx_hash,
+            &lead_output,
+            0,
+            None,
+            &[other_hash],
+            0..1_000,
+        )
+        .expect("one-bit challenge should be solved");
+
+        let mut block = Block::new(Version::ONE, genesis.header().hash());
+        block.transactions.push(mining_tx);
+        block.transactions.push(other);
+        assert_eq!(block.verify(&indexer), Ok(()));
+
+        assert!(
+            (0..=u8::MAX).any(|byte| {
+                block.transactions[1].outputs[0].data = [byte; 32];
+                block.verify(&indexer) == Err(BlockError::ChallengeError)
+            }),
+            "changing the block body should invalidate its proof of work"
+        );
     }
 
     #[test]
