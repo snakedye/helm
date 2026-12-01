@@ -3,8 +3,8 @@
 A [`MultisigPolicy`] owns a threshold and a sorted, duplicate-free list of
 [`PublicKey`]s. It builds a version 2 Script Output whose script carries the
 threshold and key count, and whose commitment binds the complete key list. It
-also encodes the canonical witness layout that the
-`OP_CHECKMULTISIGVERIFY` VM primitive consumes.
+also encodes the canonical witness layout that the `OP_CHECKMULTISIG` VM
+primitive consumes.
 
 [`create`], [`prepare`], [`sign`], and [`build_spend`] implement the complete
 transaction workflow. They operate on an [`Indexer`] and domain values, leaving
@@ -12,22 +12,22 @@ wire request and response types to the API layer.
 
 # Consensus activation
 
-`OP_CHECKMULTISIGVERIFY` is a consensus change. Nodes that predate the opcode
-treat its byte as the end of the script and accept the spend without verifying
-it. Do not use this policy on a live network until a coordinated activation
-makes every validating node enforce the opcode; otherwise an old node can
-accept a spend that upgraded nodes reject.
+`OP_CHECKMULTISIG` is a consensus change. Nodes that predate the opcode treat
+its byte as the end of the script and accept the spend without verifying it. Do
+not use this policy on a live network until a coordinated activation makes every
+validating node enforce the opcode; otherwise an old node can accept a spend
+that upgraded nodes reject.
 
 # Caller obligations
 
 The key list is not recoverable from the 32-byte commitment. Callers must keep
 the [`MultisigPolicy`] off-chain to identify eligible keys and build witnesses.
 
-[`MultisigPolicy::witness`] returns only keys 2..=n and the indexed signature
-entries. The caller must also set the spending [`Input`]'s Public Key field to
-the first element of [`MultisigPolicy::keys`], so that the commitment covers
-the complete key list. The Input Signature field is unused by this policy and
-may remain zero-filled.
+The script pushes its operands from the witness itself: the witness carries the
+complete key list followed by the signatures. [`MultisigPolicy::witness`]
+produces exactly that layout, and [`MultisigPolicy::script`] splits it into the
+individual keys and signatures that `OP_CHECKMULTISIG` pops. The Input Public
+Key and Signature fields are not read by a multisig spend.
 
 [`Input`]: crate::Input
 */
@@ -43,7 +43,7 @@ use crate::{
     ledger::{Indexer, OutputEntry, Query},
     sighash,
     transaction::MAX_WITNESS_SIZE,
-    vm::op::{OP_CHECKMULTISIGVERIFY, OP_SIGHASH_ALL},
+    vm::op::{OP_CHECKMULTISIG, OP_CLONE, OP_PUSH_WITNESS, OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY},
 };
 
 /// Associated data used by single-key wallet and payment outputs.
@@ -247,12 +247,9 @@ impl MultisigPolicy {
     /// by that key. Entries are sorted by index; duplicate and out-of-range
     /// indexes are rejected.
     ///
-    /// The returned witness carries keys 2..=n but not the first key. The
-    /// caller must set the spending [`Input`]'s Public Key field to the first
-    /// element of [`MultisigPolicy::keys`]; otherwise the VM cannot rebuild
-    /// the committed key list and the spend is rejected.
-    ///
-    /// [`Input`]: crate::Input
+    /// The returned witness is the complete key list followed by the `m`
+    /// signatures. The policy script splits it into the operands that
+    /// `OP_CHECKMULTISIG` pops.
     pub fn witness(&self, signatures: &[(u8, Signature)]) -> Result<Vec<u8>, MultisigError> {
         if signatures.len() != self.threshold as usize {
             return Err(MultisigError::InvalidSignatureCount {
@@ -279,23 +276,30 @@ impl MultisigPolicy {
 
         let mut witness =
             Vec::with_capacity(witness_size(self.threshold as usize, self.keys.len()));
-        for key in &self.keys[1..] {
+        for key in &self.keys {
             witness.extend_from_slice(key);
         }
-        for (index, signature) in entries {
-            witness.push(index);
+        for (_, signature) in entries {
             witness.extend_from_slice(&signature);
         }
         Ok(witness)
     }
 
     fn script(&self) -> crate::Hash {
-        let mut script = [0u8; 32];
-        script[0] = OP_SIGHASH_ALL;
-        script[1] = OP_CHECKMULTISIGVERIFY;
-        script[2] = self.threshold;
-        script[3] = self.keys.len() as u8;
-        script
+        let mut script = Vec::with_capacity(32);
+        script.push(OP_SIGHASH_ALL);
+        script.push(OP_PUSH_WITNESS);
+        push_splits(&mut script, self.keys.len(), 32);
+        push_splits(&mut script, self.threshold as usize - 1, 64);
+        script.push(OP_CHECKMULTISIG);
+        script.push(self.threshold);
+        script.push(self.keys.len() as u8);
+        script.push(OP_VERIFY);
+        debug_assert!(script.len() <= 32, "multisig script exceeds 32 bytes");
+
+        let mut data = [0u8; 32];
+        data[..script.len()].copy_from_slice(&script);
+        data
     }
 
     fn commitment(&self) -> crate::Hash {
@@ -534,6 +538,8 @@ fn build_spend_inputs(
     policy: &MultisigPolicy,
     witness: Vec<u8>,
 ) -> Result<Vec<Input>, MultisigError> {
+    // The builder rejects an all-zero public key. The key is not read by a
+    // multisig spend, which takes every key from the witness instead.
     let first_key = *policy.keys().first().ok_or(MultisigError::InvalidInput)?;
 
     entries
@@ -549,14 +555,30 @@ fn build_spend_inputs(
         .collect()
 }
 
-/// Number of witness bytes occupied by keys 2..=n.
+/// Appends `count` split operations at `index` to a script.
+///
+/// A single split is two bytes. Two or more are compressed with `OP_CLONE`,
+/// which repeats the following expression, so the encoded cost stays flat.
+fn push_splits(script: &mut Vec<u8>, count: usize, index: u8) {
+    match count {
+        0 => {}
+        1 => script.extend_from_slice(&[OP_SPLIT, index]),
+        _ => {
+            script.push(OP_CLONE);
+            script.push(count as u8);
+            script.extend_from_slice(&[OP_SPLIT, index]);
+        }
+    }
+}
+
+/// Number of witness bytes occupied by the complete key list.
 pub(crate) fn witness_key_section_size(key_count: usize) -> usize {
-    32 * key_count.saturating_sub(1)
+    32 * key_count
 }
 
 /// Exact canonical witness length for an m-of-n policy.
 pub(crate) fn witness_size(threshold: usize, key_count: usize) -> usize {
-    witness_key_section_size(key_count) + 65 * threshold
+    witness_key_section_size(key_count) + 64 * threshold
 }
 
 #[cfg(test)]
@@ -708,7 +730,7 @@ mod tests {
             MultisigError::WitnessTooLarge {
                 threshold: 1,
                 key_count: 31,
-                size: 1025,
+                size: 1056,
             }
         );
     }
@@ -747,35 +769,33 @@ mod tests {
     }
 
     #[test]
-    fn witness_sorts_entries_and_omits_first_key() {
+    fn witness_includes_all_keys_and_sorts_signatures() {
         let policy = MultisigPolicy::new(2, vec![key(3), key(1), key(2)]).unwrap();
         let witness = policy.witness(&[(3, sig(3)), (1, sig(1))]).unwrap();
 
         let mut expected = Vec::new();
-        // Keys 2..n, sorted ascending: keys 2 and 3.
+        // The complete key list, sorted ascending.
+        expected.extend_from_slice(&key(1));
         expected.extend_from_slice(&key(2));
         expected.extend_from_slice(&key(3));
-        // Signature entries in ascending index order.
-        expected.push(1);
+        // Signatures in ascending key-index order, without index bytes.
         expected.extend_from_slice(&sig(1));
-        expected.push(3);
         expected.extend_from_slice(&sig(3));
 
         assert_eq!(witness, expected);
     }
 
     #[test]
-    fn output_carries_script_layout_and_key_commitment() {
+    fn output_script_pushes_keys_and_binds_the_key_commitment() {
         let policy = MultisigPolicy::new(2, vec![key(3), key(1), key(2)]).unwrap();
         let output = policy.script_output(42);
 
         assert_eq!(output.amount(), 42);
         assert_eq!(output.version(), crate::Version::TWO);
-        assert_eq!(
-            &output.data()[..4],
-            &[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 2, 3]
-        );
-        assert!(output.data()[4..].iter().all(|byte| *byte == 0));
+        assert_eq!(output.data()[0], OP_SIGHASH_ALL);
+        assert_eq!(output.data()[1], OP_PUSH_WITNESS);
+        assert!(output.data().contains(&OP_CHECKMULTISIG));
+        assert!(output.data().contains(&OP_VERIFY));
 
         let mut hasher = Blake2s256::new();
         hasher.update(key(1));

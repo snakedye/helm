@@ -13,7 +13,7 @@ HELM supports multi-signature transactions in two practical forms today, and a t
 
 An `Input` has exactly one 32-byte public key, one 64-byte signature, and an arbitrary witness byte vector (`helm-core/src/transaction.rs:116-139`). `Transaction::verify` walks the inputs, looks up each referenced UTXO, and runs a script chosen by the UTXO version (`helm-core/src/transaction.rs:516-581`). Version 1 runs the fixed P2PKH script, version 2 runs the 32-byte script stored in the output data, and version 3 runs the P2WSH script followed by the witness itself as a script.
 
-The VM has `OP_PUSH_PK` and `OP_PUSH_SIG`, which read the current input's single key and signature, and `OP_CHECKSIG`, which verifies a stack-supplied pair (`helm-core/src/vm/mod.rs:446-503`). There is no `OP_CHECKMULTISIG`, `OP_CHECKSIGADD`, or opcode that reads another input's signature (`helm-core/src/vm/op.rs:10-75`). A script can read its own witness with `OP_PUSH_WITNESS`, so extra signature material can be carried in the witness.
+The VM has `OP_PUSH_PK` and `OP_PUSH_SIG`, which read the current input's single key and signature, and `OP_CHECKSIG`, which verifies a stack-supplied pair (`helm-core/src/vm/mod.rs:446-503`). Before issue #47 there was no `OP_CHECKMULTISIG`, `OP_CHECKSIGADD`, or opcode that reads another input's signature (`helm-core/src/vm/op.rs:10-75`). A script can read its own witness with `OP_PUSH_WITNESS`, so extra signature material can be carried in the witness.
 
 The sighash covers every input outpoint and every output, but not the witness, the public key, or the signature (`helm-core/src/transaction.rs:596-621`). This lets every signer sign the same digest independently once the input set and output set are fixed. The transaction hash includes the witness and public keys but excludes signatures (`helm-core/src/transaction.rs:488-513`).
 
@@ -115,13 +115,13 @@ Neither exists today. A new output version is unspendable on old nodes; they rej
 
 The whitepaper's statement that the VM enables multisig (`WHITEPAPER.md:54`) is true only in the co-signing and threshold-signature senses. It is not true for arbitrary m-of-n enforced by one output.
 
-## Deployment note for `OP_CHECKMULTISIGVERIFY` (issue #47)
+## Deployment note for `OP_CHECKMULTISIG` (issue #47)
 
-Issue #47 implements the general on-chain option as `OP_CHECKMULTISIGVERIFY` with immediate `m` and `n` operands, plus the public `MultisigPolicy` helper in `helm-core/src/multisig.rs`. It is a consensus change even though it fits the existing version 2 script field.
+Issue #47 implements the general on-chain option as `OP_CHECKMULTISIG` with immediate `m` and `n` operands, plus the public `MultisigPolicy` helper in `helm-core/src/multisig.rs`. It is a consensus change even though it fits the existing version 2 script field.
 
 Activation is a prerequisite, not part of this implementation. Until a coordinated upgrade makes every validating node run the new opcode, old nodes treat its byte as the end of the script (`helm-core/src/vm/scanner.rs`) and accept the spend without verifying the key commitment or signatures. Deploying an output that uses the opcode before activation therefore risks a consensus split: upgraded nodes reject spends that old nodes accept. Node operators and wallet developers must not create such outputs on a live network until activation is scheduled and enforced. Unknown-opcode fail-closed behavior remains a separate prerequisite.
 
-Wallet callers must also follow the witness convention exactly. `MultisigPolicy::witness` returns keys 2..=n followed by the indexed signature entries, and the caller must set the spending Input's Public Key field to the first sorted key from `MultisigPolicy::keys`. The Input Signature field is unused and may stay zero-filled.
+The opcode is a stack primitive. Its script supplies the operands: the stack, from bottom to top, is `sighash, pk_1..pk_n, sig_1..sig_m`, and the opcode pushes a boolean. `MultisigPolicy` builds a script that pushes the witness (the complete key list followed by the signatures) and splits it into those operands. Keys must be strictly ascending, signatures must follow key order, and the key list must still hash to the output commitment. `Input.public_key` and `Input.signature` are not read by a multisig spend.
 
 ## Recommendation
 

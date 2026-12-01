@@ -657,7 +657,7 @@ mod tests {
         block::{Block, BlockError},
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
-            op::r#const::{OP_CHECKMULTISIGVERIFY, OP_SIGHASH_ALL},
+            op::r#const::{OP_CHECKMULTISIG, OP_SIGHASH_ALL},
             p2pkh, p2wsh,
         },
     };
@@ -1250,13 +1250,12 @@ mod tests {
         keys
     }
 
-    fn ms_assemble_witness(keys_after_first: &[PublicKey], entries: &[(u8, Signature)]) -> Vec<u8> {
+    fn ms_assemble_witness(keys: &[PublicKey], entries: &[(u8, Signature)]) -> Vec<u8> {
         let mut witness = Vec::new();
-        for key in keys_after_first {
+        for key in keys {
             witness.extend_from_slice(key);
         }
-        for (index, signature) in entries {
-            witness.push(*index);
+        for (_, signature) in entries {
             witness.extend_from_slice(signature);
         }
         witness
@@ -1412,7 +1411,7 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
-            &fixture.policy.keys()[1..],
+            fixture.policy.keys(),
             &[(1, fixture.keys[0].sign(&digest).to_bytes())],
         );
 
@@ -1420,60 +1419,24 @@ mod tests {
     }
 
     #[test]
-    fn test_multisig_signature_attributed_to_wrong_index_rejected() {
+    fn test_multisig_duplicate_signature_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
-        // Key 2 signed, but the entry claims key index 1.
-        let witness = ms_assemble_witness(
-            &fixture.policy.keys()[1..],
-            &[
-                (1, fixture.keys[1].sign(&digest).to_bytes()),
-                (3, fixture.keys[2].sign(&digest).to_bytes()),
-            ],
-        );
+        let signature = fixture.keys[0].sign(&digest).to_bytes();
+        let witness = ms_assemble_witness(fixture.policy.keys(), &[(1, signature), (2, signature)]);
 
         fixture.reject(witness);
     }
 
     #[test]
-    fn test_multisig_duplicate_signature_index_rejected() {
+    fn test_multisig_out_of_order_signatures_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
-            &fixture.policy.keys()[1..],
-            &[
-                (1, fixture.keys[0].sign(&digest).to_bytes()),
-                (1, fixture.keys[1].sign(&digest).to_bytes()),
-            ],
-        );
-
-        fixture.reject(witness);
-    }
-
-    #[test]
-    fn test_multisig_descending_signature_indexes_rejected() {
-        let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let digest = fixture.digest();
-        let witness = ms_assemble_witness(
-            &fixture.policy.keys()[1..],
+            fixture.policy.keys(),
             &[
                 (3, fixture.keys[2].sign(&digest).to_bytes()),
                 (1, fixture.keys[0].sign(&digest).to_bytes()),
-            ],
-        );
-
-        fixture.reject(witness);
-    }
-
-    #[test]
-    fn test_multisig_out_of_range_signature_index_rejected() {
-        let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let digest = fixture.digest();
-        let witness = ms_assemble_witness(
-            &fixture.policy.keys()[1..],
-            &[
-                (1, fixture.keys[0].sign(&digest).to_bytes()),
-                (4, fixture.keys[1].sign(&digest).to_bytes()),
             ],
         );
 
@@ -1485,7 +1448,11 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
-            &[fixture.policy.keys()[1], fixture.policy.keys()[1]],
+            &[
+                fixture.policy.keys()[1],
+                fixture.policy.keys()[1],
+                fixture.policy.keys()[2],
+            ],
             &[
                 (1, fixture.keys[0].sign(&digest).to_bytes()),
                 (2, fixture.keys[1].sign(&digest).to_bytes()),
@@ -1500,7 +1467,11 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
-            &[fixture.policy.keys()[2], fixture.policy.keys()[1]],
+            &[
+                fixture.policy.keys()[2],
+                fixture.policy.keys()[1],
+                fixture.policy.keys()[0],
+            ],
             &[
                 (1, fixture.keys[0].sign(&digest).to_bytes()),
                 (2, fixture.keys[1].sign(&digest).to_bytes()),
@@ -1551,15 +1522,15 @@ mod tests {
     }
 
     #[test]
-    fn test_multisig_signature_from_other_key_rejected() {
+    fn test_multisig_signature_from_key_outside_policy_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
-        // Slot 2 holds key 3's otherwise-valid signature.
+        let outsider = ms_key(9);
         let witness = ms_assemble_witness(
-            &fixture.policy.keys()[1..],
+            fixture.policy.keys(),
             &[
-                (1, fixture.keys[0].sign(&digest).to_bytes()),
-                (2, fixture.keys[2].sign(&digest).to_bytes()),
+                (1, outsider.sign(&digest).to_bytes()),
+                (2, fixture.keys[1].sign(&digest).to_bytes()),
             ],
         );
 
@@ -1583,27 +1554,26 @@ mod tests {
 
     #[test]
     fn test_multisig_zero_threshold_opcode_rejected() {
-        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 0, 3]);
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIG, 0, 3]);
     }
 
     #[test]
     fn test_multisig_zero_key_count_opcode_rejected() {
-        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 1, 0]);
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIG, 1, 0]);
     }
 
     #[test]
     fn test_multisig_threshold_above_key_count_opcode_rejected() {
-        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 3, 2]);
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIG, 3, 2]);
     }
 
     #[test]
-    fn test_multisig_oversized_declared_policy_rejected() {
-        // 1-of-31 needs 32 * 30 + 65 = 1,025 witness bytes, above the bound.
-        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 1, 31]);
+    fn test_multisig_declared_policy_without_operands_rejected() {
+        ms_verify_script(&[OP_SIGHASH_ALL, OP_CHECKMULTISIG, 1, 31]);
     }
 
     #[test]
     fn test_multisig_without_sighash_rejected() {
-        ms_verify_script(&[OP_CHECKMULTISIGVERIFY, 1, 1]);
+        ms_verify_script(&[OP_CHECKMULTISIG, 1, 1]);
     }
 }

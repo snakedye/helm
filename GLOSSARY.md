@@ -96,11 +96,11 @@ The Ed25519 key revealed by an **Input** to satisfy a **Spending Condition**, an
 _Avoid_: account key
 
 **Witness**:
-Extra input data required by a **Spending Condition**, beyond the **Signature**. A witness-script **Output** commits to it, and a **Multisig Policy** spend uses it to carry keys 2..=n and the indexed **Signatures**.
+Extra input data required by a **Spending Condition**, beyond the **Signature**. A witness-script **Output** commits to it, and a **Multisig Policy** spend uses it to carry the complete key list followed by the **Signatures** that the policy script pushes as operands.
 _Avoid_: signature, proof
 
 **Multisig Policy**:
-An m-of-n **Spending Condition** committing to a sorted, duplicate-free list of **Public Keys**, where any m distinct keys may authorize a spend. It is encoded as a version 2 **Script Output** using `OP_CHECKMULTISIGVERIFY`.
+An m-of-n **Spending Condition** committing to a sorted, duplicate-free list of **Public Keys**, where any m distinct keys may authorize a spend. It is encoded as a version 2 **Script Output** using `OP_CHECKMULTISIG`.
 _Avoid_: multisig wallet, shared key
 
 **Threshold**:
@@ -108,7 +108,7 @@ The number m of distinct **Signatures** a **Multisig Policy** requires, with `1 
 _Avoid_: quorum, minimum signatures
 
 **Key Index**:
-The one-based position of a **Public Key** in a **Multisig Policy**'s sorted key list. Each witness signature entry carries the **Key Index** of its signing key, and entries must be in strictly ascending index order.
+The one-based position of a **Public Key** in a **Multisig Policy**'s sorted key list. Signatures are ordered by the **Key Index** of their signing key; the index itself is not carried in the witness.
 _Avoid_: key slot, signer number
 
 **Fee**:

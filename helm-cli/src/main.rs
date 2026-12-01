@@ -102,7 +102,7 @@ enum MultisigCommand {
         secret_key: String,
     },
 
-    /// Sign a multisig spend with one key and print its indexed signature.
+    /// Sign a multisig spend with one key and print its key index and signature.
     Sign {
         #[command(flatten)]
         args: MultisigSpendArgs,
