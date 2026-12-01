@@ -8,7 +8,6 @@ mod scanner;
 mod stack;
 
 use crate::ledger::Indexer;
-use crate::multisig::{witness_key_section_size, witness_size};
 use blake2::Digest;
 use ed25519_dalek::Verifier;
 use op::Op;
@@ -16,7 +15,7 @@ use scanner::Scanner;
 use serde::Serialize;
 use stack::{Stack, TakeStackIter};
 
-use super::transaction::{Input, MAX_WITNESS_SIZE, Output, Transaction, sighash};
+use super::transaction::{Input, Output, Transaction, sighash};
 
 const MAX_VALUE_SIZE: usize = 1024;
 
@@ -502,87 +501,97 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     let result = verifying_key.verify(sighash, &signature).is_ok();
                     return self.exec(iter, parent3.push(result.into()));
                 }
-                Op::CheckMultisigVerify(m, n) => {
-                    // Pops the 32-byte sighash; multisig verification does not
-                    // leave a boolean result on the stack.
-                    let (sighash_val, parent) = Self::pop_stack(op, stack)?;
-                    let sighash = match sighash_val {
-                        StackValue::Bytes(bytes) if bytes.len() == 32 => bytes,
-                        _ => return Err(ExecError::new(op, &stack)),
-                    };
-
+                Op::CheckMultisig(m, n) => {
                     let m = m as usize;
                     let n = n as usize;
                     if m == 0 || n == 0 || m > n {
                         return Err(ExecError::new(op, &stack));
                     }
 
-                    let input = self.get_input();
+                    // The script is responsible for supplying every operand. The
+                    // stack, from bottom to top, is:
+                    //
+                    //     sighash, pk_1..pk_n, sig_1..sig_m
+                    //
+                    // Keys and signatures are ordered by the script.
+                    let mut current = stack;
+                    let mut signatures: Vec<&[u8]> = Vec::with_capacity(m);
+                    for _ in 0..m {
+                        let (value, parent) = Self::pop_stack(op, current)?;
+                        let signature = match value {
+                            StackValue::Bytes(bytes) if bytes.len() == 64 => bytes,
+                            _ => return Err(ExecError::new(op, &stack)),
+                        };
+                        signatures.push(signature);
+                        current = *parent;
+                    }
+                    signatures.reverse();
+
+                    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let (value, parent) = Self::pop_stack(op, current)?;
+                        let key = match value {
+                            StackValue::Bytes(bytes) if bytes.len() == 32 => {
+                                let mut key = [0u8; 32];
+                                key.copy_from_slice(bytes);
+                                key
+                            }
+                            _ => return Err(ExecError::new(op, &stack)),
+                        };
+                        keys.push(key);
+                        current = *parent;
+                    }
+                    keys.reverse();
+
+                    let (sighash_val, parent) = Self::pop_stack(op, current)?;
+                    let sighash = match sighash_val {
+                        StackValue::Bytes(bytes) if bytes.len() == 32 => {
+                            let mut hash = [0u8; 32];
+                            hash.copy_from_slice(bytes);
+                            hash
+                        }
+                        _ => return Err(ExecError::new(op, &stack)),
+                    };
+
+                    // Distinct, strictly ascending keys keep one signer from
+                    // satisfying more than one signature slot.
+                    if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+                        return Err(ExecError::new(op, &stack));
+                    }
+
+                    // The stacked key list must match the key commitment of the
+                    // output being spent.
                     let commitment = *self
                         .indexer
-                        .get_output(&input.output_id)
+                        .get_output(&self.get_input().output_id)
                         .ok_or_else(|| ExecError::new(op, &stack))?
                         .address();
-
-                    let witness = input.witness.as_slice();
-                    let key_bytes = witness_key_section_size(n);
-                    let expected_len = witness_size(m, n);
-                    if expected_len > MAX_WITNESS_SIZE || witness.len() != expected_len {
-                        return Err(ExecError::new(op, &stack));
-                    }
-
-                    // The input public key is key 1; the witness carries keys
-                    // 2..=n. The complete list must be strictly ascending.
-                    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(n);
-                    keys.push(input.public_key);
                     let mut hasher = blake2::Blake2s256::new();
-                    hasher.update(input.public_key);
-                    let mut previous = input.public_key;
-                    for chunk in witness[..key_bytes].chunks_exact(32) {
-                        if chunk <= previous.as_slice() {
-                            return Err(ExecError::new(op, &stack));
-                        }
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(chunk);
+                    for key in &keys {
                         hasher.update(key);
-                        keys.push(key);
-                        previous = key;
                     }
-                    let commitment_hash: [u8; 32] = hasher.finalize().into();
-                    if commitment_hash != commitment {
-                        return Err(ExecError::new(op, &stack));
-                    }
+                    let supplied: [u8; 32] = hasher.finalize().into();
 
-                    // Validate the full signature layout and every index before
-                    // performing any signature verification.
-                    let mut entries: Vec<(usize, [u8; 64])> = Vec::with_capacity(m);
-                    let mut previous_index = 0usize;
-                    for entry in witness[key_bytes..].chunks_exact(65) {
-                        let index = entry[0] as usize;
-                        if index == 0
-                            || index > n
-                            || (!entries.is_empty() && index <= previous_index)
-                        {
-                            return Err(ExecError::new(op, &stack));
-                        }
-                        let mut signature = [0u8; 64];
-                        signature.copy_from_slice(&entry[1..]);
-                        entries.push((index, signature));
-                        previous_index = index;
-                    }
-
-                    for (index, signature) in entries {
-                        let signature = ed25519_dalek::Signature::from_slice(&signature)
-                            .map_err(|_| ExecError::new(op, &stack))?;
-                        let verifying_key =
-                            ed25519_dalek::VerifyingKey::from_bytes(&keys[index - 1])
+                    let mut verified = supplied == commitment;
+                    if verified {
+                        let mut remaining = keys.iter();
+                        'signatures: for signature in &signatures {
+                            let signature = ed25519_dalek::Signature::from_slice(signature)
                                 .map_err(|_| ExecError::new(op, &stack))?;
-                        if verifying_key.verify(sighash, &signature).is_err() {
-                            return Err(ExecError::new(op, &stack));
+                            for key in remaining.by_ref() {
+                                if let Ok(verifying_key) =
+                                    ed25519_dalek::VerifyingKey::from_bytes(key)
+                                    && verifying_key.verify(&sighash, &signature).is_ok()
+                                {
+                                    continue 'signatures;
+                                }
+                            }
+                            verified = false;
+                            break;
                         }
                     }
 
-                    return self.exec(iter, *parent);
+                    return self.exec(iter, parent.push(verified.into()));
                 }
                 Op::HashB2 => {
                     let (value, parent) = Self::pop_stack(op, stack)?;
@@ -620,14 +629,21 @@ impl<'a, I: Indexer> Vm<'a, I> {
                 }
                 Op::Split(index) => {
                     let (a, parent) = Self::pop_stack(op, stack)?;
+                    let index = index as usize;
                     match a {
                         StackValue::Bytes(bytes) => {
-                            let (left, right) = bytes.split_at(index as usize);
+                            if index > bytes.len() {
+                                return Err(ExecError::new(op, &stack));
+                            }
+                            let (left, right) = bytes.split_at(index);
                             return self.exec(iter, parent.push(left.into()).push(right.into()));
                         }
                         StackValue::Stream { .. } => {
                             let bytes = a.to_bytes();
-                            let (left, right) = bytes.split_at(index as usize);
+                            if index > bytes.len() {
+                                return Err(ExecError::new(op, &stack));
+                            }
+                            let (left, right) = bytes.split_at(index);
                             return self.exec(iter, parent.push(left.into()).push(right.into()));
                         }
                         _ => Err(ExecError::new(op, &stack)),
@@ -1497,13 +1513,13 @@ mod tests {
     }
 
     #[test]
-    fn test_truncated_checkmultisigverify_fails_execution() {
+    fn test_truncated_checkmultisig_fails_execution() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
         let vm = create_vm(&indexer, 0, &transaction);
 
-        let missing_n = [OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY, 2];
-        let missing_both = [OP_SIGHASH_ALL, OP_CHECKMULTISIGVERIFY];
+        let missing_n = [OP_SIGHASH_ALL, OP_CHECKMULTISIG, 2];
+        let missing_both = [OP_SIGHASH_ALL, OP_CHECKMULTISIG];
 
         assert!(vm.run(&missing_n).is_err());
         assert!(vm.run(&missing_both).is_err());

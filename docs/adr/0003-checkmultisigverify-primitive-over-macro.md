@@ -4,7 +4,7 @@ On-chain m-of-n verification should be implemented as `OP_CHECKMULTISIGVERIFY m 
 
 ## Status
 
-accepted
+accepted, amended by [ADR 0006](0006-checkmultisig-stack-operands.md): the operation is now `OP_CHECKMULTISIG` and takes its keys and signatures from the stack instead of reading the input fields. The primitive-over-macro decision stands.
 
 ## Context
 

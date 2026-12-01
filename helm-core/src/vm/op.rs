@@ -48,7 +48,7 @@ pub mod r#const {
 
     // Cryptographic and Comparison Operations
     pub const OP_CHECKSIG: u8 = 0x60; // Pops pk, sig. Checks Ed25519 signature against the transaction sighash.
-    pub const OP_CHECKMULTISIGVERIFY: u8 = 0x89; // Pops sighash, verifies m-of-n signatures. Immediate operands: m, n.
+    pub const OP_CHECKMULTISIG: u8 = 0x89; // Pops n keys, m signatures, sighash; pushes 1 if they verify, 0 otherwise. Immediate operands: m, n.
     pub const OP_HASH_B2: u8 = 0x61; // Pops data, pushes Blake2s256 hash.
     pub const OP_EQUAL: u8 = 0x62; // Pops two items, pushes 1 if equal, 0 otherwise.
     pub const OP_GREATER: u8 = 0x63; // Pops a, b. Pushes 1 if b > a.
@@ -144,11 +144,14 @@ pub enum Op<'a> {
     // Cryptographic and Comparison Operations
     /// Pops pk, sig. Checks Ed25519 signature against the transaction sighash.
     CheckSig,
-    /// Pops a 32-byte sighash and verifies `m` of `n` signatures from the
-    /// input witness against the committed key list.
+    /// Verifies `m` signatures against `n` public keys supplied on the stack.
     ///
-    /// Encoding: `[OP_CHECKMULTISIGVERIFY][m][n]`. Does not push a result.
-    CheckMultisigVerify(u8, u8),
+    /// The stack, from bottom to top, is `sighash, pk_1..pk_n, sig_1..sig_m`.
+    /// Keys must be strictly ascending and signatures must be ordered by the
+    /// key that produced them. On success pushes `1`, otherwise pushes `0`.
+    ///
+    /// Encoding: `[OP_CHECKMULTISIG][m][n]`.
+    CheckMultisig(u8, u8),
     /// Pops data, pushes Blake2s256 hash.
     HashB2,
     /// Pops two items, pushes 1 if equal, 0 otherwise.
@@ -247,7 +250,7 @@ impl core::convert::TryFrom<u8> for Op<'_> {
             // only sees the opcode byte, so it necessarily returns a
             // zero-operand placeholder here, as it does for other immediate
             // opcodes.
-            OP_CHECKMULTISIGVERIFY => Ok(Op::CheckMultisigVerify(0, 0)),
+            OP_CHECKMULTISIG => Ok(Op::CheckMultisig(0, 0)),
             OP_HASH_B2 => Ok(Op::HashB2),
             OP_EQUAL => Ok(Op::Equal),
             OP_GREATER => Ok(Op::Greater),
@@ -299,7 +302,7 @@ impl From<Op<'_>> for u8 {
             Op::PushSig => OP_PUSH_SIG,
 
             Op::CheckSig => OP_CHECKSIG,
-            Op::CheckMultisigVerify(_, _) => OP_CHECKMULTISIGVERIFY,
+            Op::CheckMultisig(_, _) => OP_CHECKMULTISIG,
             Op::HashB2 => OP_HASH_B2,
             Op::Equal => OP_EQUAL,
             Op::Greater => OP_GREATER,
@@ -345,7 +348,7 @@ impl<'a> core::fmt::Display for Op<'a> {
             Op::PushPk => write!(f, "PushPk"),
             Op::PushSig => write!(f, "PushSig"),
             Op::CheckSig => write!(f, "CheckSig"),
-            Op::CheckMultisigVerify(m, n) => write!(f, "CheckMultisigVerify({}, {})", m, n),
+            Op::CheckMultisig(m, n) => write!(f, "CheckMultisig({}, {})", m, n),
             Op::HashB2 => write!(f, "HashB2"),
             Op::Equal => write!(f, "Equal"),
             Op::Greater => write!(f, "Greater"),
@@ -484,13 +487,13 @@ mod tests {
     }
 
     #[test]
-    fn checkmultisigverify_into_opcode_byte() {
-        let b: u8 = Op::CheckMultisigVerify(2, 3).into();
-        assert_eq!(b, OP_CHECKMULTISIGVERIFY);
+    fn checkmultisig_into_opcode_byte() {
+        let b: u8 = Op::CheckMultisig(2, 3).into();
+        assert_eq!(b, OP_CHECKMULTISIG);
         // TryFrom only inspects the opcode byte; operands are scanner placeholders.
         assert_eq!(
             Op::try_from(b).expect("should parse multisig opcode"),
-            Op::CheckMultisigVerify(0, 0)
+            Op::CheckMultisig(0, 0)
         );
     }
 }
