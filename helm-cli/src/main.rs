@@ -3,7 +3,7 @@ use const_hex as hex;
 use helm_core::{
     Hash, Input, Output, Transaction, TransactionHash, commitment, keypair,
     ledger::{OutputEntry, Query},
-    multisig::{MultisigPolicy, SpendPlan},
+    multisig::MultisigPolicy,
     sighash,
 };
 use serde::Deserialize;
@@ -392,16 +392,16 @@ fn cmd_multisig_create(
     let funder_address = commitment(&public_key, Some(data.as_slice()));
     let query = Query::Addresses(vec![funder_address]);
     let funding = fetch_outputs(&client, &base, &query);
-    let (plan, tx) =
+    let (spend_plan, tx) =
         helm_core::multisig::create_from_outputs(funding, &policy, amount, &secret_key)
             .expect("Failed to build multisig funding transaction");
     let plan = MultisigPlan {
-        threshold: plan.policy.threshold(),
-        keys: plan.policy.keys().iter().map(hex::encode).collect(),
-        address: hex::encode(plan.policy.script_output(0).address()),
-        inputs: plan.inputs,
-        outputs: plan.outputs,
-        sighash: hex::encode(plan.sighash),
+        threshold: policy.threshold(),
+        keys: policy.keys().iter().map(hex::encode).collect(),
+        address: hex::encode(policy.address()),
+        inputs: spend_plan.inputs().to_vec(),
+        outputs: spend_plan.outputs().to_vec(),
+        sighash: hex::encode(spend_plan.sighash()),
     };
 
     let transaction_hash = broadcast_transaction(&client, &base, &tx);
@@ -467,24 +467,15 @@ fn cmd_multisig_sign(peer: &str, args: &MultisigSpendArgs, secret_key: &str) {
         "build multisig spend plan",
     );
 
-    let digest = sighash(
-        plan.inputs.iter().map(|entry| &entry.id),
-        plan.outputs.iter(),
-    );
-    if plan.sighash.trim_start_matches("0x") != hex::encode(digest) {
-        panic!("Node returned a multisig plan with an invalid sighash");
-    }
+    let expected: Hash = hex::decode_to_array(plan.sighash.trim_start_matches("0x"))
+        .expect("Node returned a multisig plan with an invalid sighash");
+    helm_core::multisig::verify_sighash(&plan.inputs, &plan.outputs, expected)
+        .expect("Node returned a multisig plan with an invalid sighash");
     let policy = multisig_policy(args.threshold, &args.keys);
-    let spend_plan = SpendPlan {
-        policy,
-        inputs: plan.inputs.clone(),
-        outputs: plan.outputs.clone(),
-        sighash: digest,
-    };
     let secret_key: [u8; 32] =
         hex::decode_to_array(secret_key).expect("Invalid hex for secret key");
-    let (index, signature) =
-        helm_core::multisig::sign(&spend_plan, &secret_key).expect("Failed to sign multisig spend");
+    let (index, signature) = helm_core::multisig::sign(&policy, &expected, &secret_key)
+        .expect("Failed to sign multisig spend");
     let signed = MultisigSignedSpend {
         plan,
         signature: MultisigSignature {

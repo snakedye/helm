@@ -102,7 +102,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Launch mining loop if difficulty is set.
             if let Some(difficulty) = config.difficulty {
                 let secret_key = config.secret_key();
-                tokio::spawn(mining_loop(sync_handle, secret_key, rpc_client, difficulty));
+                tokio::spawn(mining_loop(
+                    sync_handle,
+                    secret_key,
+                    rpc_client,
+                    difficulty,
+                    config.lazy,
+                ));
             }
         })
         .await
@@ -136,6 +142,7 @@ async fn mining_loop(
     secret_key: SecretKey,
     rpc_client: RpcClient,
     difficulty: usize,
+    lazy: bool,
 ) {
     let mut mask = [0_u8; 32];
     set_n_bits(&mut mask, difficulty);
@@ -150,7 +157,7 @@ async fn mining_loop(
             continue;
         }
         if let Ok(entries) = rpc_client.get_mempool().await {
-            if entries.is_empty() {
+            if lazy && entries.is_empty() {
                 debug!("Mempool is empty; skipping mining iteration");
                 continue;
             }
@@ -175,7 +182,7 @@ async fn mining_loop(
                             selected.push(entry.transaction);
                         }
 
-                        if selected.is_empty() {
+                        if lazy && selected.is_empty() {
                             debug!("No mempool transactions fit; skipping mining iteration");
                             continue;
                         }

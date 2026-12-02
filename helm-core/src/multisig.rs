@@ -87,7 +87,7 @@ pub enum MultisigError {
     InvalidInput,
     /// The signing key does not belong to the policy.
     KeyNotInPolicy(PublicKey),
-    /// The supplied signatures were made for a different transaction.
+    /// The signatures or plan do not match the transaction digest.
     SighashMismatch { expected: Hash, actual: Hash },
 }
 
@@ -166,14 +166,66 @@ impl std::error::Error for MultisigError {}
 /// A prepared multisig spend that can be signed and assembled into a transaction.
 #[derive(Clone, Debug)]
 pub struct SpendPlan {
+    policy: MultisigPolicy,
+    inputs: Vec<OutputEntry>,
+    outputs: Vec<Output>,
+    sighash: Hash,
+}
+
+impl SpendPlan {
+    fn assemble(policy: &MultisigPolicy, inputs: Vec<OutputEntry>, outputs: Vec<Output>) -> Self {
+        let sighash = sighash(inputs.iter().map(|entry| &entry.id), outputs.iter());
+        Self {
+            policy: policy.clone(),
+            inputs,
+            outputs,
+            sighash,
+        }
+    }
+
     /// The validated policy.
-    pub policy: MultisigPolicy,
+    pub fn policy(&self) -> &MultisigPolicy {
+        &self.policy
+    }
+
     /// Inputs selected for the transaction.
-    pub inputs: Vec<OutputEntry>,
+    pub fn inputs(&self) -> &[OutputEntry] {
+        &self.inputs
+    }
+
     /// Outputs the transaction will create.
-    pub outputs: Vec<Output>,
+    pub fn outputs(&self) -> &[Output] {
+        &self.outputs
+    }
+
     /// Sighash the inputs must be signed against.
-    pub sighash: Hash,
+    pub fn sighash(&self) -> Hash {
+        self.sighash
+    }
+
+    /// Recomputes the digest from the plan's inputs and outputs and checks it
+    /// against the recorded sighash.
+    pub fn verify(&self) -> Result<(), MultisigError> {
+        verify_sighash(&self.inputs, &self.outputs, self.sighash)
+    }
+
+    /// Consumes the plan and returns its policy, inputs, outputs, and sighash.
+    pub fn into_parts(self) -> (MultisigPolicy, Vec<OutputEntry>, Vec<Output>, Hash) {
+        (self.policy, self.inputs, self.outputs, self.sighash)
+    }
+}
+
+/// Recomputes the digest for `inputs` and `outputs` and compares it to `expected`.
+pub fn verify_sighash(
+    inputs: &[OutputEntry],
+    outputs: &[Output],
+    expected: Hash,
+) -> Result<(), MultisigError> {
+    let actual = sighash(inputs.iter().map(|entry| &entry.id), outputs.iter());
+    if actual != expected {
+        return Err(MultisigError::SighashMismatch { expected, actual });
+    }
+    Ok(())
 }
 
 /// An m-of-n spending policy over a sorted, duplicate-free key list.
@@ -238,6 +290,11 @@ impl MultisigPolicy {
     /// Builds the version 2 Script Output controlled by this policy.
     pub fn script_output(&self, amount: u64) -> Output {
         Output::new_v2_with_commitment(amount, &self.script(), &self.commitment())
+    }
+
+    /// Returns the commitment address shared by every output of this policy.
+    pub fn address(&self) -> Hash {
+        *self.script_output(0).address()
     }
 
     /// Encodes a selected signature set into the canonical witness layout.
@@ -349,16 +406,10 @@ pub fn create_from_outputs(
 
     let balance = total_amount(&inputs);
     let outputs = build_create_outputs(policy, &public_key, amount, balance)?;
-    let digest = sighash(inputs.iter().map(|entry| &entry.id), outputs.iter());
-    let transaction_inputs = build_create_inputs(&inputs, secret_key, digest)?;
-    let transaction = Transaction::new(transaction_inputs, outputs.clone());
+    let plan = SpendPlan::assemble(policy, inputs, outputs);
+    let transaction_inputs = build_create_inputs(plan.inputs(), secret_key, plan.sighash())?;
+    let transaction = Transaction::new(transaction_inputs, plan.outputs().to_vec());
 
-    let plan = SpendPlan {
-        policy: policy.clone(),
-        inputs,
-        outputs,
-        sighash: digest,
-    };
     Ok((plan, transaction))
 }
 
@@ -370,7 +421,7 @@ pub fn prepare(
     recipient: &Hash,
     pinned_inputs: &[OutputId],
 ) -> Result<SpendPlan, MultisigError> {
-    let address = policy_address(policy);
+    let address = policy.address();
 
     let fetched = indexer.query_outputs(&Query::Addresses(vec![address]));
     let policy_outputs = policy_utxos(fetched, policy);
@@ -381,30 +432,29 @@ pub fn prepare(
 
     let balance = total_amount(&inputs);
     let outputs = build_spend_outputs(policy, recipient, amount, balance)?;
-    let digest = sighash(inputs.iter().map(|entry| &entry.id), outputs.iter());
 
-    Ok(SpendPlan {
-        policy: policy.clone(),
-        inputs,
-        outputs,
-        sighash: digest,
-    })
+    Ok(SpendPlan::assemble(policy, inputs, outputs))
 }
 
-/// Signs a prepared spend with one key from its policy.
+/// Signs a prepared spend digest with one key from its policy.
 ///
-/// Returns the one-based key index and the Ed25519 signature.
-pub fn sign(plan: &SpendPlan, secret_key: &SecretKey) -> Result<(u8, Signature), MultisigError> {
+/// `sighash` is the digest the signers agreed on, normally
+/// [`SpendPlan::sighash`]. Returns the one-based key index and the Ed25519
+/// signature.
+pub fn sign(
+    policy: &MultisigPolicy,
+    sighash: &Hash,
+    secret_key: &SecretKey,
+) -> Result<(u8, Signature), MultisigError> {
     let signing_key = keypair(secret_key);
     let public_key = signing_key.verifying_key().to_bytes();
-    let index = plan
-        .policy
+    let index = policy
         .keys()
         .iter()
         .position(|key| key == &public_key)
         .ok_or(MultisigError::KeyNotInPolicy(public_key))? as u8
         + 1;
-    let signature = signing_key.sign(&plan.sighash).to_bytes();
+    let signature = signing_key.sign(sighash).to_bytes();
 
     Ok((index, signature))
 }
@@ -417,19 +467,21 @@ pub fn build_spend(
     signatures: &[(u8, Signature)],
     expected_sighash: Option<Hash>,
 ) -> Result<Transaction, MultisigError> {
+    plan.verify()?;
+
     if let Some(expected) = expected_sighash
-        && expected != plan.sighash
+        && expected != plan.sighash()
     {
         return Err(MultisigError::SighashMismatch {
             expected,
-            actual: plan.sighash,
+            actual: plan.sighash(),
         });
     }
 
     let witness = plan.policy.witness(signatures)?;
-    let inputs = build_spend_inputs(&plan.inputs, &plan.policy, witness)?;
+    let inputs = build_spend_inputs(plan.inputs(), plan.policy(), witness)?;
 
-    Ok(Transaction::new(inputs, plan.outputs.clone()))
+    Ok(Transaction::new(inputs, plan.outputs().to_vec()))
 }
 
 fn select_inputs(
@@ -463,10 +515,6 @@ fn total_amount(entries: &[OutputEntry]) -> u64 {
     entries.iter().fold(0u64, |total, entry| {
         total.saturating_add(entry.output.amount())
     })
-}
-
-fn policy_address(policy: &MultisigPolicy) -> Hash {
-    *policy.script_output(0).address()
 }
 
 fn policy_utxos(entries: Vec<OutputEntry>, policy: &MultisigPolicy) -> Vec<OutputEntry> {
@@ -814,12 +862,12 @@ mod tests {
 
         let mut expected_keys = policy_keys(&[1, 2, 3]);
         expected_keys.sort();
-        assert_eq!(plan.inputs[0].id, funding_id);
-        assert_eq!(plan.policy.threshold(), 2);
-        assert_eq!(plan.policy.keys(), expected_keys);
-        assert_eq!(plan.outputs[0].version(), Version::TWO);
-        assert_eq!(plan.outputs[0].amount(), 40);
-        assert_eq!(plan.outputs[1].amount(), 60);
+        assert_eq!(plan.inputs()[0].id, funding_id);
+        assert_eq!(plan.policy().threshold(), 2);
+        assert_eq!(plan.policy().keys(), expected_keys);
+        assert_eq!(plan.outputs()[0].version(), Version::TWO);
+        assert_eq!(plan.outputs()[0].amount(), 40);
+        assert_eq!(plan.outputs()[1].amount(), 60);
         assert_eq!(transaction.verify(&indexer), Ok(()));
     }
 
@@ -851,14 +899,14 @@ mod tests {
 
         let prepared = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
 
-        assert_eq!(prepared.inputs.len(), 1);
-        assert_eq!(prepared.inputs[0].id, id);
-        assert_eq!(prepared.outputs[0].amount(), 40);
-        assert_eq!(prepared.outputs[0].address(), &[0xAA; 32]);
-        assert_eq!(prepared.outputs[1].amount(), 60);
+        assert_eq!(prepared.inputs().len(), 1);
+        assert_eq!(prepared.inputs()[0].id, id);
+        assert_eq!(prepared.outputs()[0].amount(), 40);
+        assert_eq!(prepared.outputs()[0].address(), &[0xAA; 32]);
+        assert_eq!(prepared.outputs()[1].amount(), 60);
         assert_eq!(
-            prepared.outputs[1].address(),
-            prepared.policy.script_output(0).address()
+            prepared.outputs()[1].address(),
+            &prepared.policy().address()
         );
     }
 
@@ -870,9 +918,9 @@ mod tests {
 
         let prepared = prepare(&indexer, &policy, 40, &[0xAA; 32], &[second]).unwrap();
 
-        assert_eq!(prepared.inputs.len(), 1);
-        assert_eq!(prepared.inputs[0].id, second);
-        assert_eq!(prepared.outputs[1].amount(), 30);
+        assert_eq!(prepared.inputs().len(), 1);
+        assert_eq!(prepared.inputs()[0].id, second);
+        assert_eq!(prepared.outputs()[1].amount(), 30);
     }
 
     #[test]
@@ -889,7 +937,7 @@ mod tests {
     #[test]
     fn prepare_ignores_outputs_not_controlled_by_the_policy() {
         let (mut indexer, policy, _) = policy_indexer(1, &[1], 50);
-        let address = policy_address(&policy);
+        let address = policy.address();
         let impostor = OutputId::new([0x44; 32], 0);
         indexer
             .utxos
@@ -897,8 +945,8 @@ mod tests {
 
         let prepared = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
 
-        assert_eq!(prepared.inputs.len(), 1);
-        assert_eq!(prepared.inputs[0].output.version(), Version::TWO);
+        assert_eq!(prepared.inputs().len(), 1);
+        assert_eq!(prepared.inputs()[0].output.version(), Version::TWO);
     }
 
     #[test]
@@ -925,7 +973,7 @@ mod tests {
 
         let prepared = prepare(&indexer, &policy, 1, &[0xAA; 32], &[]).unwrap();
 
-        assert_eq!(prepared.inputs.len(), MAX_INPUTS);
+        assert_eq!(prepared.inputs().len(), MAX_INPUTS);
     }
 
     #[test]
@@ -947,12 +995,12 @@ mod tests {
         let plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
         let signatures: Vec<(u8, Signature)> = [1u8, 3]
             .into_iter()
-            .map(|seed| sign(&plan, &[seed; 32]).unwrap())
+            .map(|seed| sign(plan.policy(), &plan.sighash(), &[seed; 32]).unwrap())
             .collect();
 
         assert_ne!(signatures[0].0, signatures[1].0);
 
-        let transaction = build_spend(&plan, &signatures, Some(plan.sighash)).unwrap();
+        let transaction = build_spend(&plan, &signatures, Some(plan.sighash())).unwrap();
 
         assert_eq!(transaction.verify(&indexer), Ok(()));
     }
@@ -963,7 +1011,7 @@ mod tests {
         let plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
 
         assert!(matches!(
-            sign(&plan, &[9u8; 32]),
+            sign(plan.policy(), &plan.sighash(), &[9u8; 32]),
             Err(MultisigError::KeyNotInPolicy(key)) if key == public_key(9)
         ));
     }
@@ -975,6 +1023,19 @@ mod tests {
 
         assert!(matches!(
             build_spend(&plan, &[], Some([0xFF; 32])),
+            Err(MultisigError::SighashMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn verify_rejects_a_plan_whose_outputs_changed() {
+        let (indexer, policy, _) = policy_indexer(1, &[1], 100);
+        let mut plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
+
+        plan.outputs[0] = Output::to_address(41, &[0xAA; 32], &DATA);
+
+        assert!(matches!(
+            plan.verify(),
             Err(MultisigError::SighashMismatch { .. })
         ));
     }

@@ -75,6 +75,12 @@ pub struct Config {
     /// Environment variable: `HELM_MINING_DIFFICULTY`
     pub difficulty: Option<usize>,
 
+    /// When `true`, only mine while the mempool is non-empty; when `false`,
+    /// mine continuously. Defaults to `true`.
+    ///
+    /// Environment variable: `HELM_MINING_LAZY`
+    pub lazy: bool,
+
     /// The number of blocks to fetch in a single synchronization chunk.
     pub block_chunk_size: usize,
 
@@ -106,6 +112,7 @@ impl Default for Config {
             p2p_port: None,
             secret_key: Default::default(),
             difficulty: None,
+            lazy: true,
             block_chunk_size: DEFAULT_BLOCK_CHUNK_SIZE,
             index_db_path: None,
             block_file_path: None,
@@ -123,6 +130,7 @@ impl Config {
     /// - `HELM_P2P_PORT` - optional libp2p port (u16), OS-assigned if omitted
     /// - `HELM_SECRET_KEY` - required hex-encoded 32-byte ed25519 secret key
     /// - `HELM_MINING_DIFFICULTY` - optional mining difficulty in bits (0–256); enables mining when set
+    /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
     /// - `HELM_BLOCK_CHUNK_SIZE` - optional usize, defaults to 16
     /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
     /// - `HELM_BLOCK_FILE` - optional path to the block file where blocks are stored
@@ -153,6 +161,18 @@ impl Config {
                 })
             })
             .transpose()?;
+
+        let lazy = env_var("HELM_MINING_LAZY")
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(ConfigError::new(
+                    "HELM_MINING_LAZY",
+                    format!("invalid bool `{s}` (expected `true` or `false`)"),
+                )),
+            })
+            .transpose()?
+            .unwrap_or(true);
 
         let block_chunk_size = env_var("HELM_BLOCK_CHUNK_SIZE")
             .map(|s| {
@@ -191,6 +211,7 @@ impl Config {
             p2p_port,
             secret_key,
             difficulty: mining_difficulty,
+            lazy,
             block_chunk_size,
             index_db_path,
             block_file_path,

@@ -205,7 +205,7 @@ impl MultisigPlan {
         Self {
             threshold: policy.threshold(),
             keys: policy.keys().to_vec(),
-            address: *policy.script_output(0).address(),
+            address: policy.address(),
             inputs,
             outputs,
             sighash,
@@ -215,7 +215,8 @@ impl MultisigPlan {
 
 impl From<helm_core::multisig::SpendPlan> for MultisigPlan {
     fn from(plan: helm_core::multisig::SpendPlan) -> Self {
-        Self::new(&plan.policy, plan.inputs, plan.outputs, plan.sighash)
+        let (policy, inputs, outputs, sighash) = plan.into_parts();
+        Self::new(&policy, inputs, outputs, sighash)
     }
 }
 

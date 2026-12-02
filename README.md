@@ -60,7 +60,8 @@ Run a node:
 ```
 docker run -d --name helm-node \
   -e HELM_SECRET_KEY=$(openssl rand -hex 32) \
-  -e HELM_MINING=true \
+  -e HELM_MINING_DIFFICULTY=20 \
+  -e HELM_MINING_LAZY=false \
   -p 3333:3333 \
   helm
 ```
