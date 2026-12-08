@@ -19,6 +19,7 @@ use helm_core::{
     multisig::MultisigPolicy,
     sighash,
 };
+use helm_net::protocol::MempoolEntry;
 use std::{
     fs::File,
     net::TcpListener,
@@ -75,6 +76,12 @@ struct Node {
 
 impl Node {
     fn start(miner: &Wallet) -> Self {
+        Self::start_with_difficulty(miner, MINING_DIFFICULTY)
+    }
+
+    /// Start a node whose miner uses `difficulty`. A very high difficulty makes
+    /// block production practically impossible, so transactions stay pending.
+    fn start_with_difficulty(miner: &Wallet, difficulty: &str) -> Self {
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -91,7 +98,7 @@ impl Node {
             )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", miner.secret_hex())
-            .env("HELM_MINING_DIFFICULTY", MINING_DIFFICULTY)
+            .env("HELM_MINING_DIFFICULTY", difficulty)
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
         if let Ok(filter) = std::env::var("RUST_LOG") {
@@ -166,6 +173,15 @@ impl Node {
             .and_then(|resp| resp.error_for_status())
             .and_then(|resp| resp.json())
             .expect("fetch node info")
+    }
+
+    fn mempool(&self) -> Vec<MempoolEntry> {
+        self.http
+            .get(format!("{}/mempool", self.url))
+            .send()
+            .and_then(|resp| resp.error_for_status())
+            .and_then(|resp| resp.json())
+            .expect("fetch mempool")
     }
 
     fn outputs(&self, address: Hash) -> Vec<OutputEntry> {
@@ -541,6 +557,39 @@ fn cli_broadcast() {
         node.tx_outputs(&hex::encode(tx.hash())),
         [(alice.address(), 4_000), (bob.address(), 6_000)]
     );
+}
+
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn api_mempool_lists_pending_transactions() {
+    let _guard = exclusive_node();
+    let miner = Wallet::new(1);
+    // Practically infeasible difficulty: no block is mined, so a broadcast
+    // transaction stays pending for the whole test.
+    let node = Node::start_with_difficulty(&miner, "64");
+
+    assert!(
+        node.mempool().is_empty(),
+        "a fresh node has an empty mempool"
+    );
+
+    // An empty transaction is valid (no inputs, no outputs), so it is accepted
+    // into the mempool without funding a wallet first.
+    let tx = Transaction::new(Vec::new(), Vec::new());
+    let resp = node
+        .http
+        .post(format!("{}/transactions", node.url))
+        .json(&tx)
+        .send()
+        .expect("broadcast transaction");
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let broadcast: Hash = resp.json().expect("broadcast returns the transaction hash");
+    assert_eq!(broadcast, tx.hash());
+
+    let mempool = node.mempool();
+    assert_eq!(mempool.len(), 1, "the broadcast transaction is pending");
+    assert_eq!(mempool[0].transaction.hash(), tx.hash());
+    assert_eq!(mempool[0].fee, 0);
 }
 
 #[test]

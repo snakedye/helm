@@ -52,6 +52,7 @@ pub fn router(state: RpcClient) -> Router {
         .route("/transactions/{tx_hash}/block", get(get_block_from_tx_id))
         .route("/outputs/search", post(search_outputs))
         .route("/blocks/{hash}", get(get_block))
+        .route("/mempool", get(get_mempool))
         .route("/transactions", post(send_raw_tx))
         .route("/multisig/plan", post(plan_multisig))
         .route("/multisig/spend", post(spend_multisig))
@@ -111,6 +112,16 @@ async fn get_block(
 ) -> Result<Json<BlockSummary>, ApiError> {
     let hash = parse_hex_hash(&block_hash_hex)?;
     Ok(Json(client.get_block_by_hash(hash).await?))
+}
+
+/// Transactions waiting in the mempool, each with the fee it pays.
+///
+/// Ordering is not meaningful: the mempool is a map, so callers must not depend
+/// on the order of the returned entries.
+async fn get_mempool(
+    State(client): State<RpcClient>,
+) -> Result<Json<Vec<protocol::MempoolEntry>>, ApiError> {
+    Ok(Json(client.get_mempool().await?))
 }
 
 /// Broadcast a transaction (create a new transaction resource).
