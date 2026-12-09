@@ -18,6 +18,9 @@ use crate::FileStore;
 
 const MAIN_CHAIN_TIP_KEY: &str = "main_chain_tip";
 
+/// Recovery-table key that marks a quarantine requiring a reindex.
+pub const NEEDS_REINDEX_KEY: &str = "needs_reindex";
+
 const RECOVERY_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("recovery_table");
 const METADATA_TABLE: TableDefinition<Hash, BlockMetadataValue> =
     TableDefinition::new("block_index");
@@ -211,6 +214,25 @@ impl<S, Fs> RedbIndexer<S, Fs> {
         }
         write_tx.commit()?;
         Ok(())
+    }
+    /// Whether a persisted reindex marker is present.
+    pub fn needs_reindex(&self) -> bool {
+        let Ok(read_tx) = self.db.begin_read() else {
+            return false;
+        };
+        let Ok(table) = read_tx.open_table(RECOVERY_TABLE) else {
+            return false;
+        };
+        table
+            .get(NEEDS_REINDEX_KEY)
+            .ok()
+            .flatten()
+            .map(|value| !value.value().is_empty())
+            .unwrap_or(false)
+    }
+    /// Persist the reindex marker.
+    pub fn mark_needs_reindex(&self) -> Result<(), redb::Error> {
+        self.store(NEEDS_REINDEX_KEY, vec![1])
     }
     /// Sets the scanner function for the indexer.
     pub fn with_scanner<F>(self, scanner: F) -> RedbIndexer<F, Fs>

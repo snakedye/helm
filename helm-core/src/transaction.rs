@@ -557,6 +557,14 @@ impl Transaction {
             return Err(TransactionError::TooManyOutputs);
         }
 
+        // A transaction with neither inputs nor outputs carries no value and
+        // cannot satisfy any spending condition. Reject it here so it cannot be
+        // accepted into a block or panic block indexing. Genesis-shaped funding
+        // transactions keep zero inputs but always create at least one output.
+        if self.inputs.is_empty() && self.outputs.is_empty() {
+            return Err(TransactionError::MissingInputs);
+        }
+
         for (i, input) in self.inputs.iter().enumerate() {
             let vm = Vm::new(indexer, i, self);
 
@@ -1575,5 +1583,23 @@ mod tests {
     #[test]
     fn test_multisig_without_sighash_rejected() {
         ms_verify_script(&[OP_CHECKMULTISIG, 1, 1]);
+    }
+
+    #[test]
+    fn test_transaction_verify_rejects_empty_transaction() {
+        let indexer = MockIndexer::default().with_balance_check();
+        let tx = Transaction::new(vec![], vec![]);
+
+        assert_eq!(tx.verify(&indexer), Err(TransactionError::MissingInputs));
+    }
+
+    #[test]
+    fn test_transaction_verify_allows_zero_input_funding_output() {
+        // Genesis-shaped funding transactions have no inputs but create an
+        // output; they must remain valid so a fresh chain can be bootstrapped.
+        let tx = Transaction::new(vec![], vec![Output::new_v0(1, &[0; 32], &[0; 32])]);
+        let indexer = MockIndexer::default();
+
+        assert_eq!(tx.verify(&indexer), Ok(()));
     }
 }

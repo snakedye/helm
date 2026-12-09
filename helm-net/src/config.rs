@@ -7,6 +7,7 @@ Use `Config::from_env()` to construct a configuration from environment variables
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::net::IpAddr;
 
 use const_hex as hex;
 use helm_core::PublicKey;
@@ -50,8 +51,38 @@ fn env_var(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The configuration consumed by the HTTP API layer.
+#[derive(Clone)]
+pub struct ApiConfig {
+    /// Address the HTTP API binds to. Loopback by default.
+    pub bind: IpAddr,
+    /// TCP port for the HTTP API.
+    pub port: u16,
+    /// Allowed CORS origins. Empty disables CORS.
+    pub cors_origins: Vec<String>,
+    /// Fixed-window requests per minute per client IP. `0` disables.
+    pub rate_limit_per_min: u32,
+    /// Maximum request body size in bytes.
+    pub max_body_bytes: usize,
+    /// Request timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+impl fmt::Debug for ApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiConfig")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("cors_origins", &self.cors_origins)
+            .field("rate_limit_per_min", &self.rate_limit_per_min)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
 /// The configuration of an [`crate::EuppNode`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Optional TCP port for the HTTP API.
     ///
@@ -103,6 +134,36 @@ pub struct Config {
     ///
     /// Environment variable: `HELM_BOOTSTRAP_MULTIADDR`
     pub bootstrap_multiaddr: Option<String>,
+
+    /// Address the HTTP API binds to. Defaults to loopback.
+    ///
+    /// Environment variable: `HELM_API_BIND`
+    pub api_bind: IpAddr,
+
+    /// Allowed CORS origins. Empty disables CORS.
+    ///
+    /// Environment variable: `HELM_API_CORS_ORIGINS`
+    pub api_cors_origins: Vec<String>,
+
+    /// Fixed-window requests per minute per client IP. `0` disables.
+    ///
+    /// Environment variable: `HELM_API_RATE_LIMIT_PER_MIN`
+    pub api_rate_limit_per_min: u32,
+
+    /// Maximum request body size in bytes.
+    ///
+    /// Environment variable: `HELM_API_MAX_BODY_BYTES`
+    pub api_max_body_bytes: usize,
+
+    /// Request timeout in seconds.
+    ///
+    /// Environment variable: `HELM_API_TIMEOUT_SECS`
+    pub api_timeout_secs: u64,
+
+    /// Minimum relay fee rate in units per virtual byte.
+    ///
+    /// Environment variable: `HELM_MIN_RELAY_FEE_RATE`
+    pub min_relay_fee_rate: f64,
 }
 
 impl Default for Config {
@@ -118,7 +179,36 @@ impl Default for Config {
             block_file_path: None,
             network_name: String::new(),
             bootstrap_multiaddr: None,
+            api_bind: IpAddr::from([127, 0, 0, 1]),
+            api_cors_origins: Vec::new(),
+            api_rate_limit_per_min: 120,
+            api_max_body_bytes: 1_048_576,
+            api_timeout_secs: 30,
+            min_relay_fee_rate: 1.0,
         }
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("api_port", &self.api_port)
+            .field("p2p_port", &self.p2p_port)
+            .field("secret_key", &"<redacted>")
+            .field("difficulty", &self.difficulty)
+            .field("lazy", &self.lazy)
+            .field("block_chunk_size", &self.block_chunk_size)
+            .field("index_db_path", &self.index_db_path)
+            .field("block_file_path", &self.block_file_path)
+            .field("network_name", &self.network_name)
+            .field("bootstrap_multiaddr", &self.bootstrap_multiaddr)
+            .field("api_bind", &self.api_bind)
+            .field("api_cors_origins", &self.api_cors_origins)
+            .field("api_rate_limit_per_min", &self.api_rate_limit_per_min)
+            .field("api_max_body_bytes", &self.api_max_body_bytes)
+            .field("api_timeout_secs", &self.api_timeout_secs)
+            .field("min_relay_fee_rate", &self.min_relay_fee_rate)
+            .finish()
     }
 }
 
@@ -127,6 +217,12 @@ impl Config {
     ///
     /// Recognized environment variables:
     /// - `HELM_API_PORT` - optional HTTP API port (u16)
+    /// - `HELM_API_BIND` - HTTP API bind address (defaults to `127.0.0.1`)
+    /// - `HELM_API_CORS_ORIGINS` - comma-separated CORS origins (empty disables)
+    /// - `HELM_API_RATE_LIMIT_PER_MIN` - per-IP fixed-window rate limit (`0` disables)
+    /// - `HELM_API_MAX_BODY_BYTES` - request body limit in bytes
+    /// - `HELM_API_TIMEOUT_SECS` - request timeout in seconds
+    /// - `HELM_MIN_RELAY_FEE_RATE` - mempool relay floor in units per vbyte
     /// - `HELM_P2P_PORT` - optional libp2p port (u16), OS-assigned if omitted
     /// - `HELM_SECRET_KEY` - required hex-encoded 32-byte ed25519 secret key
     /// - `HELM_MINING_DIFFICULTY` - optional mining difficulty in bits (0–256); enables mining when set
@@ -191,6 +287,78 @@ impl Config {
 
         let bootstrap_multiaddr = env_var("HELM_BOOTSTRAP_MULTIADDR");
 
+        let api_bind = env_var("HELM_API_BIND")
+            .map(|s| {
+                s.parse::<IpAddr>()
+                    .map_err(|e| ConfigError::new("HELM_API_BIND", format!("invalid IP: {e}")))
+            })
+            .transpose()?
+            .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+
+        let api_cors_origins = env_var("HELM_API_CORS_ORIGINS")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|origin| !origin.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let api_rate_limit_per_min = env_var("HELM_API_RATE_LIMIT_PER_MIN")
+            .map(|s| {
+                s.parse::<u32>().map_err(|e| {
+                    ConfigError::new("HELM_API_RATE_LIMIT_PER_MIN", format!("invalid u32: {e}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(120);
+
+        let api_max_body_bytes = env_var("HELM_API_MAX_BODY_BYTES")
+            .map(|s| {
+                s.parse::<usize>().map_err(|e| {
+                    ConfigError::new("HELM_API_MAX_BODY_BYTES", format!("invalid usize: {e}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(1_048_576);
+        if !(1024..=16_777_216).contains(&api_max_body_bytes) {
+            return Err(ConfigError::new(
+                "HELM_API_MAX_BODY_BYTES",
+                "must be between 1024 and 16777216",
+            ));
+        }
+
+        let api_timeout_secs = env_var("HELM_API_TIMEOUT_SECS")
+            .map(|s| {
+                s.parse::<u64>().map_err(|e| {
+                    ConfigError::new("HELM_API_TIMEOUT_SECS", format!("invalid u64: {e}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(30);
+        if !(1..=300).contains(&api_timeout_secs) {
+            return Err(ConfigError::new(
+                "HELM_API_TIMEOUT_SECS",
+                "must be between 1 and 300",
+            ));
+        }
+
+        let min_relay_fee_rate = env_var("HELM_MIN_RELAY_FEE_RATE")
+            .map(|s| {
+                s.parse::<f64>().map_err(|e| {
+                    ConfigError::new("HELM_MIN_RELAY_FEE_RATE", format!("invalid f64: {e}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(1.0);
+        if !min_relay_fee_rate.is_finite() || min_relay_fee_rate < 0.0 {
+            return Err(ConfigError::new(
+                "HELM_MIN_RELAY_FEE_RATE",
+                "must be a finite value >= 0.0",
+            ));
+        }
+
         let sk_hex = env_var("HELM_SECRET_KEY")
             .or_else(|| env_var("SECRET_KEY"))
             .ok_or_else(|| {
@@ -217,6 +385,12 @@ impl Config {
             block_file_path,
             network_name,
             bootstrap_multiaddr,
+            api_bind,
+            api_cors_origins,
+            api_rate_limit_per_min,
+            api_max_body_bytes,
+            api_timeout_secs,
+            min_relay_fee_rate,
         })
     }
 

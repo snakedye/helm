@@ -4,7 +4,7 @@ pub mod mempool;
 use const_hex as hex;
 use ethnum::U256;
 use helm_core::{
-    ledger::{Indexer, IndexerExt, Ledger, LedgerExt, OutputEntry, Query},
+    ledger::{BlockMetadata, Indexer, IndexerExt, Ledger, LedgerExt, OutputEntry, Query},
     *,
 };
 use mempool::*;
@@ -33,6 +33,18 @@ struct PeerSyncState {
 /// Represents a full node in the Eupp network.
 type RpcResponder = tokio::sync::oneshot::Sender<Result<RpcResponse, RpcError>>;
 type RpcRequestMessage = (RpcRequest, RpcResponder);
+
+/// Persistence hook for the fork-quarantine marker.
+///
+/// The node calls this when it refuses a block whose parent is a known
+/// non-tip block. Implementations persist a marker that survives restart; a
+/// node that cannot persist must still be able to report the in-memory flag.
+pub trait ReindexMarker: Send + Sync {
+    /// Whether a persisted reindex marker is present.
+    fn reindex_required(&self) -> bool;
+    /// Persist the reindex marker.
+    fn mark_reindex_required(&self) -> Result<(), String>;
+}
 
 /// An RPC client to interact with the [`EuppNode`].
 #[derive(Clone)]
@@ -100,15 +112,12 @@ impl RpcClient {
     }
 
     /// Broadcast a raw transaction to the network.
-    pub async fn broadcast_transaction(
-        &self,
-        tx: Transaction,
-    ) -> Result<TransactionHash, RpcError> {
+    pub async fn broadcast_transaction(&self, tx: Transaction) -> Result<AddOutcome, RpcError> {
         match self
             .request(RpcRequest::BroadcastTransaction { tx })
             .await?
         {
-            RpcResponse::TransactionHash(hash) => Ok(hash),
+            RpcResponse::TransactionAccepted(outcome) => Ok(outcome),
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
@@ -182,6 +191,148 @@ impl RpcClient {
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
+
+    /// Return node health and the tip.
+    pub async fn get_health(&self) -> Result<HealthStatus, RpcError> {
+        match self.request(RpcRequest::GetHealth).await? {
+            RpcResponse::Health(health) => Ok(health),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Fetch a transaction and its status.
+    pub async fn get_transaction(
+        &self,
+        tx_hash: TransactionHash,
+    ) -> Result<TransactionDetails, RpcError> {
+        match self.request(RpcRequest::GetTransaction { tx_hash }).await? {
+            RpcResponse::TransactionDetails(details) => Ok(details),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Fetch only a transaction's status.
+    pub async fn get_transaction_status(
+        &self,
+        tx_hash: TransactionHash,
+    ) -> Result<TransactionStatus, RpcError> {
+        match self
+            .request(RpcRequest::GetTransactionStatus { tx_hash })
+            .await?
+        {
+            RpcResponse::TransactionStatus(status) => Ok(status),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Fetch a transaction's unspent outputs.
+    pub async fn get_transaction_outputs(
+        &self,
+        tx_hash: TransactionHash,
+    ) -> Result<Vec<WalletOutputEntry>, RpcError> {
+        match self
+            .request(RpcRequest::GetTransactionOutputs { tx_hash })
+            .await?
+        {
+            RpcResponse::TxOutputs(outputs) => Ok(outputs),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Fetch the latest block summary.
+    pub async fn get_latest_block(&self) -> Result<BlockSummary, RpcError> {
+        match self.request(RpcRequest::GetLatestBlock).await? {
+            RpcResponse::LatestBlock(summary) => Ok(summary),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Fetch one mempool entry.
+    pub async fn get_mempool_entry(
+        &self,
+        tx_hash: TransactionHash,
+    ) -> Result<MempoolEntry, RpcError> {
+        match self
+            .request(RpcRequest::GetMempoolEntry { tx_hash })
+            .await?
+        {
+            RpcResponse::MempoolEntry(entry) => Ok(entry),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Validate a transaction without broadcasting it.
+    pub async fn validate_transaction(
+        &self,
+        tx: Transaction,
+    ) -> Result<ValidationResult, RpcError> {
+        match self.request(RpcRequest::ValidateTransaction { tx }).await? {
+            RpcResponse::Validation(result) => Ok(result),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Build an unsigned transaction plan.
+    pub async fn plan_transaction(
+        &self,
+        request: TransactionPlanRequest,
+    ) -> Result<TransactionPlan, RpcError> {
+        match self
+            .request(RpcRequest::PlanTransaction { request })
+            .await?
+        {
+            RpcResponse::TransactionPlan(plan) => Ok(plan),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Return fee statistics.
+    pub async fn get_fee_estimate(&self, tx_vsize: Option<u64>) -> Result<FeeEstimate, RpcError> {
+        match self
+            .request(RpcRequest::GetFeeEstimate { tx_vsize })
+            .await?
+        {
+            RpcResponse::FeeEstimate(estimate) => Ok(estimate),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Return aggregate mempool statistics.
+    pub async fn get_mempool_stats(&self) -> Result<MempoolStats, RpcError> {
+        match self.request(RpcRequest::GetMempoolStats).await? {
+            RpcResponse::MempoolStats(stats) => Ok(stats),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Return the balance summary for an address.
+    pub async fn get_address_summary(&self, address: Hash) -> Result<AddressSummary, RpcError> {
+        match self
+            .request(RpcRequest::GetAddressSummary { address })
+            .await?
+        {
+            RpcResponse::AddressSummary(summary) => Ok(summary),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
+
+    /// Return every V1/V2/V3 UTXO for an address.
+    pub async fn get_address_utxos(
+        &self,
+        address: Hash,
+        min_amount: u64,
+    ) -> Result<Vec<WalletOutputEntry>, RpcError> {
+        match self
+            .request(RpcRequest::GetAddressUtxos {
+                address,
+                min_amount,
+            })
+            .await?
+        {
+            RpcResponse::Utxos(outputs) => Ok(outputs),
+            resp => Err(RpcError::UnexpectedResponse(resp)),
+        }
+    }
 }
 
 fn multisig_policy(threshold: u8, keys: &[PublicKey]) -> Result<MultisigPolicy, MultisigError> {
@@ -228,6 +379,623 @@ fn multisig_error(error: MultisigError) -> RpcError {
     RpcError::BadRequest(error.to_string())
 }
 
+/// Maximum number of metadata links a status canonicality walk may follow.
+const STATUS_WALK_LIMIT: u32 = 100_000;
+
+/// Maximum number of inputs or outputs a plan may select.
+const PLAN_CAP: usize = 255;
+
+/// Virtual size of one V1 input: `OutputId` (33) plus half of `32 + 64`.
+const V1_INPUT_VSIZE: u64 = 81;
+
+/// Virtual size of one non-zero V1 output.
+const V1_OUTPUT_VSIZE: u64 = 73;
+
+fn ceil_rate(rate: f64, vsize: u64) -> u64 {
+    (rate * vsize as f64).ceil().max(0.0) as u64
+}
+
+fn is_canonical<I: Indexer>(
+    indexer: &I,
+    tip: &BlockMetadata,
+    target_hash: Hash,
+    target_height: u32,
+) -> Result<bool, RpcError> {
+    if target_height > tip.height {
+        return Ok(false);
+    }
+    Ok(canonical_hash_at_height(indexer, tip, target_height)? == target_hash)
+}
+
+fn canonical_hash_at_height<I: Indexer>(
+    indexer: &I,
+    tip: &BlockMetadata,
+    height: u32,
+) -> Result<Hash, RpcError> {
+    if height > tip.height {
+        return Err(RpcError::BadRequest(
+            "block height exceeds the chain tip".into(),
+        ));
+    }
+    let steps = tip.height - height;
+    if steps > STATUS_WALK_LIMIT {
+        return Err(RpcError::StatusWalkTooLong);
+    }
+    let mut hash = tip.hash;
+    for _ in 0..steps {
+        let metadata = indexer
+            .get_block_metadata(&hash)
+            .ok_or_else(|| RpcError::NotFound {
+                resource: "block",
+                id: const_hex::encode(hash),
+            })?;
+        hash = metadata.prev_block_hash;
+    }
+    Ok(hash)
+}
+
+fn find_transaction<'a>(block: &'a Block, tx_hash: &TransactionHash) -> Option<&'a Transaction> {
+    block
+        .transactions
+        .iter()
+        .find(|transaction| transaction.hash() == *tx_hash)
+}
+
+fn transaction_status<I>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    tx_hash: TransactionHash,
+) -> Result<TransactionStatus, RpcError>
+where
+    I: Indexer + TryAsRef<dyn Ledger>,
+{
+    let tip = indexer.get_last_block_metadata();
+    let mapped_block = indexer.get_block_from_transaction(&tx_hash);
+    let ledger = indexer.try_as_ref();
+
+    // A block that is known but not canonical is only reported as orphaned
+    // after the mempool is checked, because pending outranks orphaned.
+    let mut orphan: Option<(Hash, u32, Option<u64>)> = None;
+    let mut ambiguous = false;
+
+    if let Some(block_hash) = mapped_block {
+        if let Some(block_metadata) = indexer.get_block_metadata(&block_hash) {
+            if let Some(tip) = tip.as_ref() {
+                if block_metadata.height <= tip.height {
+                    let canonical_hash =
+                        canonical_hash_at_height(indexer, tip, block_metadata.height)?;
+
+                    if canonical_hash == block_hash {
+                        let vsize = ledger
+                            .and_then(|ledger| ledger.get_block(&block_hash))
+                            .and_then(|block| {
+                                find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
+                            });
+                        return Ok(TransactionStatus {
+                            tx_hash,
+                            status: TxStatus::Confirmed,
+                            confirmations: tip.height.saturating_sub(block_metadata.height) as u64
+                                + 1,
+                            block_hash: Some(block_hash),
+                            height: Some(block_metadata.height),
+                            fee: None,
+                            vsize,
+                        });
+                    }
+
+                    // The last-writer block is not canonical. A full node can
+                    // check the canonical block at the same height; a pruned
+                    // node cannot, and waits until after the mempool check to
+                    // report the ambiguity.
+                    match ledger {
+                        Some(ledger) => match ledger.get_block(&canonical_hash) {
+                            Some(block) => {
+                                if let Some(tx) = find_transaction(&block, &tx_hash) {
+                                    return Ok(TransactionStatus {
+                                        tx_hash,
+                                        status: TxStatus::Confirmed,
+                                        confirmations: tip
+                                            .height
+                                            .saturating_sub(block_metadata.height)
+                                            as u64
+                                            + 1,
+                                        block_hash: Some(canonical_hash),
+                                        height: Some(block_metadata.height),
+                                        fee: None,
+                                        vsize: Some(tx.vsize() as u64),
+                                    });
+                                }
+
+                                let vsize = ledger.get_block(&block_hash).and_then(|block| {
+                                    find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
+                                });
+                                orphan = Some((block_hash, block_metadata.height, vsize));
+                            }
+                            None => ambiguous = true,
+                        },
+                        None => ambiguous = true,
+                    }
+                } else {
+                    // A block above the tip can never be canonical.
+                    let vsize = ledger
+                        .and_then(|ledger| ledger.get_block(&block_hash))
+                        .and_then(|block| {
+                            find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
+                        });
+                    orphan = Some((block_hash, block_metadata.height, vsize));
+                }
+            }
+        }
+    }
+
+    if let Some(transaction) = mempool.get(&tx_hash) {
+        return Ok(TransactionStatus {
+            tx_hash,
+            status: TxStatus::Pending,
+            confirmations: 0,
+            block_hash: None,
+            height: None,
+            fee: Some(transaction.fee(indexer)),
+            vsize: Some(transaction.vsize() as u64),
+        });
+    }
+
+    if let Some((block_hash, height, vsize)) = orphan {
+        return Ok(TransactionStatus {
+            tx_hash,
+            status: TxStatus::Orphaned,
+            confirmations: 0,
+            block_hash: Some(block_hash),
+            height: Some(height),
+            fee: None,
+            vsize,
+        });
+    }
+
+    if ambiguous {
+        return Err(RpcError::BlockBodyUnavailable);
+    }
+
+    Ok(TransactionStatus {
+        tx_hash,
+        status: TxStatus::Unknown,
+        confirmations: 0,
+        block_hash: None,
+        height: None,
+        fee: None,
+        vsize: None,
+    })
+}
+
+fn transaction_details<I>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    tx_hash: TransactionHash,
+) -> Result<TransactionDetails, RpcError>
+where
+    I: Indexer + TryAsRef<dyn Ledger>,
+{
+    if let Some(transaction) = mempool.get(&tx_hash) {
+        let status = transaction_status(indexer, mempool, tx_hash)?;
+        return Ok(TransactionDetails {
+            transaction: transaction.into_owned(),
+            status,
+        });
+    }
+
+    let block_hash = indexer
+        .get_block_from_transaction(&tx_hash)
+        .ok_or_else(|| RpcError::NotFound {
+            resource: "transaction",
+            id: const_hex::encode(tx_hash),
+        })?;
+    let ledger = indexer.try_as_ref().ok_or(RpcError::FullStoreRequired)?;
+    let block = ledger
+        .get_block(&block_hash)
+        .ok_or(RpcError::BlockBodyUnavailable)?;
+    let transaction =
+        find_transaction(&block, &tx_hash)
+            .cloned()
+            .ok_or_else(|| RpcError::NotFound {
+                resource: "transaction",
+                id: const_hex::encode(tx_hash),
+            })?;
+    let status = transaction_status(indexer, mempool, tx_hash)?;
+    Ok(TransactionDetails {
+        transaction,
+        status,
+    })
+}
+
+fn transaction_outputs<I>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    tx_hash: TransactionHash,
+) -> Vec<WalletOutputEntry>
+where
+    I: Indexer,
+{
+    if let Some(transaction) = mempool.get(&tx_hash) {
+        return transaction
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| output.version() != Version::ZERO)
+            .map(|(index, output)| {
+                let id = OutputId::new(tx_hash, index as u8);
+                WalletOutputEntry {
+                    id,
+                    output: *output,
+                    spent_in_mempool: mempool.spender(&id).is_some(),
+                    pending: true,
+                }
+            })
+            .collect();
+    }
+
+    let mut entries: Vec<WalletOutputEntry> = indexer
+        .query_outputs(&Query::TransactionID(tx_hash))
+        .into_iter()
+        .filter(|entry| entry.output.version() != Version::ZERO)
+        .map(|entry| WalletOutputEntry {
+            spent_in_mempool: mempool.spender(&entry.id).is_some(),
+            id: entry.id,
+            output: entry.output,
+            pending: false,
+        })
+        .collect();
+
+    // `Query::TransactionID` ranges over indices 0..255 and excludes 255.
+    let last = OutputId::new(tx_hash, 255);
+    if let Some(output) = indexer.get_output(&last) {
+        if output.version() != Version::ZERO {
+            entries.push(WalletOutputEntry {
+                id: last,
+                output,
+                spent_in_mempool: mempool.spender(&last).is_some(),
+                pending: false,
+            });
+        }
+    }
+
+    entries.sort_by_key(|entry| entry.id);
+    entries
+}
+
+fn fee_estimate<I: Indexer>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    tx_vsize: Option<u64>,
+) -> FeeEstimate {
+    let mut rates = Vec::new();
+    let mut mempool_size = 0usize;
+    let mut mempool_vsize = 0u64;
+
+    for transaction in mempool.get_transactions() {
+        mempool_size += 1;
+        let vsize = transaction.vsize() as u64;
+        mempool_vsize = mempool_vsize.saturating_add(vsize);
+        if vsize > 0 {
+            rates.push(transaction.fee(indexer) as f64 / vsize as f64);
+        }
+    }
+
+    let fallback = mempool.min_relay_fee_rate();
+    let (min_fee_rate, median_fee_rate, max_fee_rate, suggested_fee_rate) = if rates.is_empty() {
+        (fallback, fallback, fallback, fallback)
+    } else {
+        rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let min = rates[0];
+        let max = rates[rates.len() - 1];
+        let median = if rates.len() % 2 == 1 {
+            rates[rates.len() / 2]
+        } else {
+            let mid = rates.len() / 2;
+            (rates[mid - 1] + rates[mid]) / 2.0
+        };
+        (min, median, max, median)
+    };
+
+    FeeEstimate {
+        mempool_size,
+        mempool_vsize,
+        min_fee_rate,
+        median_fee_rate,
+        max_fee_rate,
+        suggested_fee_rate,
+        suggested_fee: tx_vsize.map(|vsize| ceil_rate(suggested_fee_rate, vsize)),
+    }
+}
+
+fn plan_transaction<I>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    request: &TransactionPlanRequest,
+) -> Result<TransactionPlan, RpcError>
+where
+    I: Indexer + TryAsRef<dyn Ledger>,
+{
+    if request.recipients.is_empty() || request.recipients.iter().any(|p| p.amount == 0) {
+        return Err(RpcError::BadRequest(
+            "recipients must be non-empty with every amount > 0".into(),
+        ));
+    }
+    if request.recipients.len() > PLAN_CAP {
+        return Err(RpcError::TooManyOutputs {
+            count: request.recipients.len(),
+        });
+    }
+    if request.inputs.is_empty() && request.from_addresses.is_empty() {
+        return Err(RpcError::BadRequest(
+            "from_addresses or inputs is required".into(),
+        ));
+    }
+
+    let fee_rate = match request.fee_rate {
+        Some(rate) => {
+            if !rate.is_finite() || !(0.0..=1_000_000.0).contains(&rate) {
+                return Err(RpcError::BadRequest("invalid fee_rate".into()));
+            }
+            rate
+        }
+        None => fee_estimate(indexer, mempool, None).suggested_fee_rate,
+    };
+
+    let change_address = request
+        .change_address
+        .or_else(|| request.from_addresses.first().copied())
+        .ok_or_else(|| RpcError::BadRequest("change_address is required".into()))?;
+
+    let mut candidates: Vec<WalletOutputEntry> = Vec::new();
+
+    if !request.inputs.is_empty() {
+        let mut seen = Vec::new();
+        for id in &request.inputs {
+            if seen.contains(id) {
+                continue;
+            }
+            seen.push(*id);
+            match indexer.get_output(id) {
+                Some(output) => {
+                    if mempool.spender(id).is_some() {
+                        return Err(RpcError::OutputSpent(*id));
+                    }
+                    if output.version() != Version::ONE {
+                        return Err(RpcError::UnsupportedInputVersion(*id));
+                    }
+                    candidates.push(WalletOutputEntry {
+                        id: *id,
+                        output,
+                        spent_in_mempool: false,
+                        pending: false,
+                    });
+                }
+                None => {
+                    let Some(block_hash) = indexer.get_block_from_output(id) else {
+                        return Err(RpcError::NotFound {
+                            resource: "output",
+                            id: id.to_string(),
+                        });
+                    };
+                    let Some(ledger) = indexer.try_as_ref() else {
+                        return Err(RpcError::OutputIndeterminate(*id));
+                    };
+                    let block = ledger
+                        .get_block(&block_hash)
+                        .ok_or(RpcError::BlockBodyUnavailable)?;
+                    let transaction = block
+                        .transactions
+                        .iter()
+                        .find(|transaction| transaction.hash() == id.tx_hash)
+                        .ok_or_else(|| RpcError::NotFound {
+                            resource: "output",
+                            id: id.to_string(),
+                        })?;
+                    if (id.index as usize) < transaction.outputs.len() {
+                        return Err(RpcError::OutputSpent(*id));
+                    }
+                    return Err(RpcError::NotFound {
+                        resource: "output",
+                        id: id.to_string(),
+                    });
+                }
+            }
+        }
+    } else {
+        for entry in indexer.query_outputs(&Query::Addresses(request.from_addresses.clone())) {
+            if entry.output.version() != Version::ONE {
+                continue;
+            }
+            if mempool.spender(&entry.id).is_some() {
+                continue;
+            }
+            candidates.push(WalletOutputEntry {
+                id: entry.id,
+                output: entry.output,
+                spent_in_mempool: false,
+                pending: false,
+            });
+        }
+        candidates.sort_by_key(|entry| entry.id);
+        candidates.dedup_by(|a, b| a.id == b.id);
+    }
+
+    let recipient_outputs: Vec<Output> = request
+        .recipients
+        .iter()
+        .map(|payment| Output::to_address(payment.amount, &payment.address, &payment.data))
+        .collect();
+    let recipient_total: u64 = request.recipients.iter().map(|p| p.amount).sum();
+    let recipient_vsize: u64 = recipient_outputs
+        .iter()
+        .map(|output| output.vsize() as u64)
+        .sum();
+
+    let available: u64 = candidates.iter().map(|entry| entry.output.amount()).sum();
+    let all_no_change_vsize = candidates.len() as u64 * V1_INPUT_VSIZE + recipient_vsize;
+    let required = recipient_total.saturating_add(ceil_rate(fee_rate, all_no_change_vsize));
+
+    let build = |selected: &[WalletOutputEntry], total_input: u64| -> Option<TransactionPlan> {
+        let vsize_no_change = selected.len() as u64 * V1_INPUT_VSIZE + recipient_vsize;
+        let fee_no_change = ceil_rate(fee_rate, vsize_no_change);
+        let vsize_with_change = vsize_no_change + V1_OUTPUT_VSIZE;
+        let fee_with_change = ceil_rate(fee_rate, vsize_with_change);
+
+        let (outputs, fee, vsize, change) =
+            if total_input >= recipient_total.saturating_add(fee_with_change) {
+                if request.recipients.len() == PLAN_CAP {
+                    (
+                        recipient_outputs.clone(),
+                        total_input - recipient_total,
+                        vsize_no_change,
+                        0,
+                    )
+                } else {
+                    let change = total_input - recipient_total - fee_with_change;
+                    if change > ceil_rate(fee_rate, V1_OUTPUT_VSIZE) {
+                        let mut outputs = recipient_outputs.clone();
+                        outputs.push(Output::to_address(change, &change_address, &[0u8; 32]));
+                        (outputs, fee_with_change, vsize_with_change, change)
+                    } else {
+                        (
+                            recipient_outputs.clone(),
+                            total_input - recipient_total,
+                            vsize_no_change,
+                            0,
+                        )
+                    }
+                }
+            } else if total_input >= recipient_total.saturating_add(fee_no_change) {
+                (
+                    recipient_outputs.clone(),
+                    total_input - recipient_total,
+                    vsize_no_change,
+                    0,
+                )
+            } else {
+                return None;
+            };
+
+        let sighash = helm_core::sighash(selected.iter().map(|entry| &entry.id), outputs.iter());
+
+        Some(TransactionPlan {
+            inputs: selected.to_vec(),
+            outputs,
+            sighash,
+            fee,
+            vsize,
+            total_input,
+            change,
+        })
+    };
+
+    match request.strategy {
+        SelectionStrategy::All => {
+            if candidates.len() > PLAN_CAP {
+                return Err(RpcError::TooManyInputs {
+                    count: candidates.len(),
+                });
+            }
+            build(&candidates, available).ok_or(RpcError::InsufficientFunds {
+                available,
+                required,
+            })
+        }
+        SelectionStrategy::LargestFirst | SelectionStrategy::SmallestFirst => {
+            if request.strategy == SelectionStrategy::LargestFirst {
+                candidates.sort_by(|a, b| {
+                    b.output
+                        .amount()
+                        .cmp(&a.output.amount())
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            } else {
+                candidates.sort_by(|a, b| {
+                    a.output
+                        .amount()
+                        .cmp(&b.output.amount())
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+
+            let mut selected: Vec<WalletOutputEntry> = Vec::new();
+            let mut total_input = 0u64;
+            for candidate in &candidates {
+                selected.push(candidate.clone());
+                total_input = total_input.saturating_add(candidate.output.amount());
+                if selected.len() > PLAN_CAP {
+                    return Err(RpcError::TooManyInputs {
+                        count: selected.len(),
+                    });
+                }
+                if let Some(plan) = build(&selected, total_input) {
+                    return Ok(plan);
+                }
+            }
+
+            Err(RpcError::InsufficientFunds {
+                available,
+                required,
+            })
+        }
+    }
+}
+
+fn address_utxos<I: Indexer>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    address: Hash,
+    min_amount: u64,
+) -> Vec<WalletOutputEntry> {
+    let mut entries: Vec<WalletOutputEntry> = indexer
+        .query_outputs(&Query::Addresses(vec![address]))
+        .into_iter()
+        .filter(|entry| entry.output.version() != Version::ZERO)
+        .filter(|entry| entry.output.amount() >= min_amount)
+        .map(|entry| WalletOutputEntry {
+            spent_in_mempool: mempool.spender(&entry.id).is_some(),
+            id: entry.id,
+            output: entry.output,
+            pending: false,
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.id);
+    entries
+}
+
+fn address_summary<I: Indexer>(
+    indexer: &I,
+    mempool: &impl Mempool,
+    address: Hash,
+) -> AddressSummary {
+    let entries = address_utxos(indexer, mempool, address, 0);
+    let balance: u64 = entries.iter().map(|entry| entry.output.amount()).sum();
+    let spendable_balance: u64 = entries
+        .iter()
+        .filter(|entry| !entry.spent_in_mempool)
+        .map(|entry| entry.output.amount())
+        .sum();
+    let pending_spend_count = entries
+        .iter()
+        .filter(|entry| entry.spent_in_mempool)
+        .count();
+
+    AddressSummary {
+        address,
+        balance,
+        spendable_balance,
+        utxo_count: entries.len(),
+        pending_spend_count,
+    }
+}
+
+/// Outcome of passing a block through the shared acceptance path.
+#[derive(Debug)]
+enum BlockAcceptance {
+    Accepted { tip_hash: Hash, height: u32 },
+    Duplicate,
+}
+
 /// Represents a full node in the Helm network.
 pub struct HelmNode<I, M: Mempool> {
     /// The indexer that maintains the blockchain state.
@@ -247,6 +1015,9 @@ pub struct HelmNode<I, M: Mempool> {
 
     /// Node configuration.
     config: Config,
+
+    /// Set when a fork was refused and the node must be reindexed.
+    needs_reindex: bool,
 }
 
 impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M> {
@@ -259,7 +1030,20 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             block_fetch_queue: Vec::new(),
             peers_sync_state: HashMap::new(),
             sync_target: Arc::new(RwLock::new(None)),
+            needs_reindex: false,
         }
+    }
+
+    /// Mark the node as needing a reindex (for example, when a persisted marker
+    /// was found at startup).
+    pub fn with_reindex_required(mut self, required: bool) -> Self {
+        self.needs_reindex = required;
+        self
+    }
+
+    /// Whether the node is quarantined pending a reindex.
+    pub fn needs_reindex(&self) -> bool {
+        self.needs_reindex
     }
 
     /// Returns true if the node is currently syncing.
@@ -272,11 +1056,99 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         SyncHandle(Arc::downgrade(&self.sync_target))
     }
 
+    /// Shared block acceptance path used by RPC, gossip, and sync.
+    ///
+    /// The pre-write check refuses a block whose parent is a known non-tip
+    /// block and quarantines the node instead of writing it. A block whose
+    /// parent is unknown is ordinary out-of-order gossip and is dropped.
+    fn accept_block(&mut self, block: &Block) -> Result<BlockAcceptance, RpcError>
+    where
+        I: Indexer + ReindexMarker,
+    {
+        if self.needs_reindex {
+            return Err(RpcError::NodeRequiresReindex);
+        }
+
+        let block_hash = block.header().hash();
+        let mut indexer = self.indexer.write().map_err(|_| RpcError::LockError)?;
+
+        if indexer.get_block_metadata(&block_hash).is_some() {
+            return Ok(BlockAcceptance::Duplicate);
+        }
+
+        let tip = indexer
+            .get_last_block_metadata()
+            .map(|metadata| metadata.hash);
+        let prev = block.prev_block_hash;
+
+        if prev == [0u8; 32] {
+            if tip.is_some() {
+                return Err(RpcError::BadRequest(
+                    "invalid block hash: a second genesis is not allowed".into(),
+                ));
+            }
+        } else if tip == Some(prev) {
+            // Normal extension of the tip.
+        } else if indexer.get_block_metadata(&prev).is_some() {
+            // The parent is a known non-tip block: this is a fork. The store
+            // cannot roll back, so refuse to write and quarantine the node.
+            if let Err(err) = indexer.mark_reindex_required() {
+                error!(error = %err, "failed to persist reindex marker");
+            }
+            drop(indexer);
+            self.needs_reindex = true;
+            error!(
+                block_hash = %hex::encode(block_hash),
+                parent = %hex::encode(prev),
+                "fork detected; node quarantined pending reindex",
+            );
+            return Err(RpcError::NodeRequiresReindex);
+        } else {
+            // Unknown parent: out-of-order gossip or a gap. Never quarantine.
+            return Err(RpcError::BadRequest("invalid block hash".into()));
+        }
+
+        if let Err(err) = indexer.add_block(block) {
+            // The block was not applied; defensively evict mempool entries that
+            // no longer verify while unrelated transactions remain.
+            if let Ok(mut mempool) = self.mempool.write() {
+                mempool.prune_invalid(&*indexer);
+            }
+            return Err(RpcError::BadRequest(err.to_string()));
+        }
+
+        let metadata = indexer
+            .get_block_metadata(&block_hash)
+            .ok_or_else(|| RpcError::BadRequest("block metadata missing after write".into()))?;
+        let tip_hash = metadata.hash;
+        let height = metadata.height;
+        drop(indexer);
+
+        if let Ok(mut mempool) = self.mempool.write() {
+            let inputs = block
+                .transactions
+                .iter()
+                .flat_map(|transaction| transaction.inputs.iter().map(|input| input.output_id()))
+                .collect::<Vec<_>>();
+            // Remove the included transactions explicitly as well as any
+            // conflicting spenders. Zero-input funding transactions are only
+            // covered by the hash list.
+            mempool.remove_transactions(block.transactions.iter().map(Transaction::hash));
+            mempool.remove_spending(inputs);
+        }
+
+        Ok(BlockAcceptance::Accepted { tip_hash, height })
+    }
+
     /// Requests the chain tip from peers and initiates synchronization if a suitable peer is found.
     fn request_chain_tip(&mut self, swarm: &mut Swarm<EuppBehaviour>, topic: gossipsub::IdentTopic)
     where
         I: Indexer,
     {
+        if self.needs_reindex {
+            debug!("node is quarantined; skipping chain tip request");
+            return;
+        }
         // Exit early if its already syncing.
         if self.is_syncing() {
             debug!(
@@ -359,8 +1231,12 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         topic: gossipsub::IdentTopic,
     ) -> Result<(), Box<dyn std::error::Error>>
     where
-        I: Indexer + TryAsRef<dyn Ledger>,
+        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
     {
+        if self.needs_reindex {
+            debug!("node is quarantined; ignoring gossip message");
+            return Ok(());
+        }
         let msg: GossipMessage = postcard::from_bytes(&message.data)?;
         match msg {
             GossipMessage::Transaction(tx) => {
@@ -388,18 +1264,21 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             }
             GossipMessage::NewBlock(block) => {
                 if !self.is_syncing() {
-                    let added_res;
-                    {
-                        let mut idxer = self.indexer.write().unwrap();
-                        added_res = idxer.add_block(&block);
-                    }
-
-                    match added_res {
-                        Ok(_) => {
+                    match self.accept_block(&block) {
+                        Ok(BlockAcceptance::Accepted { tip_hash, height }) => {
                             info!(
                                 block_hash = %hex::encode(block.header().hash()),
+                                tip_hash = %hex::encode(tip_hash),
+                                height,
                                 peer_id = ?message.source,
                                 "gossip_block_received",
+                            );
+                        }
+                        Ok(BlockAcceptance::Duplicate) => {
+                            debug!(
+                                block_hash = %hex::encode(block.header().hash()),
+                                peer_id = ?message.source,
+                                "gossip_block_duplicate",
                             );
                         }
                         Err(err) => {
@@ -468,6 +1347,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         swarm: &mut Swarm<EuppBehaviour>,
         topic: gossipsub::IdentTopic,
     ) {
+        if self.needs_reindex {
+            return;
+        }
         if let mdns::Event::Discovered(list) = event {
             for (peer_id, multiaddr) in list {
                 info!(
@@ -499,8 +1381,12 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         event: request_response::Event<SyncRequest, SyncResponse>,
         swarm: &mut Swarm<EuppBehaviour>,
     ) where
-        I: Indexer + TryAsRef<dyn Ledger>,
+        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
     {
+        if self.needs_reindex {
+            debug!("node is quarantined; ignoring sync event");
+            return;
+        }
         match event {
             request_response::Event::Message { peer, message, .. } => {
                 match message {
@@ -643,16 +1529,18 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                                         blocks_len = blocks.len(),
                                         "recv_blocks",
                                     );
-                                    let mut idxer = self.indexer.write().unwrap();
                                     for block in blocks.iter().rev() {
-                                        match idxer.add_block(block) {
-                                            Ok(_) => {
+                                        match self.accept_block(block) {
+                                            Ok(BlockAcceptance::Accepted { tip_hash, height }) => {
                                                 info!(
                                                     block_hash = %hex::encode(block.header().hash()),
+                                                    tip_hash = %hex::encode(tip_hash),
+                                                    height,
                                                     peer_id = %peer,
                                                     "sync_block_applied",
                                                 );
                                             }
+                                            Ok(BlockAcceptance::Duplicate) => {}
                                             Err(err) => {
                                                 error!(
                                                     block_hash = %hex::encode(block.header().hash()),
@@ -750,13 +1638,13 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         }
     }
 
-    /// Adds a transaction to the mempool, gossips it, and returns its hash.
+    /// Adds a transaction to the mempool, gossips it, and returns the outcome.
     async fn broadcast_transaction(
         &mut self,
         tx: Transaction,
         swarm: &mut Swarm<EuppBehaviour>,
         topic: &gossipsub::IdentTopic,
-    ) -> Result<TransactionHash, RpcError>
+    ) -> Result<AddOutcome, RpcError>
     where
         I: Indexer,
     {
@@ -766,7 +1654,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
         let mut mempool = self.mempool.write().map_err(|_| RpcError::LockError)?;
         match mempool.add(tx.clone(), &*idxer) {
-            Ok(_) => {
+            Ok(outcome) => {
                 let msg = GossipMessage::Transaction(tx);
                 if let Err(err) = swarm
                     .behaviour_mut()
@@ -781,9 +1669,12 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 }
                 info!(
                     tx_hash = %hex::encode(tx_hash),
+                    fee = outcome.fee,
+                    vsize = outcome.vsize,
+                    replaced = outcome.replaced.len(),
                     "rpc_broadcast_tx_accepted",
                 );
-                Ok(tx_hash)
+                Ok(outcome)
             }
             Err(err) => {
                 debug!(
@@ -791,7 +1682,16 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     error = ?err,
                     "rpc_broadcast_tx_rejected",
                 );
-                Err(RpcError::BadRequest(err.to_string()))
+                match err {
+                    MempoolError::Duplicate { tx_hash } => {
+                        Err(RpcError::DuplicateTransaction(tx_hash))
+                    }
+                    MempoolError::Conflict { spent_by } => Err(RpcError::Conflict { spent_by }),
+                    MempoolError::FailedVerification(msg) => Err(RpcError::InvalidTransaction(msg)),
+                    MempoolError::FeeTooLow { .. } => {
+                        Err(RpcError::InvalidTransaction(err.to_string()))
+                    }
+                }
             }
         }
     }
@@ -804,19 +1704,55 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         topic: gossipsub::IdentTopic,
     ) -> Result<RpcResponse, RpcError>
     where
-        I: Indexer,
+        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
     {
+        if self.needs_reindex && !matches!(&request, RpcRequest::GetHealth) {
+            return Err(RpcError::NodeRequiresReindex);
+        }
+
         match request {
+            RpcRequest::GetHealth => {
+                debug!("rpc_get_health");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let tip = idxer.get_last_block_metadata();
+                Ok(RpcResponse::Health(HealthStatus {
+                    status: if self.needs_reindex {
+                        "reindex_required".into()
+                    } else {
+                        "ok".into()
+                    },
+                    syncing: self.is_syncing(),
+                    needs_reindex: self.needs_reindex,
+                    tip_height: tip.as_ref().map_or(0, |meta| meta.height),
+                    tip_hash: tip.as_ref().map(|meta| meta.hash),
+                }))
+            }
             RpcRequest::GetBlockByHash { hash: block_hash } => {
                 debug!(
                     block_hash = %hex::encode(block_hash),
                     "rpc_get_block_by_hash",
                 );
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                let block_metadata = idxer.get_block_metadata(&block_hash).ok_or_else(|| {
-                    RpcError::BadRequest("Block not found for the given hash".into())
-                })?;
+                let block_metadata =
+                    idxer
+                        .get_block_metadata(&block_hash)
+                        .ok_or_else(|| RpcError::NotFound {
+                            resource: "block",
+                            id: hex::encode(block_hash),
+                        })?;
                 Ok(RpcResponse::BlockSummary(block_metadata.into()))
+            }
+            RpcRequest::GetLatestBlock => {
+                debug!("rpc_get_latest_block");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let metadata =
+                    idxer
+                        .get_last_block_metadata()
+                        .ok_or_else(|| RpcError::NotFound {
+                            resource: "block",
+                            id: "tip".into(),
+                        })?;
+                Ok(RpcResponse::LatestBlock(metadata.into()))
             }
             RpcRequest::GetBlockByTxHash { tx_hash } => {
                 debug!(
@@ -861,14 +1797,42 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let tip_metadata = idxer.get_last_block_metadata();
                 let tx_block_hash = idxer.get_block_from_transaction(&tx_hash);
                 let confirmations = match (tip_metadata, tx_block_hash) {
-                    (Some(tip), Some(block_hash)) => {
-                        idxer.get_block_metadata(&block_hash).map_or(0, |block| {
+                    (Some(tip), Some(block_hash)) => match idxer.get_block_metadata(&block_hash) {
+                        Some(block) if is_canonical(&*idxer, &tip, block_hash, block.height)? => {
                             tip.height.saturating_sub(block.height) as u64 + 1
-                        })
-                    }
+                        }
+                        _ => 0,
+                    },
                     _ => 0,
                 };
                 Ok(RpcResponse::Confirmations(confirmations))
+            }
+            RpcRequest::GetTransaction { tx_hash } => {
+                debug!(tx_hash = %hex::encode(tx_hash), "rpc_get_transaction");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::TransactionDetails(transaction_details(
+                    &*idxer, &*mp, tx_hash,
+                )?))
+            }
+            RpcRequest::GetTransactionStatus { tx_hash } => {
+                debug!(tx_hash = %hex::encode(tx_hash), "rpc_get_transaction_status");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::TransactionStatus(transaction_status(
+                    &*idxer, &*mp, tx_hash,
+                )?))
+            }
+            RpcRequest::GetTransactionOutputs { tx_hash } => {
+                debug!(
+                    tx_hash = %hex::encode(tx_hash),
+                    "rpc_get_transaction_outputs"
+                );
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::TxOutputs(transaction_outputs(
+                    &*idxer, &*mp, tx_hash,
+                )))
             }
             RpcRequest::GetOutputs { query } => {
                 debug!("rpc_get_outputs");
@@ -891,24 +1855,107 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     .collect();
                 Ok(RpcResponse::Transactions(mempool))
             }
+            RpcRequest::GetMempoolEntry { tx_hash } => {
+                debug!(tx_hash = %hex::encode(tx_hash), "rpc_get_mempool_entry");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                let transaction = mp.get(&tx_hash).ok_or_else(|| RpcError::NotFound {
+                    resource: "transaction",
+                    id: hex::encode(tx_hash),
+                })?;
+                let entry = MempoolEntry {
+                    fee: transaction.fee(&*idxer),
+                    transaction: transaction.into_owned(),
+                };
+                Ok(RpcResponse::MempoolEntry(entry))
+            }
+            RpcRequest::ValidateTransaction { tx } => {
+                debug!(tx_hash = %hex::encode(tx.hash()), "rpc_validate_transaction");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                tx.verify(&*idxer)
+                    .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?;
+                let mut conflicts: Vec<TransactionHash> = tx
+                    .inputs
+                    .iter()
+                    .filter_map(|input| mp.spender(&input.output_id()))
+                    .collect();
+                conflicts.sort();
+                conflicts.dedup();
+                Ok(RpcResponse::Validation(ValidationResult {
+                    valid: true,
+                    fee: tx.fee(&*idxer),
+                    vsize: tx.vsize() as u64,
+                    conflicts,
+                }))
+            }
+            RpcRequest::PlanTransaction { request } => {
+                debug!("rpc_plan_transaction");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::TransactionPlan(plan_transaction(
+                    &*idxer, &*mp, &request,
+                )?))
+            }
+            RpcRequest::GetFeeEstimate { tx_vsize } => {
+                debug!(?tx_vsize, "rpc_get_fee_estimate");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::FeeEstimate(fee_estimate(
+                    &*idxer, &*mp, tx_vsize,
+                )))
+            }
+            RpcRequest::GetMempoolStats => {
+                debug!("rpc_get_mempool_stats");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                let mut count = 0usize;
+                let mut total_vsize = 0u64;
+                let mut total_fees = 0u64;
+                for transaction in mp.get_transactions() {
+                    count += 1;
+                    total_vsize = total_vsize.saturating_add(transaction.vsize() as u64);
+                    total_fees = total_fees.saturating_add(transaction.fee(&*idxer));
+                }
+                Ok(RpcResponse::MempoolStats(MempoolStats {
+                    count,
+                    total_vsize,
+                    total_fees,
+                }))
+            }
+            RpcRequest::GetAddressSummary { address } => {
+                debug!(address = %hex::encode(address), "rpc_get_address_summary");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::AddressSummary(address_summary(
+                    &*idxer, &*mp, address,
+                )))
+            }
+            RpcRequest::GetAddressUtxos {
+                address,
+                min_amount,
+            } => {
+                debug!(address = %hex::encode(address), "rpc_get_address_utxos");
+                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
+                let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
+                Ok(RpcResponse::Utxos(address_utxos(
+                    &*idxer, &*mp, address, min_amount,
+                )))
+            }
             RpcRequest::BroadcastBlock { block } => {
                 let block_hash = hex::encode(block.header().hash());
                 debug!(
                     %block_hash,
                     "rpc_broadcast_block_received",
                 );
-                let mut indexer = self.indexer.write().map_err(|_| RpcError::LockError)?;
-                match indexer.add_block(&block) {
-                    Ok(_) => {
+                match self.accept_block(&block) {
+                    Ok(BlockAcceptance::Accepted { tip_hash, height }) => {
                         info!(
                             %block_hash,
+                            tip_hash = %hex::encode(tip_hash),
+                            height,
                             "rpc_broadcast_block_accepted",
                         );
-
-                        // Remove transactions included in the block from the mempool
-                        let mut mp = self.mempool.write().unwrap();
-                        let added_tx_hashes = block.transactions.iter().map(Transaction::hash);
-                        mp.remove_transactions(added_tx_hashes);
 
                         // Broadcast new block via gossip
                         let msg = GossipMessage::NewBlock(block);
@@ -925,21 +1972,20 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                         }
                         Ok(RpcResponse::Ok)
                     }
+                    Ok(BlockAcceptance::Duplicate) => Ok(RpcResponse::Ok),
                     Err(err) => {
-                        // Clear mempool on other errors and log
-                        self.mempool.write().unwrap().clear();
                         error!(
                             %block_hash,
                             error = ?err,
                             "rpc_broadcast_block_failed",
                         );
-                        Err(RpcError::BadRequest(err.to_string()))
+                        Err(err)
                     }
                 }
             }
             RpcRequest::BroadcastTransaction { tx } => {
-                let transaction_hash = self.broadcast_transaction(tx, swarm, &topic).await?;
-                Ok(RpcResponse::TransactionHash(transaction_hash))
+                let outcome = self.broadcast_transaction(tx, swarm, &topic).await?;
+                Ok(RpcResponse::TransactionAccepted(outcome))
             }
             RpcRequest::PlanMultisig { request } => {
                 debug!("rpc_plan_multisig");
@@ -972,7 +2018,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     pub async fn run<F>(mut self, f: F) -> Result<(), Box<dyn std::error::Error>>
     where
         F: FnOnce(RpcClient),
-        I: Indexer + TryAsRef<dyn Ledger>,
+        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
     {
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
@@ -1049,5 +2095,634 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethnum::U256;
+    use helm_core::{
+        BlockError, Version,
+        ledger::{BlockMetadata, Ledger},
+    };
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockIndexer {
+        utxos: HashMap<OutputId, Output>,
+        metadata: HashMap<Hash, BlockMetadata>,
+        blocks: HashMap<Hash, Block>,
+        tx_blocks: HashMap<TransactionHash, Hash>,
+        tip: Option<Hash>,
+        reindex: Mutex<bool>,
+    }
+
+    impl MockIndexer {
+        fn insert_utxo(&mut self, id: OutputId, output: Output) {
+            self.utxos.insert(id, output);
+        }
+
+        fn insert_block(&mut self, metadata: BlockMetadata, block: Block) {
+            for transaction in &block.transactions {
+                self.tx_blocks.insert(transaction.hash(), metadata.hash);
+            }
+            self.tip = Some(metadata.hash);
+            self.metadata.insert(metadata.hash, metadata.clone());
+            self.blocks.insert(metadata.hash, block);
+        }
+    }
+
+    impl Indexer for MockIndexer {
+        fn add_block(&mut self, _block: &Block) -> Result<(), BlockError> {
+            unimplemented!()
+        }
+        fn get_block_metadata(&'_ self, hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
+            self.metadata.get(hash).map(Cow::Borrowed)
+        }
+        fn get_tip(&'_ self) -> Option<Hash> {
+            self.tip
+        }
+        fn get_output(&self, id: &OutputId) -> Option<Output> {
+            self.utxos.get(id).copied()
+        }
+        fn query_outputs(&self, query: &Query) -> Vec<OutputEntry> {
+            self.utxos
+                .iter()
+                .filter(|(id, _)| match query {
+                    Query::TransactionID(tx_hash) => id.tx_hash == *tx_hash && id.index < 255,
+                    Query::Addresses(_) => true,
+                })
+                .map(|(id, output)| OutputEntry {
+                    id: *id,
+                    output: *output,
+                })
+                .collect()
+        }
+        fn get_block_from_output(&self, _output_id: &OutputId) -> Option<Hash> {
+            None
+        }
+        fn get_block_from_transaction(&self, tx_hash: &TransactionHash) -> Option<Hash> {
+            self.tx_blocks.get(tx_hash).copied()
+        }
+    }
+
+    impl Ledger for MockIndexer {
+        fn get_block(&'_ self, hash: &Hash) -> Option<Cow<'_, Block>> {
+            self.blocks.get(hash).map(Cow::Borrowed)
+        }
+    }
+
+    impl TryAsRef<dyn Ledger> for MockIndexer {
+        fn try_as_ref(&self) -> Option<&(dyn Ledger + 'static)> {
+            Some(self)
+        }
+    }
+
+    impl ReindexMarker for MockIndexer {
+        fn reindex_required(&self) -> bool {
+            *self.reindex.lock().unwrap()
+        }
+        fn mark_reindex_required(&self) -> Result<(), String> {
+            *self.reindex.lock().unwrap() = true;
+            Ok(())
+        }
+    }
+
+    /// Mempool stub with configurable transactions and spenders.
+    struct StubMempool {
+        transactions: Vec<Transaction>,
+        spent: Vec<OutputId>,
+        min_relay_fee_rate: f64,
+    }
+
+    impl Default for StubMempool {
+        fn default() -> Self {
+            Self {
+                transactions: Vec::new(),
+                spent: Vec::new(),
+                min_relay_fee_rate: 1.0,
+            }
+        }
+    }
+
+    impl StubMempool {
+        fn with_spent(spent: Vec<OutputId>) -> Self {
+            Self {
+                spent,
+                ..Self::default()
+            }
+        }
+
+        fn with_transactions(transactions: Vec<Transaction>) -> Self {
+            Self {
+                transactions,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Mempool for StubMempool {
+        fn add<L: Indexer>(
+            &mut self,
+            _tx: Transaction,
+            _indexer: &L,
+        ) -> Result<AddOutcome, MempoolError> {
+            unimplemented!()
+        }
+        fn get(&self, tx_hash: &TransactionHash) -> Option<Cow<'_, Transaction>> {
+            self.transactions
+                .iter()
+                .find(|tx| tx.hash() == *tx_hash)
+                .map(Cow::Borrowed)
+        }
+        fn spender(&self, output_id: &OutputId) -> Option<TransactionHash> {
+            self.spent.contains(output_id).then_some([0xAA; 32])
+        }
+        fn get_transactions(&'_ self) -> impl Iterator<Item = Cow<'_, Transaction>> {
+            self.transactions.iter().map(Cow::Borrowed)
+        }
+        fn remove_transactions(&mut self, _tx_hashes: impl IntoIterator<Item = TransactionHash>) {}
+        fn remove_spending(
+            &mut self,
+            _inputs: impl IntoIterator<Item = OutputId>,
+        ) -> Vec<TransactionHash> {
+            Vec::new()
+        }
+        fn prune_invalid<L: Indexer>(&mut self, _indexer: &L) -> Vec<TransactionHash> {
+            Vec::new()
+        }
+        fn clear(&mut self) {}
+        fn min_relay_fee_rate(&self) -> f64 {
+            self.min_relay_fee_rate
+        }
+    }
+
+    fn address(tag: u8) -> Hash {
+        [tag; 32]
+    }
+
+    fn v1(id: OutputId, amount: u64, tag: u8) -> (OutputId, Output) {
+        (id, Output::to_address(amount, &address(tag), &[0; 32]))
+    }
+
+    fn payment(tag: u8, amount: u64) -> Payment {
+        Payment {
+            address: address(tag),
+            amount,
+            data: [0; 32],
+        }
+    }
+
+    fn request(from: Vec<Hash>, recipients: Vec<Payment>) -> TransactionPlanRequest {
+        TransactionPlanRequest {
+            from_addresses: from,
+            recipients,
+            change_address: None,
+            inputs: Vec::new(),
+            fee_rate: Some(1.0),
+            strategy: SelectionStrategy::LargestFirst,
+        }
+    }
+
+    fn indexer_with(entries: impl IntoIterator<Item = (OutputId, Output)>) -> MockIndexer {
+        let mut indexer = MockIndexer::default();
+        for (id, output) in entries {
+            indexer.insert_utxo(id, output);
+        }
+        indexer
+    }
+
+    fn metadata(hash: Hash, prev: Hash, height: u32) -> BlockMetadata {
+        BlockMetadata {
+            version: Version::ONE,
+            hash,
+            prev_block_hash: prev,
+            height,
+            available_supply: 0,
+            lead_output: OutputId::new(hash, 0),
+            cumulative_work: U256::from(height as u64 + 1),
+            merkle_root: [0; 32],
+            cursor: None,
+        }
+    }
+
+    fn planned(plan: &TransactionPlan) -> (usize, usize, u64, u64, u64) {
+        (
+            plan.inputs.len(),
+            plan.outputs.len(),
+            plan.fee,
+            plan.vsize,
+            plan.change,
+        )
+    }
+
+    #[test]
+    fn plan_one_input_matches_spec() {
+        let indexer = indexer_with([v1(OutputId::new([1; 32], 0), 2_000, 1)]);
+        let plan = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(vec![address(1)], vec![payment(2, 1_500)]),
+        )
+        .unwrap();
+        assert_eq!(planned(&plan), (1, 2, 227, 227, 273));
+    }
+
+    #[test]
+    fn plan_two_inputs_matches_spec() {
+        let indexer = indexer_with([
+            v1(OutputId::new([1; 32], 0), 1_000, 1),
+            v1(OutputId::new([2; 32], 0), 1_000, 1),
+        ]);
+        let plan = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(vec![address(1)], vec![payment(2, 1_600)]),
+        )
+        .unwrap();
+        assert_eq!(planned(&plan), (2, 2, 308, 308, 92));
+    }
+
+    #[test]
+    fn plan_dust_change_is_dropped() {
+        let indexer = indexer_with([v1(OutputId::new([1; 32], 0), 1_200, 1)]);
+        let plan = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(vec![address(1)], vec![payment(2, 1_000)]),
+        )
+        .unwrap();
+        assert_eq!(planned(&plan), (1, 1, 200, 154, 0));
+    }
+
+    #[test]
+    fn plan_reports_insufficient_funds() {
+        let indexer = indexer_with([v1(OutputId::new([1; 32], 0), 1_000, 1)]);
+        let err = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(vec![address(1)], vec![payment(2, 1_000)]),
+        )
+        .unwrap_err();
+        match err {
+            RpcError::InsufficientFunds {
+                available,
+                required,
+            } => {
+                assert_eq!(available, 1_000);
+                assert_eq!(required, 1_154);
+            }
+            other => panic!("expected insufficient funds, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_excludes_mempool_spent_outputs() {
+        let id = OutputId::new([1; 32], 0);
+        let indexer = indexer_with([v1(id, 2_000, 1)]);
+        let mempool = StubMempool::with_spent(vec![id]);
+        let err = plan_transaction(
+            &indexer,
+            &mempool,
+            &request(vec![address(1)], vec![payment(2, 1_000)]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RpcError::InsufficientFunds { available: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn plan_requires_a_source() {
+        let indexer = MockIndexer::default();
+        let err = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(Vec::new(), vec![payment(2, 1)]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RpcError::BadRequest(_)));
+    }
+
+    #[test]
+    fn plan_uses_pinned_inputs_and_explicit_change() {
+        let id = OutputId::new([1; 32], 0);
+        let indexer = indexer_with([v1(id, 2_000, 1)]);
+        let mut req = request(Vec::new(), vec![payment(2, 1_500)]);
+        req.inputs = vec![id];
+        req.change_address = Some(address(3));
+
+        let plan = plan_transaction(&indexer, &StubMempool::default(), &req).unwrap();
+        assert_eq!(plan.inputs[0].id, id);
+        assert_eq!(plan.outputs[1].address(), &address(3));
+    }
+
+    #[test]
+    fn plan_defaults_change_to_first_from_address() {
+        let id = OutputId::new([1; 32], 0);
+        let indexer = indexer_with([v1(id, 2_000, 1)]);
+        let plan = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(vec![address(1)], vec![payment(2, 1_500)]),
+        )
+        .unwrap();
+        assert_eq!(plan.outputs[1].address(), &address(1));
+    }
+
+    #[test]
+    fn plan_all_strategy_selects_every_candidate() {
+        let indexer = indexer_with([
+            v1(OutputId::new([1; 32], 0), 1_000, 1),
+            v1(OutputId::new([2; 32], 0), 1_000, 1),
+            v1(OutputId::new([3; 32], 0), 1_000, 1),
+        ]);
+        let mut req = request(vec![address(1)], vec![payment(2, 1_000)]);
+        req.strategy = SelectionStrategy::All;
+
+        let plan = plan_transaction(&indexer, &StubMempool::default(), &req).unwrap();
+        assert_eq!(plan.inputs.len(), 3);
+    }
+
+    #[test]
+    fn plan_rejects_bad_fee_rate() {
+        let indexer = indexer_with([v1(OutputId::new([1; 32], 0), 2_000, 1)]);
+        for rate in [f64::NAN, -1.0, 2_000_000.0] {
+            let mut req = request(vec![address(1)], vec![payment(2, 1_000)]);
+            req.fee_rate = Some(rate);
+            assert!(matches!(
+                plan_transaction(&indexer, &StubMempool::default(), &req),
+                Err(RpcError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn plan_rejects_too_many_outputs() {
+        let indexer = indexer_with([v1(OutputId::new([1; 32], 0), 100_000, 1)]);
+        let recipients = (0..256).map(|_| payment(2, 1)).collect();
+        let err = plan_transaction(
+            &indexer,
+            &StubMempool::default(),
+            &request(vec![address(1)], recipients),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RpcError::TooManyOutputs { count: 256 }));
+    }
+
+    #[test]
+    fn transaction_outputs_exclude_v0_and_include_index_255() {
+        let tx_hash = [1; 32];
+        let indexer = indexer_with([
+            (
+                OutputId::new(tx_hash, 0),
+                Output::new_v0(1, &[0; 32], &[0; 32]),
+            ),
+            (
+                OutputId::new(tx_hash, 1),
+                Output::to_address(2, &[2; 32], &[0; 32]),
+            ),
+            (
+                OutputId::new(tx_hash, 255),
+                Output::to_address(3, &[3; 32], &[0; 32]),
+            ),
+        ]);
+
+        let entries = transaction_outputs(&indexer, &StubMempool::default(), tx_hash);
+        let ids: Vec<OutputId> = entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            ids,
+            vec![OutputId::new(tx_hash, 1), OutputId::new(tx_hash, 255)]
+        );
+        assert!(entries.iter().all(|entry| !entry.pending));
+    }
+
+    #[test]
+    fn transaction_outputs_mark_pending_transactions() {
+        let tx = Transaction::new(
+            Vec::new(),
+            vec![
+                Output::new_v0(0, &[0; 32], &[0; 32]),
+                Output::to_address(7, &[2; 32], &[0; 32]),
+            ],
+        );
+        let mempool = StubMempool::with_transactions(vec![tx.clone()]);
+
+        let entries = transaction_outputs(&MockIndexer::default(), &mempool, tx.hash());
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].pending);
+        assert!(!entries[0].spent_in_mempool);
+    }
+
+    #[test]
+    fn fee_estimate_falls_back_to_relay_floor() {
+        let indexer = MockIndexer::default();
+        let estimate = fee_estimate(&indexer, &StubMempool::default(), Some(250));
+        assert_eq!(estimate.min_fee_rate, 1.0);
+        assert_eq!(estimate.median_fee_rate, 1.0);
+        assert_eq!(estimate.max_fee_rate, 1.0);
+        assert_eq!(estimate.suggested_fee_rate, 1.0);
+        assert_eq!(estimate.suggested_fee, Some(250));
+    }
+
+    #[test]
+    fn address_summary_counts_mempool_spends() {
+        let a = OutputId::new([1; 32], 0);
+        let b = OutputId::new([2; 32], 0);
+        let c = OutputId::new([3; 32], 0);
+        let indexer = indexer_with([v1(a, 1_000, 1), v1(b, 2_000, 1), v1(c, 3_000, 1)]);
+        let summary = address_summary(&indexer, &StubMempool::with_spent(vec![a]), address(1));
+        assert_eq!(summary.balance, 6_000);
+        assert_eq!(summary.spendable_balance, 5_000);
+        assert_eq!(summary.utxo_count, 3);
+        assert_eq!(summary.pending_spend_count, 1);
+    }
+
+    #[test]
+    fn address_utxos_filter_by_min_amount() {
+        let a = OutputId::new([1; 32], 0);
+        let b = OutputId::new([2; 32], 0);
+        let indexer = indexer_with([v1(a, 10, 1), v1(b, 100, 1)]);
+        let utxos = address_utxos(&indexer, &StubMempool::default(), address(1), 50);
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].id, b);
+    }
+
+    #[test]
+    fn status_confirmed_pending_and_unknown() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let mut tip = metadata([11; 32], [10; 32], 1);
+        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        tip.lead_output = OutputId::new(tx.hash(), 0);
+        let mut block = Block::new(Version::ONE, [10; 32]);
+        block.transactions.push(tx.clone());
+
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis.clone());
+        indexer.insert_block(tip.clone(), block);
+        indexer.tx_blocks.insert(tx.hash(), tip.hash);
+
+        let status = transaction_status(&indexer, &StubMempool::default(), tx.hash()).unwrap();
+        assert_eq!(status.status, TxStatus::Confirmed);
+        assert_eq!(status.confirmations, 1);
+        assert_eq!(status.block_hash, Some(tip.hash));
+
+        let pending = Transaction::new(vec![], vec![Output::to_address(2, &[8; 32], &[0; 32])]);
+        let mempool = StubMempool::with_transactions(vec![pending.clone()]);
+        let status = transaction_status(&indexer, &mempool, pending.hash()).unwrap();
+        assert_eq!(status.status, TxStatus::Pending);
+        assert_eq!(status.fee, Some(0));
+
+        let status = transaction_status(&indexer, &StubMempool::default(), [0xEE; 32]).unwrap();
+        assert_eq!(status.status, TxStatus::Unknown);
+    }
+
+    #[test]
+    fn status_reports_orphaned_transactions() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let tip = metadata([11; 32], [10; 32], 1);
+        let fork = metadata([12; 32], [10; 32], 1);
+
+        let canonical = Block::new(Version::ONE, [10; 32]);
+        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let mut fork_block = Block::new(Version::ONE, [10; 32]);
+        fork_block.transactions.push(tx.clone());
+
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis);
+        indexer.insert_block(tip.clone(), canonical);
+        indexer.metadata.insert(fork.hash, fork.clone());
+        indexer.blocks.insert(fork.hash, fork_block);
+        indexer.tx_blocks.insert(tx.hash(), fork.hash);
+
+        let status = transaction_status(&indexer, &StubMempool::default(), tx.hash()).unwrap();
+        assert_eq!(status.status, TxStatus::Orphaned);
+        assert_eq!(status.confirmations, 0);
+        assert_eq!(status.block_hash, Some(fork.hash));
+    }
+
+    #[test]
+    fn status_prefers_the_canonical_block_over_a_fork_duplicate() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let tip = metadata([11; 32], [10; 32], 1);
+        let fork = metadata([12; 32], [10; 32], 1);
+
+        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let mut canonical = Block::new(Version::ONE, [10; 32]);
+        canonical.transactions.push(tx.clone());
+        let mut fork_block = Block::new(Version::ONE, [10; 32]);
+        fork_block.transactions.push(tx.clone());
+
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis);
+        indexer.insert_block(tip.clone(), canonical);
+        indexer.metadata.insert(fork.hash, fork.clone());
+        indexer.blocks.insert(fork.hash, fork_block);
+        // The last-writer transaction table points at the fork.
+        indexer.tx_blocks.insert(tx.hash(), fork.hash);
+
+        let status = transaction_status(&indexer, &StubMempool::default(), tx.hash()).unwrap();
+        assert_eq!(status.status, TxStatus::Confirmed);
+        assert_eq!(status.block_hash, Some(tip.hash));
+        assert_eq!(status.confirmations, 1);
+    }
+
+    #[test]
+    fn status_precedence_prefers_pending_over_orphaned() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let tip = metadata([11; 32], [10; 32], 1);
+        let fork = metadata([12; 32], [10; 32], 1);
+
+        let canonical = Block::new(Version::ONE, [10; 32]);
+        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let mut fork_block = Block::new(Version::ONE, [10; 32]);
+        fork_block.transactions.push(tx.clone());
+
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis);
+        indexer.insert_block(tip.clone(), canonical);
+        indexer.metadata.insert(fork.hash, fork.clone());
+        indexer.blocks.insert(fork.hash, fork_block);
+        indexer.tx_blocks.insert(tx.hash(), fork.hash);
+
+        let mempool = StubMempool::with_transactions(vec![tx.clone()]);
+        let status = transaction_status(&indexer, &mempool, tx.hash()).unwrap();
+        assert_eq!(status.status, TxStatus::Pending);
+        assert_eq!(status.block_hash, None);
+        assert_eq!(status.fee, Some(0));
+    }
+
+    #[test]
+    fn accept_block_quarantines_on_a_known_non_tip_parent() {
+        // Build a node whose indexer already knows a non-tip block.
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let fork = metadata([12; 32], [10; 32], 1);
+        let fork_hash = fork.hash;
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis.clone());
+        indexer.metadata.insert(fork_hash, fork);
+        indexer.tip = Some(genesis.hash);
+
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut node = HelmNode::new(config, indexer, StubMempool::default());
+
+        let block = Block::new(Version::ONE, fork_hash);
+        let err = node.accept_block(&block).unwrap_err();
+        assert!(matches!(err, RpcError::NodeRequiresReindex));
+        assert!(node.needs_reindex());
+
+        let indexer = node.indexer.read().unwrap();
+        assert!(indexer.reindex_required());
+        assert!(indexer.get_block_metadata(&block.header().hash()).is_none());
+    }
+
+    #[test]
+    fn a_persisted_marker_blocks_block_acceptance() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis.clone());
+        indexer.tip = Some(genesis.hash);
+        *indexer.reindex.lock().unwrap() = true;
+
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut node =
+            HelmNode::new(config, indexer, StubMempool::default()).with_reindex_required(true);
+        let block = Block::new(Version::ONE, genesis.hash);
+
+        assert!(matches!(
+            node.accept_block(&block),
+            Err(RpcError::NodeRequiresReindex)
+        ));
+    }
+
+    #[test]
+    fn accept_block_rejects_unknown_parents_without_quarantine() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis.clone());
+        indexer.tip = Some(genesis.hash);
+
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut node = HelmNode::new(config, indexer, StubMempool::default());
+        let block = Block::new(Version::ONE, [0xEE; 32]);
+
+        assert!(matches!(
+            node.accept_block(&block),
+            Err(RpcError::BadRequest(_))
+        ));
+        assert!(!node.needs_reindex());
     }
 }

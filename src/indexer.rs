@@ -1,7 +1,9 @@
 use std::ops::{Deref, DerefMut};
 
+use helm_core::Output;
 use helm_core::TryAsRef;
 use helm_core::ledger::{Indexer, Ledger};
+use helm_db::RedbIndexer;
 
 /// A runtime-polymorphic wrapper over two [`Indexer`] implementations.
 ///
@@ -52,5 +54,27 @@ impl<I, L: Ledger + 'static> TryAsRef<dyn Ledger> for NodeStore<I, L> {
             Self::Pruned(_) => None,
             Self::Full(ledger) => Some(ledger),
         }
+    }
+}
+
+/// Persist the fork-quarantine marker through the concrete Redb store.
+impl<F, U> helm_net::ReindexMarker for NodeStore<RedbIndexer<F, ()>, RedbIndexer<F, U>>
+where
+    F: Fn(&Output) -> bool + Send + Sync,
+    U: Send + Sync,
+{
+    fn reindex_required(&self) -> bool {
+        match self {
+            Self::Pruned(indexer) => indexer.needs_reindex(),
+            Self::Full(ledger) => ledger.needs_reindex(),
+        }
+    }
+
+    fn mark_reindex_required(&self) -> Result<(), String> {
+        match self {
+            Self::Pruned(indexer) => indexer.mark_needs_reindex(),
+            Self::Full(ledger) => ledger.mark_needs_reindex(),
+        }
+        .map_err(|err| err.to_string())
     }
 }
