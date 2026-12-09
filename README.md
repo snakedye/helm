@@ -62,9 +62,14 @@ docker run -d --name helm-node \
   -e HELM_SECRET_KEY=$(openssl rand -hex 32) \
   -e HELM_MINING_DIFFICULTY=20 \
   -e HELM_MINING_LAZY=false \
+  -e HELM_API_BIND=0.0.0.0 \
   -p 3333:3333 \
   helm
 ```
+
+The image sets `HELM_API_BIND=127.0.0.1` by default. Override it (as above) only
+when a reverse proxy provides authentication and TLS, since token auth is not
+implemented yet.
 
 Override any configuration via environment variables or an env file:
 ```
@@ -78,6 +83,41 @@ docker run -d --name helm-node \
   -p 3333:3333 \
   -v helm-data:/home/helm \
   helm
+```
+
+## Wallet HTTP API
+
+The node serves a wallet-facing HTTP API on `HELM_API_PORT` (default `3000`).
+It binds loopback by default. Token authentication is not implemented yet
+(see [ADR 0007](./docs/adr/0007-helm-api-token.md)); to expose it remotely, set
+`HELM_API_BIND` explicitly and put an authenticating, TLS-terminating reverse
+proxy in front of it.
+
+Stage 1 adds:
+
+- Transaction status, lookup, unspent outputs, validation, planning, and sighash.
+- Address balance, UTXOs, and V1/V2/V3 reads, plus address derivation.
+- Fee estimation and mempool statistics.
+- Latest block and block-by-hash reads.
+- JSON error envelopes, request IDs, CORS, per-IP rate limiting, body limits,
+  and timeouts.
+- A mempool spend index with fee-rate conflict priority and mining selection by
+  fee rate.
+- A shared block-acceptance path that quarantines the node instead of writing a
+  fork block. A quarantined node serves `/health`, `/version`, and
+  `/openapi.json` and returns `503 node_requires_reindex` elsewhere. Recovery is
+  deleting `HELM_INDEX_DB_PATH` and resyncing.
+- `GET /openapi.json` describes the HTTP surface.
+
+Request hardening is configured with `HELM_API_BIND`, `HELM_API_CORS_ORIGINS`,
+`HELM_API_RATE_LIMIT_PER_MIN`, `HELM_API_MAX_BODY_BYTES`, `HELM_API_TIMEOUT_SECS`,
+and `HELM_MIN_RELAY_FEE_RATE`. See [.env.template](./.env.template).
+
+The end-to-end wallet API tests are ignored by default:
+
+```sh
+cargo build -p helm-cli
+cargo test -p helm --test api -- --ignored
 ```
 
 ## Notes

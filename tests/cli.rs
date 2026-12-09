@@ -99,6 +99,8 @@ impl Node {
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", miner.secret_hex())
             .env("HELM_MINING_DIFFICULTY", difficulty)
+            .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
+            .env("HELM_MIN_RELAY_FEE_RATE", "0")
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
         if let Ok(filter) = std::env::var("RUST_LOG") {
@@ -339,14 +341,17 @@ fn funded_node() -> (Node, Wallet) {
     let miner = Wallet::new(1);
     let node = Node::start(&miner);
     for _ in 0..2 {
-        let out = node.cli(&[
+        let before = node.info()["tip_height"].as_u64().unwrap_or(0);
+        node.cli(&[
             "send-to",
             "--secret-key",
             &miner.secret_hex(),
             "--amount",
             "0",
         ]);
-        node.wait_confirmed(field(&out, "Transaction Hash"));
+        node.wait_until("the next block", CONFIRMATION_TIMEOUT, || {
+            node.info()["tip_height"].as_u64().unwrap_or(0) > before
+        });
     }
     let funded = node.balance(miner.address());
     assert!(
@@ -573,9 +578,12 @@ fn api_mempool_lists_pending_transactions() {
         "a fresh node has an empty mempool"
     );
 
-    // An empty transaction is valid (no inputs, no outputs), so it is accepted
-    // into the mempool without funding a wallet first.
-    let tx = Transaction::new(Vec::new(), Vec::new());
+    // A zero-value self-send carries no inputs but creates an output, so it is
+    // accepted into the mempool without funding a wallet first.
+    let tx = Transaction::new(
+        Vec::new(),
+        vec![Output::to_address(0, &miner.address(), &DATA)],
+    );
     let resp = node
         .http
         .post(format!("{}/transactions", node.url))

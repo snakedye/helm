@@ -1,6 +1,6 @@
 [package]
 name = "helm"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 
 [workspace]
@@ -10,7 +10,7 @@ members = [ "helm-cli","helm-core", "helm-db", "helm-net"]
 helm-core = { path = "./helm-core" }
 helm-net = { path = "./helm-net" }
 helm-db = { path = "./helm-db" }
-tokio = { version = "1.0", features = ["rt-multi-thread"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 rand = "0.9.2"
 const-hex = "1.17.0"
 
@@ -18,10 +18,14 @@ const-hex = "1.17.0"
 axum = { version = "0.8", features = ["json"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-serde = { version = "1.0" }
-tower-http = { version = "0.6", features = ["auth"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tower-http = { version = "0.6", features = [
+    "cors", "limit", "timeout", "trace", "request-id",
+] }
+utoipa = { version = "5", features = ["axum_extras"] }
 
 [dev-dependencies]
 reqwest = { version = "0.11", features = ["blocking", "json"] }
-serde_json = "1.0"
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

@@ -7,7 +7,10 @@ use helm_core::{
     miner,
 };
 use helm_db::{FileStore, RedbIndexer};
-use helm_net::{Config, HelmNode, RpcClient, SyncHandle, mempool::SimpleMempool};
+use helm_net::{
+    ApiConfig, Config, HelmNode, RpcClient, SyncHandle,
+    mempool::{MempoolConfig, SimpleMempool, fee_rate_cmp},
+};
 use indexer::NodeStore;
 use rand::{TryRngCore, rngs::OsRng};
 use std::{net::SocketAddr, time::Duration};
@@ -41,6 +44,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Store the public key in the recovery table
     indexer.store("public_key", public_key)?;
 
+    // A persisted marker means a fork was refused before a restart.
+    let needs_reindex = indexer.needs_reindex();
+    if needs_reindex {
+        error!(
+            "Node is quarantined (needs reindex): delete HELM_INDEX_DB_PATH and restart to resync from peers"
+        );
+    }
+
     // Build coinbase (genesis) block
     let mask = [0_u8; 32];
 
@@ -52,7 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     genesis_block.transactions.push(coinbase_tx);
     let genesis_block_hash = genesis_block.header().hash();
 
-    // Add genesis block to ledger
+    // Add genesis block to ledger. Genesis bootstrap runs before the node
+    // exists; all runtime block paths go through HelmNode::accept_block.
     if indexer.add_block(&genesis_block).is_ok() {
         info!(
             hash = %const_hex::encode(genesis_block_hash),
@@ -67,10 +79,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Create a mempool
-    let mempool = SimpleMempool::default();
+    let mempool = SimpleMempool::new(MempoolConfig {
+        min_relay_fee_rate: config.min_relay_fee_rate,
+    });
+
+    let api_config = ApiConfig {
+        bind: config.api_bind,
+        port: config.api_port.unwrap_or(3000),
+        cors_origins: config.api_cors_origins.clone(),
+        rate_limit_per_min: config.api_rate_limit_per_min,
+        max_body_bytes: config.api_max_body_bytes,
+        timeout_secs: config.api_timeout_secs,
+    };
 
     // Create the EuppNode (do not block the current task yet)
-    let node = HelmNode::new(config.clone(), ledger, mempool);
+    let node = HelmNode::new(config.clone(), ledger, mempool).with_reindex_required(needs_reindex);
     let sync_handle = node.sync_handle();
 
     // Run the node in the current task. If it returns an error, log it.
@@ -78,11 +101,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(move |rpc_client| {
             // Build the Axum router using the `api` module (routes wired to RpcClient).
             // Wrap the RpcClient in an Arc and hand it to the router creator.
-            let app = api::router(rpc_client.clone());
+            let app = api::router(rpc_client.clone(), api_config.clone());
 
-            // Bind address (use port from config if present, otherwise 3000)
-            let bind_port = config.api_port.unwrap_or(3000);
-            let addr = SocketAddr::from(([0, 0, 0, 0], bind_port));
+            let addr = SocketAddr::from((api_config.bind, api_config.port));
             info!(address = %addr, "Starting HTTP API");
 
             let rpc_client_clone = rpc_client.clone();
@@ -94,9 +115,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rpc_client_clone.dial(multiaddr).await.unwrap();
                 }
                 let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-                axum::serve(listener, app.into_make_service())
-                    .await
-                    .unwrap()
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap()
             });
 
             // Launch mining loop if difficulty is set.
@@ -156,11 +180,28 @@ async fn mining_loop(
             debug!("Node is syncing; skipping mining iteration");
             continue;
         }
-        if let Ok(entries) = rpc_client.get_mempool().await {
+        if let Ok(health) = rpc_client.get_health().await {
+            if health.needs_reindex {
+                debug!("Node requires reindex; skipping mining iteration");
+                continue;
+            }
+        }
+        if let Ok(mut entries) = rpc_client.get_mempool().await {
             if lazy && entries.is_empty() {
                 debug!("Mempool is empty; skipping mining iteration");
                 continue;
             }
+            // Highest fee rate first, tie-broken by transaction hash.
+            entries.sort_by(|a, b| {
+                fee_rate_cmp(
+                    a.fee,
+                    a.transaction.vsize() as u64,
+                    b.fee,
+                    b.transaction.vsize() as u64,
+                )
+                .reverse()
+                .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
+            });
             if let Ok(info) = rpc_client.get_node_info().await {
                 if let Ok(block_summary) = rpc_client.get_block_by_hash(info.tip_hash).await {
                     if let Ok(outputs) = rpc_client

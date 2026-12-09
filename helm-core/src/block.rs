@@ -199,6 +199,12 @@ impl Block {
 
     /// Verifies that the `Block` is valid.
     pub fn verify<L: Indexer>(&self, indexer: &L) -> Result<(), BlockError> {
+        // A block with no transactions has no lead output and cannot be
+        // indexed. Reject it before any caller can index `transactions[0]`.
+        if self.transactions.is_empty() {
+            return Err(TransactionError::MissingInputs.into());
+        }
+
         // If this block is not a genesis block
         if self.prev_block_hash != Hash::default() {
             let prev_block_hash = self.prev_block_hash;
@@ -801,5 +807,34 @@ mod tests {
         modified_header.version = Version::THREE;
         let modified_hash = modified_header.hash();
         assert_ne!(hash, modified_hash);
+    }
+
+    #[test]
+    fn test_empty_non_genesis_block_is_rejected_without_panicking() {
+        let genesis = genesis_block([0; 32]);
+        let indexer = MockIndexer::default().with_genesis(&genesis);
+        let block = Block::new(Version::ZERO, genesis.header().hash());
+
+        assert!(matches!(
+            block.verify(&indexer),
+            Err(BlockError::TransactionError(
+                TransactionError::MissingInputs
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_empty_prev_zero_block_is_rejected_without_panicking() {
+        let genesis = genesis_block([0; 32]);
+        let indexer = MockIndexer::default().with_genesis(&genesis);
+        // A second genesis-shaped block has a zero parent but no transactions.
+        let block = Block::new(Version::ZERO, [0; 32]);
+
+        assert!(matches!(
+            block.verify(&indexer),
+            Err(BlockError::TransactionError(
+                TransactionError::MissingInputs
+            ))
+        ));
     }
 }
