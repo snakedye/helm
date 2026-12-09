@@ -1,4 +1,4 @@
-# Helm 0.3.0 — Wallet API Stage 1
+# Helm 0.2.3 — Wallet API Stage 1
 
 This release extends the node's HTTP API into a wallet-facing Tier 1 and ships
 one coordinated consensus safety fix. There is no database migration.
