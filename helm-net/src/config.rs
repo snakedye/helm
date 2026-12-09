@@ -51,6 +51,21 @@ fn env_var(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parse an environment variable as `T`, naming the expected type in errors.
+fn parse_env<T>(name: &'static str, kind: &str) -> Result<Option<T>, ConfigError>
+where
+    T: std::str::FromStr,
+    T::Err: fmt::Display,
+{
+    env_var(name)
+        .map(|value| {
+            value
+                .parse::<T>()
+                .map_err(|err| ConfigError::new(name, format!("invalid {kind}: {err}")))
+        })
+        .transpose()
+}
+
 /// The configuration consumed by the HTTP API layer.
 #[derive(Clone)]
 pub struct ApiConfig {
@@ -287,13 +302,8 @@ impl Config {
 
         let bootstrap_multiaddr = env_var("HELM_BOOTSTRAP_MULTIADDR");
 
-        let api_bind = env_var("HELM_API_BIND")
-            .map(|s| {
-                s.parse::<IpAddr>()
-                    .map_err(|e| ConfigError::new("HELM_API_BIND", format!("invalid IP: {e}")))
-            })
-            .transpose()?
-            .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+        let api_bind =
+            parse_env::<IpAddr>("HELM_API_BIND", "IP")?.unwrap_or(IpAddr::from([127, 0, 0, 1]));
 
         let api_cors_origins = env_var("HELM_API_CORS_ORIGINS")
             .map(|s| {
@@ -305,23 +315,11 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let api_rate_limit_per_min = env_var("HELM_API_RATE_LIMIT_PER_MIN")
-            .map(|s| {
-                s.parse::<u32>().map_err(|e| {
-                    ConfigError::new("HELM_API_RATE_LIMIT_PER_MIN", format!("invalid u32: {e}"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(120);
+        let api_rate_limit_per_min =
+            parse_env::<u32>("HELM_API_RATE_LIMIT_PER_MIN", "u32")?.unwrap_or(120);
 
-        let api_max_body_bytes = env_var("HELM_API_MAX_BODY_BYTES")
-            .map(|s| {
-                s.parse::<usize>().map_err(|e| {
-                    ConfigError::new("HELM_API_MAX_BODY_BYTES", format!("invalid usize: {e}"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(1_048_576);
+        let api_max_body_bytes =
+            parse_env::<usize>("HELM_API_MAX_BODY_BYTES", "usize")?.unwrap_or(1_048_576);
         if !(1024..=16_777_216).contains(&api_max_body_bytes) {
             return Err(ConfigError::new(
                 "HELM_API_MAX_BODY_BYTES",
@@ -329,14 +327,7 @@ impl Config {
             ));
         }
 
-        let api_timeout_secs = env_var("HELM_API_TIMEOUT_SECS")
-            .map(|s| {
-                s.parse::<u64>().map_err(|e| {
-                    ConfigError::new("HELM_API_TIMEOUT_SECS", format!("invalid u64: {e}"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(30);
+        let api_timeout_secs = parse_env::<u64>("HELM_API_TIMEOUT_SECS", "u64")?.unwrap_or(30);
         if !(1..=300).contains(&api_timeout_secs) {
             return Err(ConfigError::new(
                 "HELM_API_TIMEOUT_SECS",
@@ -344,14 +335,7 @@ impl Config {
             ));
         }
 
-        let min_relay_fee_rate = env_var("HELM_MIN_RELAY_FEE_RATE")
-            .map(|s| {
-                s.parse::<f64>().map_err(|e| {
-                    ConfigError::new("HELM_MIN_RELAY_FEE_RATE", format!("invalid f64: {e}"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(1.0);
+        let min_relay_fee_rate = parse_env::<f64>("HELM_MIN_RELAY_FEE_RATE", "f64")?.unwrap_or(1.0);
         if !min_relay_fee_rate.is_finite() || min_relay_fee_rate < 0.0 {
             return Err(ConfigError::new(
                 "HELM_MIN_RELAY_FEE_RATE",

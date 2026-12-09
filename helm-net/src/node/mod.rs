@@ -841,40 +841,33 @@ where
         let vsize_with_change = vsize_no_change + V1_OUTPUT_VSIZE;
         let fee_with_change = ceil_rate(fee_rate, vsize_with_change);
 
-        let (outputs, fee, vsize, change) =
-            if total_input >= recipient_total.saturating_add(fee_with_change) {
-                if request.recipients.len() == PLAN_CAP {
-                    (
-                        recipient_outputs.clone(),
-                        total_input - recipient_total,
-                        vsize_no_change,
-                        0,
-                    )
-                } else {
-                    let change = total_input - recipient_total - fee_with_change;
-                    if change > ceil_rate(fee_rate, V1_OUTPUT_VSIZE) {
-                        let mut outputs = recipient_outputs.clone();
-                        outputs.push(Output::to_address(change, &change_address, &[0u8; 32]));
-                        (outputs, fee_with_change, vsize_with_change, change)
-                    } else {
-                        (
-                            recipient_outputs.clone(),
-                            total_input - recipient_total,
-                            vsize_no_change,
-                            0,
-                        )
-                    }
-                }
-            } else if total_input >= recipient_total.saturating_add(fee_no_change) {
-                (
-                    recipient_outputs.clone(),
-                    total_input - recipient_total,
-                    vsize_no_change,
-                    0,
-                )
+        // Spending everything with no change output: the fee is the remainder.
+        let no_change = || {
+            (
+                recipient_outputs.clone(),
+                total_input - recipient_total,
+                vsize_no_change,
+                0,
+            )
+        };
+
+        let (outputs, fee, vsize, change) = if total_input
+            >= recipient_total.saturating_add(fee_with_change)
+        {
+            let change = total_input - recipient_total - fee_with_change;
+            if request.recipients.len() < PLAN_CAP && change > ceil_rate(fee_rate, V1_OUTPUT_VSIZE)
+            {
+                let mut outputs = recipient_outputs.clone();
+                outputs.push(Output::to_address(change, &change_address, &[0u8; 32]));
+                (outputs, fee_with_change, vsize_with_change, change)
             } else {
-                return None;
-            };
+                no_change()
+            }
+        } else if total_input >= recipient_total.saturating_add(fee_no_change) {
+            no_change()
+        } else {
+            return None;
+        };
 
         let sighash = helm_core::sighash(selected.iter().map(|entry| &entry.id), outputs.iter());
 

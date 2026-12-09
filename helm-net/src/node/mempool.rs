@@ -2,7 +2,6 @@ use crate::protocol::AddOutcome;
 use helm_core::ledger::Indexer;
 use helm_core::{OutputId, Transaction, TransactionError, TransactionHash, VirtualSize};
 use std::borrow::Cow;
-#[cfg(test)]
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -58,6 +57,13 @@ impl Default for MempoolConfig {
             min_relay_fee_rate: 1.0,
         }
     }
+}
+
+/// Compare two fee rates exactly by cross-multiplication.
+pub fn fee_rate_cmp(fee_a: u64, vsize_a: u64, fee_b: u64, vsize_b: u64) -> Ordering {
+    let lhs = fee_a as u128 * vsize_b as u128;
+    let rhs = fee_b as u128 * vsize_a as u128;
+    lhs.cmp(&rhs)
 }
 
 /// Trait for mempools, providing transaction management and a spend index.
@@ -164,8 +170,6 @@ impl Mempool for SimpleMempool {
         conflicts.dedup();
 
         if !conflicts.is_empty() {
-            let new_fee = fee as u128;
-            let new_vsize = vsize as u128;
             let mut highest: Option<(u64, u64, TransactionHash)> = None;
 
             for conflict in &conflicts {
@@ -177,17 +181,18 @@ impl Mempool for SimpleMempool {
                 let conflict_vsize = conflict_tx.vsize() as u64;
 
                 // Integer cross-multiplication keeps the strict comparison exact.
-                if new_vsize == 0
-                    || new_fee * conflict_vsize as u128 <= conflict_fee as u128 * new_vsize
+                if vsize == 0
+                    || fee_rate_cmp(fee, vsize, conflict_fee, conflict_vsize) != Ordering::Greater
                 {
                     // Track the highest-rate conflict (tie broken by hash) so the
                     // rejection is deterministic.
                     let better = match highest {
                         None => true,
                         Some((best_fee, best_vsize, best_hash)) => {
-                            let lhs = conflict_fee as u128 * best_vsize as u128;
-                            let rhs = best_fee as u128 * conflict_vsize as u128;
-                            lhs > rhs || (lhs == rhs && *conflict < best_hash)
+                            let cmp =
+                                fee_rate_cmp(conflict_fee, conflict_vsize, best_fee, best_vsize);
+                            cmp == Ordering::Greater
+                                || (cmp == Ordering::Equal && *conflict < best_hash)
                         }
                     };
                     if better {
@@ -276,14 +281,6 @@ impl Mempool for SimpleMempool {
     fn min_relay_fee_rate(&self) -> f64 {
         self.config.min_relay_fee_rate
     }
-}
-
-/// Compare two fee rates by cross-multiplication. Exposed for tests.
-#[cfg(test)]
-pub(crate) fn fee_rate_cmp(fee_a: u64, vsize_a: u64, fee_b: u64, vsize_b: u64) -> Ordering {
-    let lhs = fee_a as u128 * vsize_b as u128;
-    let rhs = fee_b as u128 * vsize_a as u128;
-    lhs.cmp(&rhs)
 }
 
 #[cfg(test)]

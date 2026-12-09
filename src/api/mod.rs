@@ -44,15 +44,11 @@ use tower_http::{
 /// Errors surfaced by the API layer. `Rpc` delegates to the mapping table in
 /// the design spec; the rest are constructed by middleware and extractors.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum ApiError {
     Rpc(RpcError),
     InvalidPath(String),
     InvalidRequest(String),
-    PayloadTooLarge,
-    RequestTimeout,
     RateLimited { retry_after_secs: u64 },
-    Internal(String),
 }
 
 impl From<RpcError> for ApiError {
@@ -67,10 +63,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Rpc(err) => err.fmt(f),
             ApiError::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
             ApiError::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
-            ApiError::PayloadTooLarge => write!(f, "payload too large"),
-            ApiError::RequestTimeout => write!(f, "request timed out"),
             ApiError::RateLimited { .. } => write!(f, "rate limit exceeded"),
-            ApiError::Internal(msg) => write!(f, "internal error: {msg}"),
         }
     }
 }
@@ -176,45 +169,25 @@ fn map_rpc_error(err: &RpcError) -> ErrorMapping {
     }
 }
 
+fn simple_error(status: StatusCode, code: &str, message: &str) -> (ErrorMapping, String) {
+    (
+        ErrorMapping {
+            status,
+            code: code.into(),
+            details: None,
+            retry_after: None,
+        },
+        message.into(),
+    )
+}
+
 fn error_mapping(error: &ApiError) -> (ErrorMapping, String) {
     match error {
         ApiError::Rpc(err) => (map_rpc_error(err), err.to_string()),
-        ApiError::InvalidPath(msg) => (
-            ErrorMapping {
-                status: StatusCode::BAD_REQUEST,
-                code: "invalid_path".into(),
-                details: None,
-                retry_after: None,
-            },
-            msg.clone(),
-        ),
-        ApiError::InvalidRequest(msg) => (
-            ErrorMapping {
-                status: StatusCode::BAD_REQUEST,
-                code: "invalid_request".into(),
-                details: None,
-                retry_after: None,
-            },
-            msg.clone(),
-        ),
-        ApiError::PayloadTooLarge => (
-            ErrorMapping {
-                status: StatusCode::PAYLOAD_TOO_LARGE,
-                code: "payload_too_large".into(),
-                details: None,
-                retry_after: None,
-            },
-            "payload too large".into(),
-        ),
-        ApiError::RequestTimeout => (
-            ErrorMapping {
-                status: StatusCode::REQUEST_TIMEOUT,
-                code: "request_timeout".into(),
-                details: None,
-                retry_after: None,
-            },
-            "request timed out".into(),
-        ),
+        ApiError::InvalidPath(msg) => simple_error(StatusCode::BAD_REQUEST, "invalid_path", msg),
+        ApiError::InvalidRequest(msg) => {
+            simple_error(StatusCode::BAD_REQUEST, "invalid_request", msg)
+        }
         ApiError::RateLimited { retry_after_secs } => (
             ErrorMapping {
                 status: StatusCode::TOO_MANY_REQUESTS,
@@ -223,15 +196,6 @@ fn error_mapping(error: &ApiError) -> (ErrorMapping, String) {
                 retry_after: Some(*retry_after_secs),
             },
             "rate limit exceeded".into(),
-        ),
-        ApiError::Internal(msg) => (
-            ErrorMapping {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal".into(),
-                details: None,
-                retry_after: None,
-            },
-            msg.clone(),
         ),
     }
 }

@@ -9,7 +9,7 @@ use helm_core::{
 use helm_db::{FileStore, RedbIndexer};
 use helm_net::{
     ApiConfig, Config, HelmNode, RpcClient, SyncHandle,
-    mempool::{MempoolConfig, SimpleMempool},
+    mempool::{MempoolConfig, SimpleMempool, fee_rate_cmp},
 };
 use indexer::NodeStore;
 use rand::{TryRngCore, rngs::OsRng};
@@ -193,12 +193,14 @@ async fn mining_loop(
             }
             // Highest fee rate first, tie-broken by transaction hash.
             entries.sort_by(|a, b| {
-                let a_vsize = a.transaction.vsize() as u128;
-                let b_vsize = b.transaction.vsize() as u128;
-                let lhs = a.fee as u128 * b_vsize;
-                let rhs = b.fee as u128 * a_vsize;
-                rhs.cmp(&lhs)
-                    .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
+                fee_rate_cmp(
+                    a.fee,
+                    a.transaction.vsize() as u64,
+                    b.fee,
+                    b.transaction.vsize() as u64,
+                )
+                .reverse()
+                .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
             });
             if let Ok(info) = rpc_client.get_node_info().await {
                 if let Ok(block_summary) = rpc_client.get_block_by_hash(info.tip_hash).await {
