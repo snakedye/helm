@@ -346,7 +346,6 @@ pub fn router(state: RpcClient, config: ApiConfig) -> Router {
         .route("/blocks/{hash}", get(get_block))
         .route("/peers", get(get_peers))
         .route("/peers/dial", post(dial_peer))
-        .route("/health", get(get_health))
         .route("/version", get(get_version))
         .route("/openapi.json", get(get_openapi))
         .route("/multisig/plan", post(plan_multisig))
@@ -386,10 +385,15 @@ async fn root_handler() -> &'static str {
     "Welcome to the Helm API!"
 }
 
-async fn get_node_info(
-    State(client): State<RpcClient>,
-) -> Result<Json<protocol::NodeInfo>, ApiError> {
-    Ok(Json(client.get_node_info().await?))
+async fn get_node_info(State(client): State<RpcClient>) -> Result<Response, ApiError> {
+    let info = client.get_node_info().await?;
+    if info.status == protocol::NodeStatus::Quarantined {
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(info)).into_response();
+        response.extensions_mut().insert(StructuredBody);
+        Ok(response)
+    } else {
+        Ok(Json(info).into_response())
+    }
 }
 
 #[derive(Serialize)]
@@ -602,6 +606,9 @@ async fn spend_multisig(
 
 async fn get_peers(State(client): State<RpcClient>) -> Result<Json<PeerList>, ApiError> {
     let info = client.get_node_info().await?;
+    if info.status == protocol::NodeStatus::Quarantined {
+        return Err(ApiError::Rpc(RpcError::NodeRequiresReindex));
+    }
     Ok(Json(PeerList { peers: info.peers }))
 }
 
@@ -611,17 +618,6 @@ async fn dial_peer(
 ) -> Result<StatusCode, ApiError> {
     client.dial(request.multiaddr).await?;
     Ok(StatusCode::ACCEPTED)
-}
-
-async fn get_health(State(client): State<RpcClient>) -> Result<Response, ApiError> {
-    let health = client.get_health().await?;
-    if health.needs_reindex {
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(health)).into_response();
-        response.extensions_mut().insert(StructuredBody);
-        Ok(response)
-    } else {
-        Ok(Json(health).into_response())
-    }
 }
 
 async fn get_version() -> Json<VersionInfo> {

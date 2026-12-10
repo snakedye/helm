@@ -10,6 +10,7 @@ use helm_db::{FileStore, RedbIndexer};
 use helm_net::{
     ApiConfig, Config, HelmNode, RpcClient, SyncHandle,
     mempool::{MempoolConfig, SimpleMempool, fee_rate_cmp},
+    protocol::NodeStatus,
 };
 use indexer::NodeStore;
 use rand::{TryRngCore, rngs::OsRng};
@@ -180,11 +181,12 @@ async fn mining_loop(
             debug!("Node is syncing; skipping mining iteration");
             continue;
         }
-        if let Ok(health) = rpc_client.get_health().await {
-            if health.needs_reindex {
-                debug!("Node requires reindex; skipping mining iteration");
-                continue;
-            }
+        let Ok(info) = rpc_client.get_node_info().await else {
+            continue;
+        };
+        if info.status == NodeStatus::Quarantined {
+            debug!("Node requires reindex; skipping mining iteration");
+            continue;
         }
         if let Ok(mut entries) = rpc_client.get_mempool().await {
             if lazy && entries.is_empty() {
@@ -202,63 +204,61 @@ async fn mining_loop(
                 .reverse()
                 .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
             });
-            if let Ok(info) = rpc_client.get_node_info().await {
-                if let Ok(block_summary) = rpc_client.get_block_by_hash(info.tip_hash).await {
-                    if let Ok(outputs) = rpc_client
-                        .get_outputs(Query::TransactionID(block_summary.lead_tx_hash))
-                        .await
-                    {
-                        // Select transactions and total their fees before mining, so
-                        // the miner output can claim the reward and the fees together.
-                        let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
-                        let mut selected = Vec::new();
-                        let mut fees = 0u64;
-                        for entry in entries {
-                            let tx_vsize = entry.transaction.vsize();
-                            if tx_vsize > remaining {
-                                break;
-                            }
-                            remaining -= tx_vsize;
-                            fees = fees.saturating_add(entry.fee);
-                            selected.push(entry.transaction);
+            if let Ok(block_summary) = rpc_client.get_block_by_hash(info.tip_hash).await {
+                if let Ok(outputs) = rpc_client
+                    .get_outputs(Query::TransactionID(block_summary.lead_tx_hash))
+                    .await
+                {
+                    // Select transactions and total their fees before mining, so
+                    // the miner output can claim the reward and the fees together.
+                    let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
+                    let mut selected = Vec::new();
+                    let mut fees = 0u64;
+                    for entry in entries {
+                        let tx_vsize = entry.transaction.vsize();
+                        if tx_vsize > remaining {
+                            break;
                         }
+                        remaining -= tx_vsize;
+                        fees = fees.saturating_add(entry.fee);
+                        selected.push(entry.transaction);
+                    }
 
-                        if lazy && selected.is_empty() {
-                            debug!("No mempool transactions fit; skipping mining iteration");
-                            continue;
-                        }
+                    if lazy && selected.is_empty() {
+                        debug!("No mempool transactions fit; skipping mining iteration");
+                        continue;
+                    }
 
-                        let transaction_hashes =
-                            selected.iter().map(Transaction::hash).collect::<Vec<_>>();
-                        let prev_block_hash = block_summary.hash;
-                        let lead_tx_hash = block_summary.lead_tx_hash;
-                        let lead_output = outputs[0].output;
-                        let start = OsRng.try_next_u64().unwrap() as usize;
+                    let transaction_hashes =
+                        selected.iter().map(Transaction::hash).collect::<Vec<_>>();
+                    let prev_block_hash = block_summary.hash;
+                    let lead_tx_hash = block_summary.lead_tx_hash;
+                    let lead_output = outputs[0].output;
+                    let start = OsRng.try_next_u64().unwrap() as usize;
 
-                        let result = tokio::task::spawn_blocking(move || {
-                            miner::build_mining_tx(
-                                &secret_key,
-                                &prev_block_hash,
-                                &lead_tx_hash,
-                                &lead_output,
-                                fees,
-                                Some(&mask),
-                                &transaction_hashes,
-                                start..start + BATCH_SIZE,
-                            )
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                    let result = tokio::task::spawn_blocking(move || {
+                        miner::build_mining_tx(
+                            &secret_key,
+                            &prev_block_hash,
+                            &lead_tx_hash,
+                            &lead_output,
+                            fees,
+                            Some(&mask),
+                            &transaction_hashes,
+                            start..start + BATCH_SIZE,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
 
-                        if let Some(mining_tx) = result {
-                            let mut block = Block::new(Version::ONE, prev_block_hash);
-                            block.transactions.push(mining_tx);
-                            block.transactions.extend(selected);
+                    if let Some(mining_tx) = result {
+                        let mut block = Block::new(Version::ONE, prev_block_hash);
+                        block.transactions.push(mining_tx);
+                        block.transactions.extend(selected);
 
-                            if let Err(err) = rpc_client.broadcast_block(block).await {
-                                error!(?err, "Failed to send block");
-                            }
+                        if let Err(err) = rpc_client.broadcast_block(block).await {
+                            error!(?err, "Failed to send block");
                         }
                     }
                 }

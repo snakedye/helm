@@ -293,23 +293,6 @@ pub struct MempoolStats {
     pub total_fees: u64,
 }
 
-/// Node health and chain tip.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(ToSchema))]
-pub struct HealthStatus {
-    pub status: String,
-    pub syncing: bool,
-    pub needs_reindex: bool,
-    pub tip_height: u32,
-    #[serde(
-        default,
-        serialize_with = "serialize_opt_hex",
-        deserialize_with = "deserialize_opt_hex"
-    )]
-    #[cfg_attr(feature = "schema", schema(value_type = Option<String>))]
-    pub tip_hash: Option<Hash>,
-}
-
 /// Balance and unspent-output counts for one address.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(ToSchema))]
@@ -353,13 +336,31 @@ pub struct AddOutcome {
     pub replaced: Vec<TransactionHash>,
 }
 
-/// An overview of the current state for the node.
+/// Operational status of the node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStatus {
+    /// The node is serving requests normally.
+    #[default]
+    Ok,
+    /// The node is quarantined pending a reindex.
+    Quarantined,
+}
+
+/// An overview of the current state and health of the node.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
 pub struct NodeInfo {
+    /// Operational status of the node.
+    pub status: NodeStatus,
+    /// Whether the node is currently syncing.
+    pub syncing: bool,
     #[serde(
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// The hash of the current tip block.
     pub tip_hash: Hash,
     /// The height of the current tip block.
@@ -370,6 +371,7 @@ pub struct NodeInfo {
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// The public key of the node.
     pub public_key: PublicKey,
     /// The list of connected peers.
@@ -378,6 +380,7 @@ pub struct NodeInfo {
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// The cummulative difficulty of the blockchain in the amount of bits used.
     pub cummulative_difficulty: [u8; 32],
 }
@@ -627,7 +630,7 @@ pub enum SyncResponse {
 /// RPC requests sent directly to a peer.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum RpcRequest {
-    /// Return basic network info (tip hash, height, available supply).
+    /// Return node state and health (tip, supply, peers, reindex flag).
     GetNetworkInfo,
 
     /// Return the number of confirmations for a given transaction hash.
@@ -636,9 +639,6 @@ pub enum RpcRequest {
     /// so a transaction in the tip block has one confirmation. The response is
     /// `0` only when the transaction is not in a known block.
     GetConfirmations { tx_hash: TransactionHash },
-
-    /// Return node health, the tip, and whether a reindex is required.
-    GetHealth,
 
     /// Return a transaction and its status.
     GetTransaction { tx_hash: TransactionHash },
@@ -707,15 +707,12 @@ pub enum RpcResponse {
     /// Success.
     Ok,
 
-    /// Detailed network information.
+    /// Detailed node state and health.
     NetworkInfo(NodeInfo),
 
     /// The number of confirmations for a given transaction hash, counting the
     /// containing block, or `0` when the transaction is not in a known block.
     Confirmations(u64),
-
-    /// Node health, the tip, and the reindex flag.
-    Health(HealthStatus),
 
     /// A transaction with its status.
     TransactionDetails(TransactionDetails),

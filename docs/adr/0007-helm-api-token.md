@@ -1,6 +1,6 @@
 # Static bearer token for the HTTP API
 
-The wallet API must not be exposed beyond the operator's host without authentication. When authentication lands, it will be a single static bearer token supplied through `HELM_API_TOKEN`: required at startup, at least 32 non-whitespace characters, compared in constant time, and sent as `Authorization: Bearer <token>`. The token is one credential for the whole node, with no rotation, scoping, or per-wallet identity. `GET /health`, `GET /version`, `GET /openapi.json`, and `OPTIONS` preflight stay public. This ADR records the design; the implementation is deferred and is not part of the Stage 1 wallet API.
+The wallet API must not be exposed beyond the operator's host without authentication. When authentication lands, it will be a single static bearer token supplied through `HELM_API_TOKEN`: required at startup, at least 32 non-whitespace characters, compared in constant time, and sent as `Authorization: Bearer <token>`. The token is one credential for the whole node, with no rotation, scoping, or per-wallet identity. `GET /info`, `GET /version`, `GET /openapi.json`, and `OPTIONS` preflight stay public. This ADR records the design; the implementation is deferred and is not part of the Stage 1 wallet API.
 
 ## Status
 

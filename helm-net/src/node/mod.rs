@@ -79,7 +79,7 @@ impl RpcClient {
         rx.await.map_err(|_| RpcError::ChannelClosed)?
     }
 
-    /// Return basic node info (tip hash, height, available supply).
+    /// Return node state and health (tip, supply, peers, reindex flag).
     pub async fn get_node_info(&self) -> Result<NodeInfo, RpcError> {
         match self.request(RpcRequest::GetNetworkInfo).await? {
             RpcResponse::NetworkInfo(info) => Ok(info),
@@ -188,14 +188,6 @@ impl RpcClient {
     ) -> Result<Transaction, RpcError> {
         match self.request(RpcRequest::SpendMultisig { request }).await? {
             RpcResponse::Transaction(tx) => Ok(tx),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
-        }
-    }
-
-    /// Return node health and the tip.
-    pub async fn get_health(&self) -> Result<HealthStatus, RpcError> {
-        match self.request(RpcRequest::GetHealth).await? {
-            RpcResponse::Health(health) => Ok(health),
             resp => Err(RpcError::UnexpectedResponse(resp)),
         }
     }
@@ -1699,27 +1691,11 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     where
         I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
     {
-        if self.needs_reindex && !matches!(&request, RpcRequest::GetHealth) {
+        if self.needs_reindex && !matches!(&request, RpcRequest::GetNetworkInfo) {
             return Err(RpcError::NodeRequiresReindex);
         }
 
         match request {
-            RpcRequest::GetHealth => {
-                debug!("rpc_get_health");
-                let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                let tip = idxer.get_last_block_metadata();
-                Ok(RpcResponse::Health(HealthStatus {
-                    status: if self.needs_reindex {
-                        "reindex_required".into()
-                    } else {
-                        "ok".into()
-                    },
-                    syncing: self.is_syncing(),
-                    needs_reindex: self.needs_reindex,
-                    tip_height: tip.as_ref().map_or(0, |meta| meta.height),
-                    tip_hash: tip.as_ref().map(|meta| meta.hash),
-                }))
-            }
             RpcRequest::GetBlockByHash { hash: block_hash } => {
                 debug!(
                     block_hash = %hex::encode(block_hash),
@@ -1764,22 +1740,26 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             RpcRequest::GetNetworkInfo => {
                 debug!("rpc_get_network_info");
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                let info = idxer
-                    .get_last_block_metadata()
-                    .map(|meta| NodeInfo {
-                        tip_hash: meta.hash,
-                        tip_height: meta.height as u64,
-                        public_key: self.config.public_key(),
-                        available_supply: meta.available_supply,
-                        peers: swarm
-                            .connected_peers()
-                            .map(|peer_id| peer_id.to_base58())
-                            .collect(),
-                        cummulative_difficulty: meta.cumulative_work.to_le_bytes(),
-                    })
-                    .unwrap_or_default();
-
-                Ok(RpcResponse::NetworkInfo(info))
+                let tip = idxer.get_last_block_metadata();
+                Ok(RpcResponse::NetworkInfo(NodeInfo {
+                    status: if self.needs_reindex {
+                        NodeStatus::Quarantined
+                    } else {
+                        NodeStatus::Ok
+                    },
+                    syncing: self.is_syncing(),
+                    tip_hash: tip.as_ref().map_or([0u8; 32], |meta| meta.hash),
+                    tip_height: tip.as_ref().map_or(0, |meta| meta.height as u64),
+                    available_supply: tip.as_ref().map_or(0, |meta| meta.available_supply),
+                    public_key: self.config.public_key(),
+                    peers: swarm
+                        .connected_peers()
+                        .map(|peer_id| peer_id.to_base58())
+                        .collect(),
+                    cummulative_difficulty: tip
+                        .as_ref()
+                        .map_or([0u8; 32], |meta| meta.cumulative_work.to_le_bytes()),
+                }))
             }
             RpcRequest::GetConfirmations { tx_hash } => {
                 debug!(

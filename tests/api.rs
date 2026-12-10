@@ -11,7 +11,7 @@
 use const_hex as hex;
 use helm_core::{Hash, Input, Output, SecretKey, Transaction, commitment, keypair, sighash};
 use helm_net::protocol::{
-    AddressSummary, DeriveAddressResponse, FeeEstimate, HealthStatus, SighashResponse,
+    AddressSummary, DeriveAddressResponse, FeeEstimate, NodeInfo, NodeStatus, SighashResponse,
     TransactionPlan, TransactionStatus,
 };
 use std::{
@@ -65,7 +65,7 @@ impl Node {
                 .expect("build HTTP client"),
         };
         node.wait_until("the HTTP API is up", Duration::from_secs(30), || {
-            node.http.get(format!("{}/health", node.url)).send().is_ok()
+            node.http.get(format!("{}/info", node.url)).send().is_ok()
         });
         node
     }
@@ -140,22 +140,32 @@ fn address(secret: &SecretKey) -> Hash {
 
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
-fn api_health_version_openapi_and_error_shape() {
+fn api_info_version_openapi_and_error_shape() {
     let node = Node::start("64", &[]);
 
-    let health: HealthStatus = node.get("/health").json().expect("health json");
-    assert_eq!(health.status, "ok");
-    assert!(!health.needs_reindex);
-    assert!(health.tip_hash.is_some());
+    let info: NodeInfo = node.get("/info").json().expect("info json");
+    assert_eq!(info.status, NodeStatus::Ok);
+    assert_ne!(info.tip_hash, [0u8; 32]);
+    assert_ne!(info.public_key, [0u8; 32]);
+
+    assert_eq!(node.get("/health").status(), reqwest::StatusCode::NOT_FOUND);
 
     let version: serde_json::Value = node.get("/version").json().expect("version json");
     assert_eq!(version["name"], "helm");
 
     let openapi: serde_json::Value = node.get("/openapi.json").json().expect("openapi json");
     assert!(openapi["paths"]["/transactions/plan"].is_object());
+    assert!(openapi["paths"]["/info"].is_object());
+    assert!(openapi["paths"]["/health"].is_null());
     assert!(openapi.get("components").is_some());
     assert!(openapi["components"].get("securitySchemes").is_none());
-    assert!(openapi["components"]["schemas"]["HealthStatus"].is_object());
+    let info_schema = &openapi["components"]["schemas"]["NodeInfo"];
+    assert!(info_schema["properties"]["status"].is_object());
+    assert!(info_schema["properties"]["needs_reindex"].is_null());
+    assert!(info_schema["properties"]["available_supply"].is_object());
+    let status_schema = &openapi["components"]["schemas"]["NodeStatus"];
+    assert_eq!(status_schema["enum"][0], "ok");
+    assert_eq!(status_schema["enum"][1], "quarantined");
 
     assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
     let unknown_block = "bb".repeat(32);
@@ -188,18 +198,18 @@ fn api_health_version_openapi_and_error_shape() {
 
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
-fn api_rate_limit_is_per_ip_and_exempts_health() {
+fn api_rate_limit_is_per_ip_and_exempts_info() {
     let node = Node::start("64", &[("HELM_API_RATE_LIMIT_PER_MIN", "2")]);
 
     for _ in 0..5 {
-        assert_eq!(node.get("/health").status(), reqwest::StatusCode::OK);
+        assert_eq!(node.get("/info").status(), reqwest::StatusCode::OK);
         assert_eq!(node.get("/version").status(), reqwest::StatusCode::OK);
     }
 
-    assert_eq!(node.get("/info").status(), reqwest::StatusCode::OK);
-    assert_eq!(node.get("/info").status(), reqwest::StatusCode::OK);
+    assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
+    assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
 
-    let limited = node.get("/info");
+    let limited = node.get("/blocks/latest");
     assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         limited

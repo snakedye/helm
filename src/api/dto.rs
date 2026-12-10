@@ -43,6 +43,6 @@ pub struct ApiErrorBody {
 }
 
 /// Marker inserted by handlers whose error status intentionally carries a
-/// structured success body (for example `GET /health` when quarantined).
+/// structured success body (for example `GET /info` when quarantined).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StructuredBody;

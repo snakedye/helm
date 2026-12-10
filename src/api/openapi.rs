@@ -27,7 +27,8 @@ fn components() -> Components {
         .schema_from::<ValidationResult>()
         .schema_from::<FeeEstimate>()
         .schema_from::<MempoolStats>()
-        .schema_from::<HealthStatus>()
+        .schema_from::<NodeStatus>()
+        .schema_from::<NodeInfo>()
         .schema_from::<AddressSummary>()
         .schema_from::<DialPeerRequest>()
         .schema_from::<AddOutcome>()
@@ -51,7 +52,7 @@ pub fn document() -> OpenApi {
         },
         "paths": {
             "/": { "get": { "summary": "Welcome message", "responses": {} } },
-            "/info": { "get": { "summary": "Legacy node info", "responses": {} } },
+            "/info": { "get": { "summary": "Node info and health", "responses": {} } },
             "/transactions/{hash}/confirmations": { "get": { "summary": "Transaction confirmations", "responses": {} } },
             "/transactions/{hash}/block": { "get": { "summary": "Containing block", "responses": {} } },
             "/transactions/{hash}/status": { "get": { "summary": "Transaction status", "responses": {} } },
@@ -73,7 +74,6 @@ pub fn document() -> OpenApi {
             "/blocks/{hash}": { "get": { "summary": "Block by hash", "responses": {} } },
             "/peers": { "get": { "summary": "Connected peers", "responses": {} } },
             "/peers/dial": { "post": { "summary": "Dial a peer", "responses": {} } },
-            "/health": { "get": { "summary": "Node health", "responses": {} } },
             "/version": { "get": { "summary": "Node version", "responses": {} } },
             "/openapi.json": { "get": { "summary": "This document", "responses": {} } },
             "/multisig/plan": { "post": { "summary": "Plan a multisig spend", "responses": {} } },

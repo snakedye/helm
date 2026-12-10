@@ -88,7 +88,7 @@ pub async fn rate_limit(
 ) -> Response {
     let path = req.uri().path();
     let exempt = req.method() == axum::http::Method::OPTIONS
-        || matches!(path, "/health" | "/version" | "/openapi.json");
+        || matches!(path, "/info" | "/version" | "/openapi.json");
     if exempt {
         return next.run(req).await;
     }

@@ -104,7 +104,7 @@ Stage 1 adds:
 - A mempool spend index with fee-rate conflict priority and mining selection by
   fee rate.
 - A shared block-acceptance path that quarantines the node instead of writing a
-  fork block. A quarantined node serves `/health`, `/version`, and
+  fork block. A quarantined node serves `/info`, `/version`, and
   `/openapi.json` and returns `503 node_requires_reindex` elsewhere. Recovery is
   deleting `HELM_INDEX_DB_PATH` and resyncing.
 - `GET /openapi.json` describes the HTTP surface.
