@@ -351,7 +351,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     }
                 }
 
-                // indexer / transaction related (placeholders or small integrations)
+                // Spent output introspection
                 Op::SelfAmt => {
                     let utxo = self
                         .indexer
@@ -470,9 +470,9 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     return self.exec(iter, stack.push(sighash.as_slice().into()));
                 }
 
-                // Crypto & hashing (placeholders)
+                // Crypto & hashing
                 Op::CheckSig => {
-                    // Pops pk, sig, and sighash (top is sig, next is pk, then sighash)
+                    // Pops pk, message, and sig (top is pk, next is the message, then sig)
                     let (pk_val, parent1) = Self::pop_stack(op, stack)?;
                     let pk = match pk_val {
                         StackValue::Bytes(pk) => pk,
@@ -671,10 +671,8 @@ impl<'a, I: Indexer> Vm<'a, I> {
                 }
 
                 // Flow control / verification
-                // `Op::Err` is a runtime-only opcode that unconditionally fails with a
-                // verify-style error. It should be indistinguishable from a verification
-                // failure to callers, so the returned ExecError uses `OP_VERIFY` as the
-                // error code while retaining a sensible op name and stack trace.
+                // `Op::Err` unconditionally fails. `OP_VERIFY` expands to a sequence
+                // ending in `OP_ERR`, so a failed verification reports code `OP_ERR`.
                 Op::Err => {
                     return Err(ExecError::new(op, &stack));
                 }

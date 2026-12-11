@@ -11,8 +11,8 @@ pub mod r#const {
     //! Raw opcode byte values.
 
     // Stack Manipulation
-    pub const OP_FALSE: u8 = 0x00; // Pushes an empty array (0) onto the stack.
-    pub const OP_TRUE: u8 = 0x01; // Pushes a 1 onto the stack.
+    pub const OP_FALSE: u8 = 0x00; // Pushes the byte 0 (decoded as `OP_PUSH_BYTE 0`).
+    pub const OP_TRUE: u8 = 0x01; // Pushes the byte 1 (decoded as `OP_PUSH_BYTE 1`).
     pub const OP_DUP: u8 = 0x02; // Duplicates the top item on the stack.
     pub const OP_DROP: u8 = 0x03; // Removes the top item from the stack.
     pub const OP_SWAP: u8 = 0x04; // Swaps the top two items on the stack.
@@ -24,21 +24,21 @@ pub mod r#const {
 
     // UTXO and Transaction Data
     pub const OP_SELF_AMT: u8 = 0x20; // Pushes the amount of the UTXO being spent.
-    pub const OP_SELF_DATA: u8 = 0x21; // Pushes the data hash of the UTXO being spent.
+    pub const OP_SELF_DATA: u8 = 0x21; // Pushes the 32-byte Output Data of the UTXO being spent.
     pub const OP_SELF_COMM: u8 = 0x22; // Pushes the commitment of the UTXO being spent.
-    pub const OP_OUT_AMT: u8 = 0x23; // Pops index, pushes the amount of Output[index].
-    pub const OP_OUT_DATA: u8 = 0x24; // Pops index, pushes the data hash of Output[index].
-    pub const OP_OUT_COMM: u8 = 0x25; // Pops index, pushes the commitment of Output[index].
-    pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction.
+    pub const OP_OUT_AMT: u8 = 0x23; // Pops a U8 index, pushes the amount of Output[index].
+    pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of Output[index].
+    pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of Output[index].
+    pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U8 (truncated past 255).
 
     // Sighash Operations
     pub const OP_SIGHASH_ALL: u8 = 0x30; // Pushes the sighash for all inputs and outputs onto the stack.
     pub const OP_SIGHASH_OUT: u8 = 0x31; // Pushes the sighash for only the outputs onto the stack.
 
     // Blockchain State
-    pub const OP_PUSH_SUPPLY: u8 = 0x40; // Push current total supply onto the stack.
+    pub const OP_PUSH_SUPPLY: u8 = 0x40; // Pushes the available supply recorded at the indexer's tip.
     pub const OP_SELF_SUPPLY: u8 = 0x43; // Push the supply of the UTXO being spent onto the stack.
-    pub const OP_PUSH_HEIGHT: u8 = 0x41; // Push current block height onto the stack.
+    pub const OP_PUSH_HEIGHT: u8 = 0x41; // Pushes the height of the indexer's tip, not of the block being validated.
     pub const OP_SELF_HEIGHT: u8 = 0x42; // Pushes the block height of the UTXO onto the stack.
 
     // Public Key and Signature
@@ -47,29 +47,29 @@ pub mod r#const {
     pub const OP_PUSH_WITNESS: u8 = 0x52; // Pushes the witness data onto the stack.
 
     // Cryptographic and Comparison Operations
-    pub const OP_CHECKSIG: u8 = 0x60; // Pops pk, sig. Checks Ed25519 signature against the transaction sighash.
-    pub const OP_CHECKMULTISIG: u8 = 0x89; // Pops n keys, m signatures, sighash; pushes 1 if they verify, 0 otherwise. Immediate operands: m, n.
+    pub const OP_CHECKSIG: u8 = 0x60; // Pops pk, message, sig (top first). Pushes 1 if sig is a valid Ed25519 signature by pk over message, 0 otherwise.
+    pub const OP_CHECKMULTISIG: u8 = 0x89; // Pops m signatures, n keys, sighash (top first); pushes 1 if H(keys) is the spent output's commitment and the signatures verify, 0 otherwise. Immediate operands: m, n.
     pub const OP_HASH_B2: u8 = 0x61; // Pops data, pushes Blake2s256 hash.
     pub const OP_EQUAL: u8 = 0x62; // Pops two items, pushes 1 if equal, 0 otherwise.
     pub const OP_GREATER: u8 = 0x63; // Pops a, b. Pushes 1 if b > a.
 
     // Data Manipulation
-    pub const OP_CAT: u8 = 0x70; // Concatenates the top two byte arrays on the stack.
-    pub const OP_ADD: u8 = 0x71; // Pops a, b. Pushes a + b.
-    pub const OP_SUB: u8 = 0x72; // Pops a, b. Pushes b − a.
-    pub const OP_SPLIT: u8 = 0x73; // Splits a slice into two at a given index (u8).
-    pub const OP_READ_U32: u8 = 0x74; // Reads a byte slice from the stack and casts it into a u32.
-    pub const OP_READ_BYTE: u8 = 0x75; // Reads a byte slice from the stack and casts it into a single byte.
-    pub const OP_READ_U64: u8 = 0x76; // Reads a byte slice from the stack and casts it into a u32.
+    pub const OP_CAT: u8 = 0x70; // Pops a (top), b. Pushes a || b, at most 1,024 bytes.
+    pub const OP_ADD: u8 = 0x71; // Pops a, b. Pushes a + b as a U64, wrapping on overflow.
+    pub const OP_SUB: u8 = 0x72; // Pops a, b. Pushes b − a as a U64, wrapping below zero.
+    pub const OP_SPLIT: u8 = 0x73; // Splits the top value at an immediate u8 index; pushes the left part, then the right. Fails if the index exceeds the length.
+    pub const OP_READ_U32: u8 = 0x74; // Pops a value, pushes its first 4 bytes as a big-endian u32. Fails if shorter.
+    pub const OP_READ_BYTE: u8 = 0x75; // Pops a value, pushes its first byte. Fails if empty.
+    pub const OP_READ_U64: u8 = 0x76; // Pops a value, pushes its first 8 bytes as a big-endian u64. Fails if shorter.
 
     // Control Flow
-    pub const OP_VERIFY: u8 = 0x80; // Pops top item. If 0 (False), the entire transaction is invalid.
-    pub const OP_RETURN: u8 = 0x81; // Immediately terminates the script.
-    pub const OP_IF: u8 = 0x82; // Executes subsequent code only if the top item is non-zero.
+    pub const OP_VERIFY: u8 = 0x80; // Macro: expands to [OP_FALSE, OP_EQUAL, OP_IF, OP_ERR, OP_ENDIF]. Fails only on U8(0); leaves a U8(0) on success.
+    pub const OP_RETURN: u8 = 0x81; // Ends the script successfully.
+    pub const OP_IF: u8 = 0x82; // On U8(0) or U32(0), skips to the next OP_ENDIF and keeps the value; otherwise pops it and continues. Fails on a Bytes value. Does not nest.
     pub const OP_ENDIF: u8 = 0x83; // Marks the end of an if block.
     pub const OP_CLONE: u8 = 0x84; // Expands the next decoded opcode into `count` copies.
-    pub const OP_VERIFYSIG: u8 = 0x85; // Macro: expands to [OP_PUSH_SIG, OP_SIGHASH_ALL, OP_PUSH_PK, OP_CHECKSIG, OP_VERIFY].
-    pub const OP_ERR: u8 = 0x86; // Throws a verify error.
+    pub const OP_VERIFYSIG: u8 = 0x85; // Macro: expands to [OP_PUSH_SIG, OP_SWAP, OP_PUSH_PK, OP_CHECKSIG, OP_VERIFY]; verifies the input's signature over the message already on the stack.
+    pub const OP_ERR: u8 = 0x86; // Fails the script.
 
     pub const OP_PRAGMA: u8 = 0x87; // Delineates the beginning of a macro body.
     pub const OP_ENDPRAGMA: u8 = 0x88; // Delineates the end of a macro body.
@@ -100,37 +100,39 @@ pub enum Op<'a> {
     /// Encoding: `[OP_PUSH_BYTE][u8 byte...]`.
     PushByte(u8),
     /// Pushes a byte array of length N onto the stack.
+    ///
+    /// Encoding: `[OP_PUSH_BYTES][N][N bytes...]`.
     PushBytes(&'a [u8]),
 
     // UTXO and Transaction Data
     /// Pushes the Amount of the UTXO being spent.
     SelfAmt,
-    /// Pushes the Data Hash of the UTXO being spent.
+    /// Pushes the 32-byte Output Data of the UTXO being spent.
     SelfData,
     /// Pushes the Commitment of the UTXO being spent.
     SelfComm,
-    /// Pops index, pushes Amount of Output[index].
+    /// Pops a `U8` index, pushes Amount of Output[index].
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutAmt,
-    /// Pops index, pushes Data Hash of Output[index].
+    /// Pops a `U8` index, pushes the 32-byte Output Data of Output[index].
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutData,
-    /// Pops index, pushes Commitment of Output[index].
+    /// Pops a `U8` index, pushes Commitment of Output[index].
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutComm,
-    /// Pushes the number of outputs in the transaction.
+    /// Pushes the number of outputs in the transaction as a `U8`, truncated past 255.
     OutCount,
-    /// Pushes the current total supply of the currency onto the stack.
+    /// Pushes the available supply recorded at the indexer's tip.
     Supply,
     /// Pushes the supply of the UTXO being spent onto the stack.
     SelfSupply,
-    /// Pushes the current block height onto the stack.
+    /// Pushes the height of the indexer's tip, not of the block being validated.
     Height,
     /// Pushes the height of the UTXO's block onto the stack.
     SelfHeight,
@@ -142,13 +144,17 @@ pub enum Op<'a> {
     PushSig,
 
     // Cryptographic and Comparison Operations
-    /// Pops pk, sig. Checks Ed25519 signature against the transaction sighash.
+    /// Pops `pk`, `message`, `sig` (top first). Pushes `1` if `sig` is a valid
+    /// Ed25519 signature by `pk` over `message`, `0` otherwise. The message is
+    /// any stack value, usually a sighash.
     CheckSig,
     /// Verifies `m` signatures against `n` public keys supplied on the stack.
     ///
     /// The stack, from bottom to top, is `sighash, pk_1..pk_n, sig_1..sig_m`.
     /// Keys must be strictly ascending and signatures must be ordered by the
-    /// key that produced them. On success pushes `1`, otherwise pushes `0`.
+    /// key that produced them. The hash of the key list must equal the
+    /// commitment of the output being spent. On success pushes `1`, otherwise
+    /// pushes `0`.
     ///
     /// Encoding: `[OP_CHECKMULTISIG][m][n]`.
     CheckMultisig(u8, u8),
@@ -160,31 +166,34 @@ pub enum Op<'a> {
     Greater,
 
     // Data Manipulation
-    /// Concatenates the top two byte arrays on the stack.
+    /// Pops `a` (top), `b`. Pushes `a || b`, at most 1,024 bytes.
     Cat,
-    /// Pops a, b. Pushes a + b.
+    /// Pops a, b. Pushes a + b as a `U64`, wrapping on overflow.
     Add,
-    /// Pops a, b. Pushes b − a.
+    /// Pops a, b. Pushes b − a as a `U64`, wrapping below zero.
     Sub,
-    /// Splits a slice into two at a given index (u8).
+    /// Splits the top value at an immediate `u8` index and pushes the left
+    /// part, then the right. Fails if the index exceeds the length.
     Split(u8),
-    /// Reads a byte slice from the stack and casts it into a u32.
+    /// Pops a value, pushes its first 8 bytes as a big-endian `u64`.
     ReadU64,
-    /// Reads a byte slice from the stack and casts it into a u32.
+    /// Pops a value, pushes its first 4 bytes as a big-endian `u32`.
     ReadU32,
-    /// Reads a byte slice from the stack and casts it into a single byte.
+    /// Pops a value, pushes its first byte.
     ReadByte,
 
     // Control Flow
-    /// Pops top item. If 0 (False), the entire transaction is invalid.
-    // Verify,
-    /// Immediately terminates the script.
+    // `OP_VERIFY` is a scanner macro, not an `Op`.
+    /// Ends the script successfully.
     Return,
-    /// Executes subsequent code only if the top item is non-zero.
+    /// On `U8(0)` or `U32(0)`, skips to the next `EndIf` and leaves the value on
+    /// the stack. Otherwise pops the value and continues. Fails on a `Bytes`
+    /// value.
+    /// Blocks do not nest and there is no else branch.
     If,
     /// Mark the end of an if block.
     EndIf,
-    /// Throws a verify error.
+    /// Fails the script.
     Err,
 
     // Sighash Operations
@@ -227,7 +236,7 @@ impl core::convert::TryFrom<u8> for Op<'_> {
             OP_SWAP => Ok(Op::Swap),
             OP_PUSH_U32 => Ok(Op::PushU32(0)), // placeholder; Scanner must read 4 bytes after opcode
             OP_PUSH_BYTE => Ok(Op::PushByte(0)), // placeholder; Scanner must read 1 byte after opcode
-            OP_PUSH_BYTES => Ok(Op::PushBytes(&[])), // placeholder; Scanner must read 1 byte after opcode
+            OP_PUSH_BYTES => Ok(Op::PushBytes(&[])), // placeholder; Scanner must read a length byte, then that many bytes
 
             OP_SELF_AMT => Ok(Op::SelfAmt),
             OP_SELF_DATA => Ok(Op::SelfData),

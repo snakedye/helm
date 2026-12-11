@@ -2,7 +2,7 @@
 
 `Scanner` is an iterator over a byte slice (`&[u8]`) that yields fully-decoded
 `Op` instances from `op.rs`. It consumes any payload bytes that follow opcodes
-that require them (e.g. `OP_PUSH_1`, `OP_PUSH_U32`).
+that require them (e.g. `OP_PUSH_BYTE`, `OP_PUSH_U32`).
 */
 
 use crate::vm::{
@@ -225,7 +225,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_opcode_returns_error() {
+    fn unknown_opcode_ends_scan() {
+        // An unknown byte ends the script rather than failing it.
         let bytes = [0x99u8];
         let mut s = Scanner::new(&bytes);
         match s.next() {
