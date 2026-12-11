@@ -1317,7 +1317,7 @@ mod tests {
             sighash(&[self.utxo_id], &self.outputs)
         }
 
-        fn witness(&self, signers: &[(u8, &SigningKey)]) -> Vec<u8> {
+        fn witness(&self, signers: &[(u8, &SigningKey)]) -> (Signature, Vec<u8>) {
             let digest = self.digest();
             let signatures: Vec<(u8, Signature)> = signers
                 .iter()
@@ -1327,12 +1327,14 @@ mod tests {
         }
 
         fn spend(&self, signers: &[(u8, &SigningKey)]) -> Transaction {
-            let input = Input::builder()
+            let (first_signature, witness) = self.witness(signers);
+            let mut input = Input::builder()
                 .with_output_id(self.utxo_id)
                 .with_public_key(self.policy.keys()[0])
-                .with_witness(self.witness(signers))
+                .with_witness(witness)
                 .build()
                 .unwrap();
+            input.set_signature(first_signature);
             Transaction::new(vec![input], self.outputs.clone())
         }
 
@@ -1343,7 +1345,9 @@ mod tests {
                 .with_witness(witness)
                 .build()
                 .unwrap();
-            input.signature = [0u8; 64];
+            // The malformed witness is the subject of the test, so keep the
+            // Input's own signature valid.
+            input.set_signature(self.keys[0].sign(&self.digest()).to_bytes());
             let tx = Transaction::new(vec![input], self.outputs.clone());
             ms_assert_rejected(tx.verify(&self.indexer));
         }
@@ -1403,15 +1407,18 @@ mod tests {
     }
 
     #[test]
-    fn test_multisig_unused_input_signature_is_ignored() {
+    fn test_multisig_input_signature_is_used() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let mut tx = fixture.spend(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]);
 
-        assert_eq!(tx.inputs[0].signature, [0u8; 64]);
+        assert_eq!(
+            tx.inputs[0].signature,
+            fixture.keys[0].sign(&fixture.digest()).to_bytes()
+        );
         assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
 
         tx.inputs[0].signature = [0xAB; 64];
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        ms_assert_rejected(tx.verify(&fixture.indexer));
     }
 
     #[test]
@@ -1504,7 +1511,7 @@ mod tests {
     #[test]
     fn test_multisig_truncated_witness_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut witness = fixture.witness(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]);
+        let mut witness = fixture.witness(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]).1;
         witness.pop();
 
         fixture.reject(witness);
@@ -1513,7 +1520,7 @@ mod tests {
     #[test]
     fn test_multisig_trailing_witness_bytes_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut witness = fixture.witness(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]);
+        let mut witness = fixture.witness(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]).1;
         witness.push(0);
 
         fixture.reject(witness);

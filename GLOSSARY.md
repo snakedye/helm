@@ -96,7 +96,7 @@ The Ed25519 key revealed by an **Input** to satisfy a **Spending Condition**, an
 _Avoid_: account key
 
 **Witness**:
-Extra input data required by a **Spending Condition**, beyond the **Signature**. A witness-script **Output** commits to it, and a **Multisig Policy** spend uses it to carry the complete key list followed by the **Signatures** that the policy script pushes as operands.
+Extra input data required by a **Spending Condition**, beyond the **Signature**. A witness-script **Output** commits to it, and a **Multisig Policy** spend uses it to carry every key but the first, followed by every **Signature** but the first; the first key and **Signature** travel in the **Input**'s own fields.
 _Avoid_: signature, proof
 
 **Multisig Policy**:
