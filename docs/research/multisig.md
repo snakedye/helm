@@ -8,7 +8,7 @@ Two encodings beat today's. A FROST(Ed25519) group key in a **Single-Key Output*
 |---|---|---|---|---|
 | Multi-input co-signing | No shared policy | 81 per participant | None | Works today; no shared custody |
 | `MultisigPolicy`, current layout | Yes, version 2 | `81 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented |
-| **`MultisigPolicy`, input-field layout** | Yes, version 2 | `33 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Proposed; wallet-only change |
+| **`MultisigPolicy`, input-field layout** | Yes, version 2 | `33 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented; wallet-only change |
 | **FROST(Ed25519) group key, version 1** | No | 81 | None | Works today with the `frost-ed25519` crate |
 | Hand-written 2-of-2, version 2 | Yes | 129 | None, not even `OP_CHECKMULTISIG` | Works today; fixed 2-of-2 only |
 | Merkle tree of keys or key subsets | Yes | Larger for most policies | New opcode or larger script field | Rejected |
@@ -203,7 +203,7 @@ Whole transaction, 2-of-3, one policy input, a payment **Output**, and a change 
 - Should version 2 have a consensus witness bound? Today the 1,024-byte limit exists only in `MultisigPolicy::new`, which is a protocol question outside this note's scope.
 - The **Address** of a policy hashes only the keys, so a 1-of-3 and a 2-of-3 over the same keys share one **Address**. A payer who holds only the **Address** cannot build the version 2 **Output** and may create an unspendable version 1 output with `Output::to_address` (`helm-core/src/multisig.rs:937-950`). Should the commitment, or the way a policy is shared, include the threshold and the script form?
 - Is the cofactorless `verify` in `OP_CHECKSIG` and `OP_CHECKMULTISIG` the intended consensus rule? It matches every honest FROST signature, but RFC 9591 §6.1 specifies the cofactored check, and any second implementation of the HELM VM must reproduce dalek's exact behaviour.
-- ADR 0010 should be revised if the input-field layout is adopted. Its multisig motivation goes away, and its claim that postcard writes fixed arrays raw does not hold for fields serialised through `serialize_to_hex`.
+- ADR 0010 should be revised now that the input-field layout is adopted. Its multisig motivation goes away, and its claim that postcard writes fixed arrays raw does not hold for fields serialised through `serialize_to_hex`.
 
 ## Probe
 

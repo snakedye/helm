@@ -16,14 +16,6 @@ created with the earlier ADR 0006 script are not recognised.
 transaction workflow. They operate on an [`Indexer`] and domain values, leaving
 wire request and response types to the API layer.
 
-# Consensus activation
-
-`OP_CHECKMULTISIG` is a consensus change. Nodes that predate the opcode treat
-its byte as the end of the script and accept the spend without verifying it. Do
-not use this policy on a live network until a coordinated activation makes every
-validating node enforce the opcode; otherwise an old node can accept a spend
-that upgraded nodes reject.
-
 # Caller obligations
 
 The key list is not recoverable from the 32-byte commitment. Callers must keep
@@ -871,9 +863,7 @@ mod tests {
     #[test]
     fn witness_excludes_first_key_and_signature_and_sorts_the_rest() {
         let policy = MultisigPolicy::new(2, vec![key(3), key(1), key(2)]).unwrap();
-        let (first_signature, witness) = policy
-            .witness(&[(3, sig(3)), (1, sig(1))])
-            .unwrap();
+        let (first_signature, witness) = policy.witness(&[(3, sig(3)), (1, sig(1))]).unwrap();
 
         assert_eq!(first_signature, sig(1));
 
@@ -1247,6 +1237,7 @@ mod tests {
         assert_eq!(transaction.verify(&indexer), Ok(()));
 
         // 33 + (32 + 64 + 128)/2 for the input, plus two 73-vsize outputs.
+        // The ADR 0006 layout of the same spend is 339 vsize: 48 more.
         assert_eq!(transaction.vsize(), 145 + 73 + 73);
 
         let mut tampered = transaction.clone();
