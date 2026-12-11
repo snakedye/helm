@@ -1,155 +1,238 @@
 # Multisig on the HELM protocol
 
-HELM supports multi-signature transactions in three forms. This note was written on 2026-11-28, before issue #47 added `OP_CHECKMULTISIG`. It was brought up to date with the code on 2026-12-11. The sections before the deployment note describe the protocol as it stood before #47, with current line references.
+HELM already enforces general m-of-n on-chain. Issue #47 added `OP_CHECKMULTISIG` and `MultisigPolicy`, and every node that runs the current code enforces them. This note looks for a smaller encoding that the current verifier already accepts: no new **Opcode**, no consensus rule change, and no change to the **Output** or **Input** formats.
 
-| Requirement | Supported today | Mechanism |
-|---|---|---|
-| One transaction carrying several signatures | Yes | Up to 256 inputs, one signature each, all signing one sighash |
-| m-of-n control of one output | Yes, off-chain | FROST threshold signature presented as one Ed25519 signature |
-| m-of-n enforced by one output on-chain | Yes, version 2 only | `OP_CHECKMULTISIG` through `MultisigPolicy` (issue #47), pending activation. Before #47, only small fixed policies such as the 2-of-2 script below |
-| m-of-n in a version 3 witness | No | `OP_CHECKMULTISIG` compares the key-list hash with the spent output's commitment, and a version 3 commitment is never a key-list hash |
+Two encodings beat today's. A FROST(Ed25519) group key in a **Single-Key Output** is the smallest by far: 81 vsize per **Input** for any m-of-n. For an on-chain **Multisig Policy**, an *input-field layout* moves key 1 and the first **Signature** out of the **Witness** and into the **Input**'s own **Public Key** and **Signature** fields. Today those fields carry 96 unused bytes. The change saves 48 vsize on every policy **Input** and changes only wallet code. It also pins `Input.public_key`, which closes the **Transaction Hash** malleability that `docs/research/payment-channels.md` lists as gap 6. Every other idea evaluated here either needs a protocol change or makes spends larger.
 
-## The verification model gives one signature per input
+| Approach | Policy visible on-chain | Bytes per policy input (vsize) | Consensus change | Status |
+|---|---|---|---|---|
+| Multi-input co-signing | No shared policy | 81 per participant | None | Works today; no shared custody |
+| `MultisigPolicy`, current layout | Yes, version 2 | `81 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented |
+| **`MultisigPolicy`, input-field layout** | Yes, version 2 | `33 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented; wallet-only change |
+| **FROST(Ed25519) group key, version 1** | No | 81 | None | Works today with the `frost-ed25519` crate |
+| Hand-written 2-of-2, version 2 | Yes | 129 | None, not even `OP_CHECKMULTISIG` | Works today; fixed 2-of-2 only |
+| Merkle tree of keys or key subsets | Yes | Larger for most policies | New opcode or larger script field | Rejected |
+| Only the m signing keys plus a bitmap | Yes | `33 + 16m + 32m` if it existed | New opcode or a new commitment rule | Rejected |
 
-An `Input` has exactly one 32-byte public key, one 64-byte signature, and an arbitrary witness byte vector (`helm-core/src/transaction.rs:116-139`). `Transaction::verify` walks the inputs, looks up each referenced UTXO, and runs a script chosen by the UTXO version (`helm-core/src/transaction.rs:543-616`). Version 1 runs the fixed P2PKH script, version 2 runs the 32-byte script stored in the output data, and version 3 runs the P2WSH script followed by the witness itself as a script.
+Every script in this note was run against `Transaction::verify` in a scratch copy of `helm-core` on 2026-12-11 (see [Probe](#probe)).
 
-The VM has `OP_PUSH_PK` and `OP_PUSH_SIG`, which read the current input's single key and signature, and `OP_CHECKSIG`, which verifies a stack-supplied pair (`helm-core/src/vm/mod.rs:446-503`). Before issue #47 there was no `OP_CHECKMULTISIG`, `OP_CHECKSIGADD`, or opcode that reads another input's signature (`helm-core/src/vm/op.rs:10-76`). A script can read its own witness with `OP_PUSH_WITNESS`, so extra signature material can be carried in the witness.
+## State analysed
 
-The sighash covers every input outpoint and every output, but not the witness, the public key, or the signature (`helm-core/src/transaction.rs:632-656`). This lets every signer sign the same digest independently once the input set and output set are fixed. The transaction hash includes the witness and public keys but excludes signatures (`helm-core/src/transaction.rs:510-528`).
+The analysis uses `main` at `c591465`. `OP_CHECKMULTISIG` and `MultisigPolicy` landed with issue #47 and shipped in release 0.2.1 (commits `df93b3f`, `de96de4`). The code has no activation height or version gate for the opcode. The opcode's byte value is `0x89` (`helm-core/src/vm/op.rs:51`), and the scanner decodes its two immediates (`helm-core/src/vm/scanner.rs:105-113`). A node older than #47 still treats `0x89` as the end of the script and accepts the spend without checking it (`helm-core/src/vm/scanner.rs:133`). The module documentation therefore warns against using the policy on a network until every validating node enforces the opcode (`helm-core/src/multisig.rs:13-19`). This note treats `OP_CHECKMULTISIG` as part of the current engine and carries that warning forward.
 
-## Multi-input transactions already carry several signatures
+[ADR 0009](../adr/0009-unbind-witness-output-data-from-the-address.md) is accepted but not implemented: `Output::new_v3` still hashes the **Output Data** into the **Address** (`helm-core/src/transaction.rs:430`). ADR 0010, "Keep Output and Input fields fixed-width; make only the Input Signature optional", exists only on the unmerged branch `adr/nullable-fields-tx` (commit `a66b2a9`), with status *proposed*.
 
-A transaction can spend up to 256 distinct UTXOs, each with its own key and signature (`helm-core/src/transaction.rs:34`, `helm-core/src/transaction.rs:553-558`). Every input signs the same `sighash(inputs, outputs)`. The result is one atomic transaction that fails unless every input verifies. The wallet code already builds this shape when it signs every selected UTXO with one key (`helm-cli/src/main.rs:253-265`).
+## How the current code spends a Multisig Policy
 
-For a group, each participant supplies one UTXO locked to their own key and signs the shared sighash. No participant can change the outputs after signing without invalidating every signature. The indexer rejects a block that spends the same UTXO twice (`helm-db/src/indexer.rs:277-292`), so the inputs must be distinct.
+### Outputs
 
-Co-signing does not create shared custody. Each participant can still spend their own UTXO in a different transaction. A transaction that spends all N UTXOs is atomic, but consensus does not require the N UTXOs to be spent together. It therefore does not produce an m-of-n policy over a single balance.
+A **Multisig Policy** output is a version 2 **Script Output**. Its **Output Data** is a script of at most 32 bytes, zero-padded, and its **Output Commitment** is `Blake2s256(pk_1 || … || pk_n)` over the sorted key list (`helm-core/src/multisig.rs:291-293`, `345-368`). The **Threshold** is not in the commitment; it is an immediate in the script. An **Output** costs 73 vsize however long its script is: version 1 byte, amount 8 bytes, data 32 bytes, commitment 32 bytes (`helm-core/src/transaction.rs:313-318`). **Script** length therefore has no effect on transaction size. The policy output is already as small as an **Output** can be.
 
-## Threshold signatures give true m-of-n with the current protocol
+### Script and witness
 
-A group can hold one ordinary Ed25519 public key and split the corresponding secret into shares. FROST(Ed25519, SHA-512) is the standardized threshold scheme for this curve (`RFC 9591`, section 6.1). A threshold of participants cooperates to produce one 64-byte signature. RFC 9591 states that the Ed25519 ciphersuite produces signatures that an RFC 8032 compliant verifier accepts, so the existing `ed25519_dalek::Verifier::verify` call in the VM accepts the result (`helm-core/src/vm/mod.rs:501`). A probe with `frost-ed25519` 3.0.0 and `ed25519-dalek` 3.0.0-pre.3 produced a 2-of-3 signature that both `verify` and `verify_strict` accepted on 2026-11-28.
+The script is `OP_SIGHASH_ALL, OP_PUSH_WITNESS`, then `n` splits at 32 bytes, then `m − 1` splits at 64 bytes, then `OP_CHECKMULTISIG m n, OP_VERIFY`. Two or more repeated splits are compressed with `OP_CLONE` (`helm-core/src/multisig.rs:345-360`, `606-620`). The longest form is 14 bytes. The **Witness** is the complete key list followed by `m` signatures in ascending **Key Index** order, with no index bytes. Its length is `32n + 64m` (`helm-core/src/multisig.rs:310-343`, `622-630`).
 
-Operationally, the group creates a FROST key package and a group verifying key, then creates a normal version 1 output with `Output::new_v1(amount, &group_pk, &data)` (`helm-core/src/transaction.rs:355-363`). To spend, t participants run the two FROST signing rounds over the transaction sighash and the coordinator aggregates one signature. The input carries the group public key and that one signature, so no new output version, opcode, or consensus rule is involved. The `frost-ed25519` crate provides trusted-dealer and DKG key generation, signing rounds, and aggregation.
+`OP_CHECKMULTISIG` pops `m` 64-byte signatures, `n` 32-byte keys, and a 32-byte sighash. It requires strictly ascending keys and compares their hash with the spent **Output**'s **Address**. It then walks the keys in order, so each **Signature** consumes a distinct key, and pushes the boolean result (`helm-core/src/vm/mod.rs:504-595`). The design is recorded in ADR 0003 and ADR 0006.
 
-```rust
-let (shares, pubkey_package) =
-    frost::keys::generate_with_dealer(n, t, IdentifierList::Default, &mut rng)?;
-let group_pk: [u8; 32] = pubkey_package.verifying_key().serialize()?.try_into().unwrap();
-let output = Output::new_v1(amount, &group_pk, &data);
+### Inputs
 
-// The signers run round 1 and round 2 over the same sighash; the coordinator aggregates.
-let group_sig: [u8; 64] =
-    frost::aggregate(&signing_package, &signature_shares, &pubkey_package)?
-        .serialize()?
-        .try_into()
-        .unwrap();
-let mut input = Input::builder()
-    .with_output_id(utxo_id)
-    .with_public_key(group_pk)
-    .build()
-    .unwrap();
-input.set_signature(group_sig);
+An **Input** has fixed fields: an **Output ID** (32-byte hash, 1-byte index), a 32-byte **Public Key**, and a 64-byte **Signature**. The **Witness** is the only variable-length field (`helm-core/src/transaction.rs:116-139`). Its vsize is `33 + (32 + 64 + witness)/2`, because the key, the signature, and the witness are prunable and count at half weight (`helm-core/src/transaction.rs:220-226`, `271-275`). A **Block** is limited to 1,000,000 vsize (`helm-core/src/block.rs:52`, `157-162`, `299-303`), so vsize is the cost that matters for consensus and fees.
+
+The policy script never reads `Input.public_key` or `Input.signature`. `build_spend_inputs` fills the key with the policy's first key only because `InputBuilder::build` rejects an all-zero key, and it leaves the signature at 64 zero bytes (`helm-core/src/multisig.rs:584-604`, `helm-core/src/transaction.rs:149-156`, `193-199`). Every policy **Input** therefore carries 96 dead bytes, 48 of them counted in vsize. A 2-of-3 spend costs `33 + (96 + 224)/2 = 193` vsize per policy **Input**.
+
+### Input selection
+
+`prepare` takes every **UTXO** of the policy, up to 255, unless the caller pins specific inputs. `create_from_outputs` does the same with the funder's **Single-Key Outputs** (`helm-core/src/multisig.rs:398-402`, `426-428`, `487-512`). Every spend therefore sweeps the policy, and every policy **Input** carries its own full witness. The VM can only read the **Input** it is checking (`helm-core/src/vm/mod.rs:256-258`), so one input cannot reuse another's signatures. Change goes back to the policy as one 73-vsize **Output** (`helm-core/src/multisig.rs:553-565`).
+
+### Witness bound
+
+`MultisigPolicy::new` rejects a policy whose witness would exceed `MAX_WITNESS_SIZE`, 1,024 bytes (`helm-core/src/multisig.rs:263-270`, `helm-core/src/transaction.rs:31`). Consensus enforces that bound only for version 3 (`helm-core/src/transaction.rs:590-594`). A version 2 witness is unbounded except by the **Block** size and the one-byte `n` operand. The probe `version_2_witness_above_1024_bytes_is_accepted_by_consensus` spends a 1-of-31 output with a 1,056-byte witness, which `MultisigPolicy::new` refuses to build. The 1,024-byte limit on version 2 is a wallet rule. The "protocol bound" wording in `MultisigPolicy::new`'s documentation and the "1,024-byte witness" row of ADR 0003 overstate it.
+
+### Wire size
+
+The vsize figures above count raw bytes. On disk and in gossip, blocks are postcard-encoded (`helm-db/src/fs.rs:82`, `128`; `helm-db/src/indexer.rs:52`; `helm-net/src/node/mod.rs:1160`, `1225`). Every fixed field and the witness are serialised through `serialize_to_hex`, which writes a hex string (`helm-core/src/lib.rs:132-137`). Each byte therefore costs two bytes on the wire, plus a length prefix. The probe measured 262 bytes for an **Input** with an empty witness and 132 bytes for an **Output**. A saving of one witness byte saves two wire bytes. ADR 0010 states that postcard writes `[u8; N]` as N raw bytes; that is not true for these fields.
+
+## Direction 1: use the Input's own fields (input-field layout)
+
+The script can push `Input.public_key` with `OP_PUSH_PK` and `Input.signature` with `OP_PUSH_SIG` (`helm-core/src/vm/mod.rs:446-457`). Both fields are already paid for. If they carry key 1 and the first signature, the witness shrinks by 96 bytes, and the operand order `OP_CHECKMULTISIG` expects is still easy to build:
+
+- **`Input.public_key` = key 1**, the smallest key in the sorted list. The current builder already sets this value (`helm-core/src/multisig.rs:591`).
+- **`Input.signature` = the signature with the lowest Key Index** among the signers, whichever key that is. Signatures are ordered by **Key Index**, so the bottom signature slot always belongs to the lowest-indexed signer.
+- **Witness** = keys 2..n, then signatures 2..m. Its length is `32(n − 1) + 64(m − 1)`.
+
+For 2-of-3 the script is 13 bytes (`30 50 52 84 02 73 20 51 04 89 02 03 80`):
+
+```text
+OP_SIGHASH_ALL                 ; h
+OP_PUSH_PK                     ; h pk1
+OP_PUSH_WITNESS                ; h pk1 W
+OP_CLONE 2 OP_SPLIT 32         ; h pk1 pk2 pk3 rest      rest = sig_b
+OP_PUSH_SIG OP_SWAP            ; h pk1 pk2 pk3 sig_a sig_b
+OP_CHECKMULTISIG 2 3 OP_VERIFY
 ```
 
-The trade-offs are operational. Signing needs a coordinator and two communication rounds, nonces must never be reused, and key shares must be stored and backed up separately. The threshold policy is invisible on-chain, which is good for privacy and bad for auditability. The group key is a normal key to everyone else, so losing t shares loses the funds.
+The general form:
 
-## A 2-of-2 policy fits in one version 2 output
+| Policy | Script |
+|---|---|
+| `m ≥ 2` | `OP_SIGHASH_ALL, OP_PUSH_PK, OP_PUSH_WITNESS`, `n − 1` splits at 32, `OP_PUSH_SIG, OP_SWAP`, `m − 2` splits at 64, `OP_CHECKMULTISIG m n, OP_VERIFY` |
+| `m = 1, n ≥ 2` | `OP_SIGHASH_ALL, OP_PUSH_PK, OP_PUSH_WITNESS`, `n − 2` splits at 32, `OP_PUSH_SIG, OP_CHECKMULTISIG 1 n, OP_VERIFY` |
 
-Version 2 stores a 32-byte script in `Output.data` and an arbitrary 32-byte commitment in `Output.commitment` (`helm-core/src/transaction.rs:391-399`). The verifier runs `Output.data` as code (`helm-core/src/transaction.rs:586-589`). The commitment is not checked by the protocol for version 2; the script must check it if it is meant to lock the output. This leaves room for a small script that commits to two keys and requires two signatures.
+Splits are encoded as they are today: none, one `OP_SPLIT k`, or `OP_CLONE c OP_SPLIT k`. The longest script is 17 bytes, so every policy fits the 32-byte field. A 1-of-1 policy needs no witness, but it should be a **Single-Key Output** anyway.
 
-The macro-compressed 21-byte script, padded with 11 `OP_FALSE` bytes, is the default form. It was tested against the current code in a scratch copy of `helm-core` on 2026-11-28. The probe test `probe_v2_two_of_two` accepted a valid 2-of-2 spend and rejected an invalid second signature and a wrong commitment.
+### Cost
 
-```rust
-// data: 21 bytes of code, then 11 OP_FALSE padding bytes.
-const SCRIPT: [u8; 32] = [
-    0x50,             // OP_PUSH_PK
-    0x52,             // OP_PUSH_WITNESS
-    0x73, 0x40,       // OP_SPLIT 64
-    0x04,             // OP_SWAP
-    0x03,             // OP_DROP
-    0x04,             // OP_SWAP
-    0x70,             // OP_CAT
-    0x61,             // OP_HASH_B2
-    0x22,             // OP_SELF_COMM
-    0x62,             // OP_EQUAL
-    0x80,             // OP_VERIFY
-    0x30,             // OP_SIGHASH_ALL
-    0x85,             // OP_VERIFYSIG
-    0x52,             // OP_PUSH_WITNESS
-    0x73, 0x40,       // OP_SPLIT 64
-    0x30,             // OP_SIGHASH_ALL
-    0x04,             // OP_SWAP
-    0x60,             // OP_CHECKSIG
-    0x80,             // OP_VERIFY
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+Per policy **Input**, vsize drops from `81 + 16n + 32m` to `33 + 16n + 32m`, which is 48 vsize for every shape. Raw witness bytes drop by 96, and wire bytes by 192. The probe `compact_accepts_every_signer_subset` confirmed the 48-vsize difference for 12 shapes from 1-of-1 to 7-of-10 against `MultisigPolicy`'s own spends. For 2-of-3 the policy input falls from 193 to 145 vsize, 25% smaller. A 2-of-3 transaction with one policy **Input**, a payment, and change falls from 339 to 291 vsize. With three policy inputs and one **Output**, the probe measured 652 vsize for the current layout and 508 for the input-field layout.
+
+The same 1,024-byte wallet bound admits policies 96 bytes larger, for example 1-of-33 instead of 1-of-30, and 11-of-12 instead of 10-of-10.
+
+### Security
+
+- **Same checks, same keys.** `OP_CHECKMULTISIG` still hashes the full key list against the **Address** and checks each **Signature** against its own key (`helm-core/src/vm/mod.rs:556-592`). The probe `compact_rejects_bad_spends` rejects all of the following: an input key other than key 1, a zero input signature, signatures out of key order, one signer used twice, a truncated or padded witness, a single signature, and a signature by a key outside the policy.
+- **Closes payment-channels gap 6.** Today `Input.public_key` is hashed into the **Transaction Hash** but never checked, so a relayer can change it and the hash of a policy spend (`helm-core/src/transaction.rs:517`, `docs/research/payment-channels.md:311`). Under the input-field layout the key list must hash to the **Address**, so any other key fails. The probe `current_layout_input_key_is_malleable_compact_is_not` shows both behaviours. `Input.signature` stays outside the **Transaction Hash** (`helm-core/src/transaction.rs:510-528`), as it is for every **Output Version**.
+- **Accountability is unchanged.** Every key and every signature is still on-chain, so anyone can check which keys signed.
+- **Activation is unchanged.** The script still contains `OP_CHECKMULTISIG`, so a pre-#47 node stops at `0x89` and accepts the spend without checking it.
+
+### What changes
+
+This is wallet code only: `MultisigPolicy::script`, `witness`, `witness_size`, and `build_spend_inputs` in `helm-core/src/multisig.rs`, plus the CLI and API types that carry a signature list. The **Address** is unchanged, because it hashes only the keys. The **Output Data** is different, though, and `policy_utxos` matches outputs on their data (`helm-core/src/multisig.rs:520-530`). Outputs carrying the ADR 0006 script are no longer selected, so they must be spent before upgrading.
+
+This direction contradicts ADR 0006's statement that `Input.public_key` and `Input.signature` are not read by a multisig spend. It is worth reopening, because the reason ADR 0006 rejected reading those fields was that the opcode read them *implicitly*. Here the script pushes them explicitly with `OP_PUSH_PK` and `OP_PUSH_SIG`, which keeps ADR 0006's principle that the script owns the operand order. It also removes the multisig motivation in ADR 0010, which assumes a policy spend carries 64 unused signature bytes. `GLOSSARY.md`'s **Witness** and **Key Index** entries describe the current layout and would need updating.
+
+## Direction 2: a threshold key (FROST)
+
+A group can hold one Ed25519 key and split its secret into shares. FROST(Ed25519, SHA-512) is the standardised threshold scheme for this curve, and it is meant to produce Ed25519-compliant signatures (RFC 9591, §6.1). Signing takes two rounds and a Coordinator who aggregates the shares (RFC 9591, §5). The output is a normal **Single-Key Output**, `Output::new_v1(amount, &group_pk, &data)` (`helm-core/src/transaction.rs:355-363`). The spending **Input** carries the group key and one 64-byte signature, and `p2pkh()` verifies it like any other signature (`helm-core/src/vm/mod.rs:23-39`, `474-503`).
+
+The probe `frost_2_of_3_signature_verifies_as_version_1_spend` built a 2-of-3 key with `frost-ed25519` 3.0.0, signed a transaction **Sighash**, and passed `Transaction::verify`. `ed25519-dalek`'s `verify_strict` also accepted the signature. The input costs 81 vsize for any m and n: 112 less than the current 2-of-3 layout and 64 less than the input-field layout. When a spend has several policy inputs, all of them sign the same **Sighash All**, so one signing session produces one signature that every input reuses. Each input still pays its 81 vsize.
+
+Trade-offs:
+
+- **Interaction and state.** Each spend needs two rounds and a Coordinator (RFC 9591, §5). Nonces must be random and must never be used twice. Deterministic nonces allow a full key-recovery attack (RFC 9591, §1, §4.1, §5.1-5.2). An ordinary Ed25519 signature has no such state, because RFC 8032 derives its nonce from the key and the message.
+- **Key generation and rogue keys.** RFC 9591 leaves key generation out of scope and gives only a trusted-dealer procedure, in which the dealer sees the secret (§1, Appendix C). `frost-core` 3.0.0 also implements a DKG whose round-1 packages carry a proof of knowledge, which is the standard defence against rogue-key contributions (`frost-core-3.0.0/src/keys/dkg.rs:81-82`). The crate requires a threshold of at least 2 (`frost-core-3.0.0/src/keys.rs:840-849`).
+- **Accountability.** The aggregate signature is only `(R, z)` and does not say who signed (RFC 9591, §5.3, Appendix A). Shares from misbehaving signers can be identified during signing, but a signer who refuses to take part cannot (RFC 9591, §5.4). The policy is invisible on-chain. That helps privacy, but nobody can audit the policy from the chain.
+- **Verification equation.** RFC 9591 §6.1 says verifiers MUST check the cofactored equation `[8][z]B = [8]R + [8][c]PK`. The VM calls `ed25519-dalek`'s `verify`, which recomputes `R` and compares it with the signature's `R` without the cofactor (`helm-core/src/vm/mod.rs:501`; `ed25519-dalek` 3.0.0, `VerifyingKey::raw_verify`). An honestly aggregated signature satisfies both equations, as the probe shows. The two checks differ only on crafted signatures with small-order components.
+
+MuSig2 is not a separate option here. BIP 327 specifies it only for BIP 340 keys and signatures on secp256k1, and it is an n-of-n scheme (BIP 327, "Abstract", "Motivation"). FROST with threshold equal to n covers n-of-n with a standardised Ed25519 ciphersuite, at the same 81 vsize.
+
+## Direction 3: fewer inputs
+
+Each extra policy **Input** costs a full input: 193 vsize for 2-of-3 today, 145 under the input-field layout, and 81 with FROST. `prepare` sweeps every policy **UTXO** (`helm-core/src/multisig.rs:494-497`). Sweeping keeps later spends at one input, but it charges the current spend for every deposit that has arrived since the last one. A fewest-inputs selection, such as largest first, would charge only what the amount needs, and the wallet could sweep separately when block space is cheap. Pinned inputs already let a caller choose (`helm-core/src/multisig.rs:499-511`). This is wallet policy and needs no protocol change. The change **Output** costs 73 vsize and is avoided only when the inputs exactly cover the amount.
+
+## Rejected directions
+
+### Commit to a Merkle tree of keys or of key subsets
+
+The idea comes from BIP 342, footnote 5: one leaf per k-of-k combination reveals only the participating keys. BIP 342 notes that this is cheaper only for small k. In HELM it fails on mechanism before it reaches cost:
+
+- `OP_CHECKMULTISIG` pops exactly `n` keys and compares their flat hash with the **Address** (`helm-core/src/vm/mod.rs:530-575`). It cannot check a subset against a root.
+- A script that checks the path itself must pick the left or right sibling at every level. The VM has only `OP_DUP`, `OP_SWAP`, and `OP_DROP` for stack access. `OP_IF` does not nest and leaves its condition on the stack when false. `OP_GREATER` rejects byte strings (`helm-core/src/vm/mod.rs:297-314`, `610-620`, `680-692`). It would also need `m` signature checks and a leaf hash in the same 32 bytes. Version 2 has no other place for code: nothing runs witness bytes as a script.
+- Version 3 does run the witness as code, but the witness is the committed script (see below), so it cannot carry spend-time arguments.
+
+It would not pay off even if it were possible. The witness would be `32m + 64m + 32⌈log₂ C(n, m)⌉`. For 2-of-3 that is 256 bytes, against 224 today and 128 under the input-field layout. It wins only when m is small and n is large; 1-of-8, for example, saves 32 witness bytes over the input-field layout.
+
+### Put only the m signing keys and a bitmap in the witness
+
+Keys and hashes are both 32 bytes, so a flat commitment cannot drop a non-signer's key without replacing it with something just as large. Dropping it needs either a tree, rejected above, or an opcode that checks the signing subset against a different commitment. That is a new opcode or a consensus rule change. The witness already carries no index bytes: signature order encodes the **Key Index** (`helm-core/src/vm/mod.rs:576-592`).
+
+### Carry keys in outputs instead of the witness
+
+`OP_OUT_DATA` and `OP_OUT_COMM` let a script read the spending transaction's **Outputs** (`helm-core/src/vm/mod.rs:388-405`). Every **Output** byte counts at full weight, though (`helm-core/src/transaction.rs:313-318`), while witness bytes count at half (`helm-core/src/transaction.rs:220-226`). Moving 64 bytes of keys into a 73-vsize output costs more than the 32 vsize they cost in the witness.
+
+### Shorter scripts and macros
+
+The **Output Data** is always 32 bytes, so a shorter **Script** saves nothing on-chain. Macros matter only for fitting a script into 32 bytes, and every policy already fits. `OP_CLONE` repeats a fixed expression and cannot iterate over witness items (`helm-core/src/vm/scanner.rs:82-88`). `OP_VERIFYSIG` always reads `Input.signature` and `Input.public_key` (`helm-core/src/vm/scanner.rs:121-123`). Neither adds authority or saves bytes beyond what the input-field layout already does. The probe repeats the sighash once: `OP_CHECKMULTISIG` verifies all m signatures over one pushed sighash.
+
+### Share one witness across inputs
+
+The VM reads only the current **Input** (`helm-core/src/vm/mod.rs:256-258`), and no opcode reads another input (`helm-core/src/vm/op.rs:25-47`). Each policy **Input** must prove its own authority.
+
+### Use a version 3 Witness Output
+
+A version 3 **Address** commits to the witness: `H(pk || data || witness)` today and `H(pk || witness)` under ADR 0009 (`helm-core/src/transaction.rs:424-437`). Verification runs `p2wsh()` and then the witness as code (`helm-core/src/transaction.rs:590-596`). A signature added at spend time would change the **Address**. A spending signature also cannot exist before the **Output ID** is fixed, and the **Output ID** depends on a **Transaction Hash** that includes the witness. The only free spend-time value is `Input.signature`, which `p2wsh()` checks against the committed key. A version 3 **Address** is never a key-list hash, so `OP_CHECKMULTISIG` cannot succeed there either. Shared custody of a version 3 output needs a FROST key.
+
+### Drop the unused signature field (ADR 0010)
+
+ADR 0010 proposes `Input.signature: Option<Signature>` so that a policy **Input** stops carrying 64 unused bytes. It changes the postcard encoding of blocks and gossip, which is a format change and out of scope here. The input-field layout puts the field to use instead and saves more: 96 raw bytes rather than 64.
+
+### Make version 2 enforce a witness bound
+
+This is a consensus rule change. It would cap the policy size rather than reduce spend size.
+
+## Multi-input co-signing
+
+A transaction can spend up to 256 distinct **UTXOs** (`helm-core/src/transaction.rs:34`, `553-558`). Every **Input** signs the same **Sighash All**, which covers every input **Output ID** and every **Output** but not the witness or the keys (`helm-core/src/transaction.rs:632-656`). The wallet already builds this shape when it signs every selected **UTXO** with one key (`helm-cli/src/main.rs:253-265`). When several participants each add their own **UTXO**, the transaction is atomic and costs 81 vsize per input. It is not shared custody: each participant can still spend their own **UTXO** elsewhere. The indexer rejects a **Block** that spends one **UTXO** twice (`helm-db/src/indexer.rs:277-292`).
+
+## Hand-written 2-of-2 without `OP_CHECKMULTISIG`
+
+Before #47, the only on-chain policy was a fixed 21-byte version 2 script. It uses `Input.public_key` and `Input.signature` for the first key and signature, and a 96-byte witness `sig2 || pk2` for the second. It checks `H(pk1 || pk2)` against the **Address** with `OP_CAT`, `OP_HASH_B2`, and `OP_SELF_COMM`, then verifies both signatures with `OP_VERIFYSIG` and `OP_CHECKSIG`:
+
+```text
+50 52 73 40 04 03 04 70 61 22 62 80 30 85 52 73 40 30 04 60 80   (+ 11 zero bytes)
 ```
 
-The output is version 2 with `data = SCRIPT` and `commitment = Blake2s256(pk1 || pk2)`. To spend it, the input sets `public_key = pk1`, `signature = sig1`, and `witness = sig2 || pk2`, where both signatures sign `sighash([utxo_id], outputs)`. The first block checks that the witness-held `pk2` and the input key `pk1` hash to the stored commitment. `OP_SIGHASH_ALL` followed by `OP_VERIFYSIG` verifies `sig1` immediately, and the final `OP_PUSH_WITNESS`, `OP_SPLIT 64`, `OP_SIGHASH_ALL`, `OP_SWAP`, `OP_CHECKSIG`, `OP_VERIFY` sequence verifies `sig2`. One valid signature is not enough because both checks must pass.
-
-This construction has four limits. It only fits because the script is 21 bytes, well inside the 32-byte version 2 script field; the remaining 11 bytes cannot hold a general m-of-n parser. The public `Output::new_v2` computes `H(public_key || script)` (`helm-core/src/transaction.rs:391-399`), so it cannot build this output. Since #47, `MultisigPolicy::script_output` builds a version 2 output with a key-list commitment through the crate-private `Output::new_v2_with_commitment` (`helm-core/src/transaction.rs:407-414`, `helm-core/src/multisig.rs:291-293`), and the CLI's `multisig` commands use it (`helm-cli/src/main.rs:376-399`). The version 2 witness has no minimum length. When this note was written, `OP_SPLIT` called `split_at` without a bounds check, so a witness shorter than 64 bytes panicked the validator. ADR 0006 fixed this: `OP_SPLIT` now returns an execution error when the index exceeds the value's length (`helm-core/src/vm/mod.rs:630-651`).
-
-The scanner expands `OP_VERIFY` into `OP_FALSE, OP_EQUAL, OP_IF, OP_ERR, OP_ENDIF` (`helm-core/src/vm/scanner.rs:124-126`). When the check succeeds, `OP_EQUAL` has replaced the tested value with `U8(0)`, and `Op::If` skips to `OP_ENDIF` without popping it, so one `U8(0)` remains on the stack (`helm-core/src/vm/mod.rs:680-692`). The default script tolerates this residue: the `OP_VERIFY` checks are last, and the residue from `OP_VERIFYSIG` sits below the second signature check. Scripts that continue after `OP_VERIFY` must not assume an empty stack.
-
-## Macro compression and its limit
-
-The default script above is the macro-compressed form of a 27-byte equivalent. The uncompressed version checks the input signature with four bytes, `OP_PUSH_SIG, OP_SIGHASH_ALL, OP_PUSH_PK, OP_CHECKSIG`, and combines the two signature results with `OP_ADD, OP_PUSH_BYTE 1, OP_GREATER, OP_VERIFY`. Replacing the input check with `OP_SIGHASH_ALL, OP_VERIFYSIG` and dropping the combine step saves six bytes. The scanner expands `OP_VERIFYSIG` into `OP_PUSH_SIG, OP_SWAP, OP_PUSH_PK, OP_CHECKSIG, OP_VERIFY` (`helm-core/src/vm/scanner.rs:121-123`). It does not push a sighash itself: it verifies the input signature over whatever message the script pushed before it. `OP_SIGHASH_ALL, OP_VERIFYSIG` checks a **Sighash All** signature, and `OP_SIGHASH_OUT, OP_VERIFYSIG` checks an outputs-only one.
-
-The other macros do not save much in this script. `OP_VERIFY` is already a one-byte macro for five ops (`helm-core/src/vm/scanner.rs:124-126`). `OP_CLONE` repeats the next decoded expression N times and costs two bytes plus that expression (`helm-core/src/vm/scanner.rs:82-88`); repeating a one-byte op saves one byte only at four or more copies, and repeating a two-byte `OP_SPLIT 32` saves two bytes only at three or more copies. For example, `OP_CLONE 3 OP_SPLIT 32` is four encoded bytes and expands to three splits, but it still leaves the keys in stack order. The repeated `OP_PUSH_WITNESS, OP_SPLIT 64` sequence appears twice, so grouping it with `OP_PRAGMA` and cloning costs seven bytes instead of six. `OP_PRAGMA` alone adds two bytes and compresses nothing (`helm-core/src/vm/scanner.rs:127-130`).
-
-Macros are expanded before execution, so they change encoded size, not runtime semantics. `OP_VERIFYSIG` still runs five ops, and it always reads `Input.signature` and `Input.public_key`, so it compresses only the input key's check, not a witness signature. `OP_CLONE 2 OP_VERIFYSIG` is three bytes and expands to two checks of the same input key and signature, so it adds no authority. `OP_CLONE` repeats a fixed expression; it cannot iterate over witness items, vary operands, or implement an m-of-n loop. The only input signature is still the one in `Input.signature`, and the VM still has no random access to stack values. The 11 spare bytes do not admit a general 2-of-3. The smallest 2-of-3 layout I built required 33 bytes and still needed stack reordering that the VM does not provide, because checking one witness signature against two candidate keys leaves the first result between the signature and the second key.
-
-## Version 3 cannot carry signatures added after output creation
-
-Version 3 commits to the witness itself. Under [ADR 0009](../adr/0009-unbind-witness-output-data-from-the-address.md), `Output::new_v3` computes the commitment as `H(public_key || witness_script)`. The ADR is accepted but not yet implemented, and the code still hashes the output data as well (`helm-core/src/transaction.rs:424-437`). Verification runs the P2WSH script and then the witness as code (`helm-core/src/transaction.rs:590-596`). The witness is both the script and the committed value, so adding a signature to the witness changes the commitment. ADR 0009 removes the output data from the commitment, but the witness itself stays committed.
-
-A UTXO therefore has to be created after its witness bytes are final. A spending signature over the transaction sighash cannot exist before the UTXO outpoint is fixed, because the outpoint includes the creating transaction hash, which includes the witness. The only escape is to sign `OP_SIGHASH_OUT` over a fixed set of outputs and embed the signatures in the witness at creation. That produces a pre-signed transaction with fixed outputs, not a general m-of-n spending condition. Version 3 scripts can still use the input's single signature, and can embed fixed keys or data, but they have no second variable signature to verify.
-
-## General on-chain m-of-n needs a protocol change
-
-Issue #47 has since taken the first route below; see the deployment note. The VM can run several `OP_CHECKSIG` operations in sequence when the keys and signatures are on the stack. Before #47, the blockers were the 32-byte version 2 script field and the one-signature input model. A general solution needed one of two changes.
-
-One change is a new opcode and an input-level carrier for multiple signatures, for example `OP_CHECKMULTISIG` that reads a signature vector from the witness, plus a length-prefixed witness layout. The other change is a new output version that separates the committed script hash from the witness arguments, in the style of P2SH with a witness: the output commits to `H(script)`, the input supplies `script || signatures`, and the verifier hashes and runs the script with the signatures as stack arguments.
-
-Before #47, neither existed. A new output version is unspendable on old nodes; they reject the spend through the `_ => InvalidVersion` arm (`helm-core/src/transaction.rs:597`), so it can be introduced as a hard fork. A new opcode is harder: the scanner treats an unknown byte as the end of the script (`helm-core/src/vm/scanner.rs:133`), so old nodes stop executing instead of rejecting the transaction. Adding opcodes safely also requires a scanner change that rejects unknown bytes.
-
-The whitepaper's statement that the VM enables multisig (`WHITEPAPER.md:54`) is true only in the co-signing and threshold-signature senses. It is not true for arbitrary m-of-n enforced by one output.
-
-## Deployment note for `OP_CHECKMULTISIG` (issue #47)
-
-Issue #47 implements the general on-chain option as `OP_CHECKMULTISIG` with immediate `m` and `n` operands, plus the public `MultisigPolicy` helper in `helm-core/src/multisig.rs`. It is a consensus change even though it fits the existing version 2 script field.
-
-Activation is a prerequisite, not part of this implementation. Until a coordinated upgrade makes every validating node run the new opcode, old nodes treat its byte as the end of the script (`helm-core/src/vm/scanner.rs`) and accept the spend without verifying the key commitment or signatures. Deploying an output that uses the opcode before activation therefore risks a consensus split: upgraded nodes reject spends that old nodes accept. Node operators and wallet developers must not create such outputs on a live network until activation is scheduled and enforced. Unknown-opcode fail-closed behavior remains a separate prerequisite.
-
-The opcode is a stack primitive. Its script supplies the operands: the stack, from bottom to top, is `sighash, pk_1..pk_n, sig_1..sig_m`, and the opcode pushes a boolean. `MultisigPolicy` builds a script that pushes the witness (the complete key list followed by the signatures) and splits it into those operands. Keys must be strictly ascending, signatures must follow key order, and the key list must still hash to the output commitment (`helm-core/src/vm/mod.rs:556-575`). `Input.public_key` and `Input.signature` are not read by a multisig spend. `Input.public_key` is still part of the Transaction Hash, so a relayer can change the hash of a multisig spend without invalidating it (`docs/research/payment-channels.md`, gap 6).
-
-The commitment check also confines the opcode to version 2. A version 3 commitment is `H(public_key || witness)`, never a hash of a key list, so `OP_CHECKMULTISIG` cannot succeed in a version 3 witness. Shared custody of a version 3 output needs a FROST key.
+The probe `hand_written_2_of_2_without_checkmultisig_still_verifies` accepted a valid spend under the current code and rejected a corrupted witness. It costs 129 vsize per input, the same as the input-field 2-of-2. It uses only opcodes that predate #47, so it is the one on-chain policy that is safe on a network where `OP_CHECKMULTISIG` is not yet enforced everywhere. It cannot generalise: the 11 spare bytes do not hold a 2-of-3. `OP_VERIFY` leaves a `U8(0)` on the stack when it succeeds (`helm-core/src/vm/scanner.rs:124-126`, `helm-core/src/vm/mod.rs:680-692`), and this script tolerates that residue. The public `Output::new_v2` hashes `pk || script` into the commitment, so only the crate-private `Output::new_v2_with_commitment` can build this output (`helm-core/src/transaction.rs:391-414`).
 
 ## Recommendation
 
-For a transaction that needs several parties to sign the same payment, use multiple inputs. It needs no protocol change, each signature commits to the same outputs, and the transaction is atomic.
+1. **When the policy does not have to be visible on-chain, use a FROST(Ed25519) group key in a Single-Key Output.** It costs 81 vsize per input for any m-of-n, needs no activation on any node version, and hides the policy. In exchange, the group needs a Coordinator, single-use random nonces, safe key generation (a DKG with proofs of knowledge, or a trusted dealer), and accepts that the chain cannot show who signed.
+2. **When the policy must be enforced and auditable on-chain, switch `MultisigPolicy` to the input-field layout.** It saves 48 vsize on every policy input, which is 25% of a 2-of-3 input. It closes the `Input.public_key` malleability, keeps the same keys, checks, and **Address**, and changes no consensus code. It needs an amendment to ADR 0006, drops support for outputs with the ADR 0006 script, and the same `OP_CHECKMULTISIG` activation as today.
+3. **In both cases, select the fewest policy inputs that cover the amount** instead of sweeping every **UTXO**, and consolidate separately when block space is cheap.
+4. **Before every validating node enforces `OP_CHECKMULTISIG`, use only the hand-written 2-of-2 or FROST.**
 
-For a shared balance with an m-of-n policy, use FROST(Ed25519) and a version 1 output. It is the only approach that supports arbitrary thresholds with the current consensus rules, and the chain sees a normal single-key output.
+### Byte-cost comparison
 
-For an m-of-n policy enforced on-chain, use `MultisigPolicy` in a version 2 output once activation is coordinated (see the deployment note). It replaces the hand-written 2-of-2 script above. The constructor and the `OP_SPLIT` bounds check that the hand-written script needed now exist. Version 3 outputs cannot use `OP_CHECKMULTISIG`.
+vsize of one policy **Input**, as computed by `Input::vsize` (`helm-core/src/transaction.rs:220-226`). Witness bytes are raw; wire bytes are about twice the raw count.
+
+| Policy | Current layout (witness) | Input-field layout (witness) | Saving | FROST, version 1 | Hand-written 2-of-2 |
+|---|---|---|---|---|---|
+| 1-of-2 | 145 (128 B) | 97 (32 B) | 48 (33%) | 81 | — |
+| 2-of-2 | 177 (192 B) | 129 (96 B) | 48 (27%) | 81 | 129 (96 B) |
+| 1-of-3 | 161 (160 B) | 113 (64 B) | 48 (30%) | 81 | — |
+| 2-of-3 | 193 (224 B) | 145 (128 B) | 48 (25%) | 81 | — |
+| 3-of-3 | 225 (288 B) | 177 (192 B) | 48 (21%) | 81 | — |
+| 3-of-5 | 257 (352 B) | 209 (256 B) | 48 (19%) | 81 | — |
+| 5-of-5 | 321 (480 B) | 273 (384 B) | 48 (15%) | 81 | — |
+| 7-of-10 | 465 (768 B) | 417 (672 B) | 48 (10%) | 81 | — |
+| Formula | `81 + 16n + 32m` | `33 + 16n + 32m` | 48 | 81 | — |
+
+Whole transaction, 2-of-3, one policy input, a payment **Output**, and a change **Output** (146 vsize of outputs): current 339, input-field 291, FROST 227. With three policy inputs: 725, 581, and 389. The policy output and the change output cost 73 vsize each in every design.
+
+## Open questions
+
+- **Resolved:** `MultisigPolicy` switches to the input-field layout and does not offer a second script form. `policy_utxos` selects only the new script, so outputs carrying the ADR 0006 script must be spent before upgrading.
+- Should version 2 have a consensus witness bound? Today the 1,024-byte limit exists only in `MultisigPolicy::new`, which is a protocol question outside this note's scope.
+- The **Address** of a policy hashes only the keys, so a 1-of-3 and a 2-of-3 over the same keys share one **Address**. A payer who holds only the **Address** cannot build the version 2 **Output** and may create an unspendable version 1 output with `Output::to_address` (`helm-core/src/multisig.rs:937-950`). Should the commitment, or the way a policy is shared, include the threshold and the script form?
+- Is the cofactorless `verify` in `OP_CHECKSIG` and `OP_CHECKMULTISIG` the intended consensus rule? It matches every honest FROST signature, but RFC 9591 §6.1 specifies the cofactored check, and any second implementation of the HELM VM must reproduce dalek's exact behaviour.
+- ADR 0010 should be revised now that the input-field layout is adopted. Its multisig motivation goes away, and its claim that postcard writes fixed arrays raw does not hold for fields serialised through `serialize_to_hex`.
+
+## Probe
+
+The probe ran in a scratch copy of the workspace at `c591465`, with `frost-ed25519` 3.0.0, `rand` 0.8, and `postcard` 1 added as dev-dependencies of `helm-core`. No consensus code changed. All eight tests passed on 2026-12-11:
+
+- `compact_accepts_every_signer_subset`: the input-field layout for 1-of-1, 1-of-2, 2-of-2, 1-of-3, 2-of-3, 3-of-3, 2-of-4, 2-of-5, 3-of-5, 5-of-5, 1-of-10, and 7-of-10. Every signer subset is accepted, scripts are 7 to 17 bytes, and each input is exactly 48 vsize smaller than `MultisigPolicy`'s own spend.
+- `compact_rejects_bad_spends`: the eight rejections listed under [Security](#security).
+- `compact_multi_input_and_pinned_key`: three 2-of-3 policy inputs share one witness; 508 vsize against 652 for the current layout.
+- `current_layout_input_key_is_malleable_compact_is_not`: changing `Input.public_key` changes the **Transaction Hash** and still verifies under the current layout, and fails under the input-field layout.
+- `version_2_witness_above_1024_bytes_is_accepted_by_consensus`: a 1-of-31 spend with a 1,056-byte witness passes `Transaction::verify`, and `MultisigPolicy::new` rejects the same policy.
+- `hand_written_2_of_2_without_checkmultisig_still_verifies`: the 21-byte script; 129 vsize.
+- `frost_2_of_3_signature_verifies_as_version_1_spend`: a FROST 2-of-3 signature over the **Sighash** passes `Transaction::verify` and `verify_strict`; 81 vsize.
+- `postcard_encodes_fixed_fields_as_hex_strings`: 262 bytes for an **Input** with an empty witness and 132 bytes for an **Output**.
 
 ## References
 
-- `helm-core/src/transaction.rs:116-139`: `Input` structure with one public key, one signature, and a witness.
-- `helm-core/src/transaction.rs:543-616`: per-input verification and version dispatch.
-- `helm-core/src/transaction.rs:632-656`: sighash over input outpoints and outputs.
-- `helm-core/src/transaction.rs:510-528`: transaction hash includes witness and public keys, excludes signatures.
-- `helm-core/src/transaction.rs:355-363`, `391-399`, `407-414`, `424-437`: version 1, 2, and 3 output constructors.
-- `helm-core/src/vm/mod.rs:22-66`: P2PKH, P2WSH, and signature-check scripts.
-- `helm-core/src/vm/mod.rs:446-503`: `OP_PUSH_PK`, `OP_PUSH_SIG`, `OP_CHECKSIG`.
-- `helm-core/src/vm/mod.rs:504-595`: `OP_CHECKMULTISIG`.
-- `helm-core/src/vm/mod.rs:630-651`: `OP_SPLIT`, bounds-checked since ADR 0006.
-- `helm-core/src/vm/mod.rs:680-692`: `OP_IF` stack behavior behind the `OP_VERIFY` residue.
-- `helm-core/src/vm/op.rs:10-76`: opcode set.
-- `helm-core/src/multisig.rs`: `MultisigPolicy` (issue #47).
-- `helm-core/src/vm/scanner.rs:82-88`: `OP_CLONE` expansion.
-- `helm-core/src/vm/scanner.rs:121-130`: `OP_VERIFYSIG`, `OP_VERIFY`, and `OP_PRAGMA` expansion.
-- `helm-db/src/indexer.rs:277-292`: double-spend rejection inside a block.
+- `helm-core/src/multisig.rs:13-30`: activation warning and caller obligations. `245-273`: policy validation and the witness bound. `291-368`: script output, witness, script, and commitment. `398-402`, `426-428`, `487-512`: input selection. `520-530`: `policy_utxos`. `553-565`: change. `584-604`: placeholder key and zero signature. `606-630`: split encoding and witness size.
+- `helm-core/src/transaction.rs:31`, `34`: `MAX_WITNESS_SIZE`, `MAX_ALLOWED`. `116-139`: `Input`. `149-156`, `193-199`: `InputBuilder` defaults and the non-zero key check. `220-226`, `271-275`, `313-318`: vsize. `355-437`: output constructors. `510-528`: Transaction Hash. `543-616`: `verify`, including the version 3-only witness bound at `590-594`. `632-656`: Sighash.
+- `helm-core/src/vm/mod.rs:23-60`: `p2pkh`, `p2wsh`. `256-258`: the VM reads only the current input. `297-314`: stack operations. `388-405`: output introspection. `446-467`: key, signature, witness, and sighash pushes. `474-503`: `OP_CHECKSIG`. `504-595`: `OP_CHECKMULTISIG`. `610-620`, `630-651`, `680-692`: `OP_GREATER`, `OP_SPLIT`, `OP_IF`.
+- `helm-core/src/vm/op.rs:10-76`: opcode set. `helm-core/src/vm/scanner.rs:82-88`, `105-133`: `OP_CLONE`, `OP_CHECKMULTISIG` immediates, macros, and the unknown-byte end of script.
+- `helm-core/src/block.rs:52`, `157-162`, `299-303`: block vsize limit.
+- `helm-core/src/lib.rs:132-137`: `serialize_to_hex`. `helm-db/src/indexer.rs:52`, `277-292`: postcard storage and the in-block double-spend check.
 - `helm-cli/src/main.rs:253-265`: multi-input signing with one key.
-- RFC 9591, The Flexible Round-Optimized Schnorr Threshold (FROST) Protocol, section 6.1: https://www.rfc-editor.org/rfc/rfc9591
-- `frost-ed25519` crate, FROST(Ed25519, SHA-512): https://docs.rs/frost-ed25519
+- `docs/adr/0003-checkmultisigverify-primitive-over-macro.md`, `docs/adr/0006-checkmultisig-stack-operands.md`, `docs/adr/0009-unbind-witness-output-data-from-the-address.md`. ADR 0010 on branch `adr/nullable-fields-tx`, commit `a66b2a9`.
+- `docs/research/payment-channels.md:311`: gap 6, version 2 Transaction Hash malleability.
+- `GLOSSARY.md`: **Multisig Policy**, **Threshold**, **Key Index**, **Witness**, **Script Output**, **Single-Key Output**, **Witness Output**, **Address**, **Sighash All**, **Transaction Hash**.
+- RFC 9591, The Flexible Round-Optimized Schnorr Threshold (FROST) Protocol, §1, §4.1, §5, §5.1-5.4, §6.1, Appendix A, Appendix C: https://www.rfc-editor.org/rfc/rfc9591
+- RFC 8032, Edwards-Curve Digital Signature Algorithm (EdDSA): https://www.rfc-editor.org/rfc/rfc8032
+- `frost-ed25519` and `frost-core` 3.0.0: https://docs.rs/frost-ed25519/3.0.0 and https://docs.rs/frost-core/3.0.0 (`src/keys/dkg.rs:81-82`, `src/keys.rs:840-849` in the published crate).
+- `ed25519-dalek` 3.0.0, `VerifyingKey::verify` and `verify_strict`: https://docs.rs/ed25519-dalek/3.0.0/ed25519_dalek/struct.VerifyingKey.html
+- BIP 327, MuSig2 for BIP340-compatible Multi-Signatures: https://github.com/bitcoin/bips/blob/master/bip-0327.mediawiki
+- BIP 342, Validation of Taproot Scripts, footnote 5 (alternatives to `OP_CHECKMULTISIG`): https://github.com/bitcoin/bips/blob/master/bip-0342.mediawiki

@@ -28,7 +28,7 @@ Script authors cannot reorder, subset, or otherwise arrange the keys themselves,
 - The key list must hash to the spent **Output**'s **Commitment**, exactly as ADR 0003 required.
 - On success the opcode pushes `1`; on a failed commitment or signature it pushes `0`. Malformed operand sizes, invalid `m`/`n`, and non-ascending keys are execution errors.
 - `MultisigPolicy` encodes the script as `OP_SIGHASH_ALL, OP_PUSH_WITNESS`, `n` splits at 32 bytes, `m - 1` splits at 64 bytes, `OP_CHECKMULTISIG m n, OP_VERIFY`. It compresses repeated splits with `OP_CLONE`. The witness is the complete key list followed by the signatures, without index bytes.
-- `Input.public_key` and `Input.signature` are not read by a multisig spend. The builder still requires a non-zero public key, so the helper keeps setting the first policy key; it has no consensus effect.
+- `Input.public_key` and `Input.signature` are not read by a multisig spend. The builder still requires a non-zero public key, so the helper keeps setting the first policy key; it has no consensus effect. *Superseded by ADR 0011: the policy script now reads both fields. The key covered by the **Transaction Hash** is bound by the **Address**, so a relayer can no longer change it.*
 
 ## Considered options
 
