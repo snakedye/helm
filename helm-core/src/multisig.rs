@@ -10,8 +10,7 @@ A spend takes key 1 from the Input Public Key and the signature of the
 lowest-index signer from the Input Signature. The Witness carries only keys
 2..n and signatures 2..m. This saves 96 bytes per policy Input and binds the
 otherwise malleable `Input.public_key` field to the output's Address. Outputs
-created with the earlier ADR 0006 layout remain spendable: their script and
-full witness are recognised as well.
+created with the earlier ADR 0006 script are not recognised.
 
 [`create`], [`prepare`], [`sign`], and [`build_spend`] implement the complete
 transaction workflow. They operate on an [`Indexer`] and domain values, leaving
@@ -323,37 +322,6 @@ impl MultisigPolicy {
         &self,
         signatures: &[(u8, Signature)],
     ) -> Result<(Signature, Vec<u8>), MultisigError> {
-        let entries = self.ordered_signatures(signatures)?;
-        let first_signature = entries[0].1;
-        let mut witness =
-            Vec::with_capacity(witness_size(self.threshold as usize, self.keys.len()));
-        for key in self.keys.iter().skip(1) {
-            witness.extend_from_slice(key);
-        }
-        for (_, signature) in entries.iter().skip(1) {
-            witness.extend_from_slice(signature);
-        }
-        Ok((first_signature, witness))
-    }
-
-    /// Encodes the ADR 0006 witness layout used by outputs created before this
-    /// change: the complete key list followed by every signature.
-    fn legacy_witness(&self, signatures: &[(u8, Signature)]) -> Result<Vec<u8>, MultisigError> {
-        let entries = self.ordered_signatures(signatures)?;
-        let mut witness = Vec::with_capacity(32 * self.keys.len() + 64 * entries.len());
-        for key in &self.keys {
-            witness.extend_from_slice(key);
-        }
-        for (_, signature) in entries {
-            witness.extend_from_slice(&signature);
-        }
-        Ok(witness)
-    }
-
-    fn ordered_signatures(
-        &self,
-        signatures: &[(u8, Signature)],
-    ) -> Result<Vec<(u8, Signature)>, MultisigError> {
         if signatures.len() != self.threshold as usize {
             return Err(MultisigError::InvalidSignatureCount {
                 expected: self.threshold as usize,
@@ -376,7 +344,17 @@ impl MultisigPolicy {
                 return Err(MultisigError::DuplicateSignatureIndex(pair[0].0));
             }
         }
-        Ok(entries)
+
+        let first_signature = entries[0].1;
+        let mut witness =
+            Vec::with_capacity(witness_size(self.threshold as usize, self.keys.len()));
+        for key in self.keys.iter().skip(1) {
+            witness.extend_from_slice(key);
+        }
+        for (_, signature) in entries.iter().skip(1) {
+            witness.extend_from_slice(signature);
+        }
+        Ok((first_signature, witness))
     }
 
     fn script(&self) -> crate::Hash {
@@ -410,25 +388,6 @@ impl MultisigPolicy {
         script.push(self.keys.len() as u8);
         script.push(OP_VERIFY);
         debug_assert!(script.len() <= 32, "multisig script exceeds 32 bytes");
-
-        let mut data = [0u8; 32];
-        data[..script.len()].copy_from_slice(&script);
-        data
-    }
-
-    /// The script ADR 0006 defined: every key and signature comes from the
-    /// witness. Kept so the wallet can still spend outputs created with it.
-    fn legacy_script(&self) -> crate::Hash {
-        let mut script = Vec::with_capacity(32);
-        script.push(OP_SIGHASH_ALL);
-        script.push(OP_PUSH_WITNESS);
-        push_splits(&mut script, self.keys.len(), 32);
-        push_splits(&mut script, self.threshold as usize - 1, 64);
-        script.push(OP_CHECKMULTISIG);
-        script.push(self.threshold);
-        script.push(self.keys.len() as u8);
-        script.push(OP_VERIFY);
-        debug_assert!(script.len() <= 32, "legacy multisig script exceeds 32 bytes");
 
         let mut data = [0u8; 32];
         data[..script.len()].copy_from_slice(&script);
@@ -593,18 +552,13 @@ fn total_amount(entries: &[OutputEntry]) -> u64 {
 }
 
 fn policy_utxos(entries: Vec<OutputEntry>, policy: &MultisigPolicy) -> Vec<OutputEntry> {
-    // Both layouts share one Address but carry different scripts. Keep the
-    // legacy form selectable while outputs created with it remain unspent.
-    let address = policy.address();
-    let compact_script = policy.script();
-    let legacy_script = policy.legacy_script();
+    let template = policy.script_output(0);
     entries
         .into_iter()
         .filter(|entry| {
-            entry.output.version() == Version::TWO
-                && entry.output.address() == &address
-                && (entry.output.data() == &compact_script
-                    || entry.output.data() == &legacy_script)
+            entry.output.version() == template.version()
+                && entry.output.data() == template.data()
+                && entry.output.address() == template.address()
         })
         .collect()
 }
@@ -669,29 +623,18 @@ fn build_spend_inputs(
     // Key 1 is no longer a placeholder: the script pushes it with OP_PUSH_PK
     // and OP_CHECKMULTISIG commits to it through the output's Address.
     let first_key = *policy.keys().first().ok_or(MultisigError::InvalidInput)?;
-    let (first_signature, compact_witness) = policy.witness(signatures)?;
-    let legacy_witness = policy.legacy_witness(signatures)?;
-    let compact_script = policy.script();
-    let legacy_script = policy.legacy_script();
+    let (first_signature, witness) = policy.witness(signatures)?;
 
     entries
         .iter()
         .map(|entry| {
-            let (signature, witness) = if entry.output.data() == &compact_script {
-                (first_signature, compact_witness.clone())
-            } else if entry.output.data() == &legacy_script {
-                ([0u8; 64], legacy_witness.clone())
-            } else {
-                return Err(MultisigError::InvalidInput);
-            };
-
             let mut input = Input::builder()
                 .with_output_id(entry.id)
                 .with_public_key(first_key)
-                .with_witness(witness)
+                .with_witness(witness.clone())
                 .build()
                 .ok_or(MultisigError::InvalidInput)?;
-            input.set_signature(signature);
+            input.set_signature(first_signature);
             Ok(input)
         })
         .collect()
@@ -1265,52 +1208,29 @@ mod tests {
     }
 
     #[test]
-    fn mixed_legacy_and_input_field_outputs_are_spent_with_matching_layouts() {
+    fn adr_0006_script_outputs_are_not_selected() {
         let seeds = [1u8, 2, 3];
         let policy = MultisigPolicy::new(2, policy_keys(&seeds)).unwrap();
 
         // The script ADR 0006 defined, before this change. It reads every key
         // and signature from the witness.
-        let mut legacy_script = [0u8; 32];
-        legacy_script[..12].copy_from_slice(&[
+        let mut old_script = [0u8; 32];
+        old_script[..12].copy_from_slice(&[
             0x30, 0x52, 0x84, 0x03, 0x73, 0x20, 0x73, 0x40, 0x89, 0x02, 0x03, 0x80,
         ]);
 
-        let legacy_id = OutputId::new([0x42; 32], 0);
-        let compact_id = OutputId::new([0x43; 32], 0);
+        let old_id = OutputId::new([0x42; 32], 0);
+        let current_id = OutputId::new([0x43; 32], 0);
         let mut indexer = MockIndexer::default();
         indexer.utxos.insert(
-            legacy_id,
-            Output::new_v2_with_commitment(50, &legacy_script, &policy.address()),
+            old_id,
+            Output::new_v2_with_commitment(50, &old_script, &policy.address()),
         );
-        indexer.utxos.insert(compact_id, policy.script_output(50));
+        indexer.utxos.insert(current_id, policy.script_output(50));
 
         let plan = prepare(&indexer, &policy, 40, &[0xAA; 32], &[]).unwrap();
-        assert_eq!(plan.inputs().len(), 2);
-
-        let signatures = [
-            sign(&policy, &plan.sighash(), &[1u8; 32]).unwrap(),
-            sign(&policy, &plan.sighash(), &[3u8; 32]).unwrap(),
-        ];
-        let transaction = build_spend(&plan, &signatures, None).unwrap();
-        assert_eq!(transaction.verify(&indexer), Ok(()));
-
-        let legacy = transaction
-            .inputs
-            .iter()
-            .find(|input| input.output_id() == legacy_id)
-            .expect("legacy output must be selected");
-        assert_eq!(legacy.signature, [0u8; 64]);
-        assert_eq!(legacy.witness.len(), 32 * 3 + 64 * 2);
-
-        let compact = transaction
-            .inputs
-            .iter()
-            .find(|input| input.output_id() == compact_id)
-            .expect("input-field output must be selected");
-        assert_eq!(compact.signature, signatures[0].1);
-        assert_eq!(compact.witness.len(), 32 * 2 + 64);
-        assert_eq!(compact.public_key, policy.keys()[0]);
+        assert_eq!(plan.inputs().len(), 1);
+        assert_eq!(plan.inputs()[0].id, current_id);
     }
 
     #[test]

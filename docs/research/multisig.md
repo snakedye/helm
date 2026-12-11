@@ -95,7 +95,7 @@ The same 1,024-byte wallet bound admits policies 96 bytes larger, for example 1-
 
 ### What changes
 
-This is wallet code only: `MultisigPolicy::script`, `witness`, `witness_size`, and `build_spend_inputs` in `helm-core/src/multisig.rs`, plus the CLI and API types that carry a signature list. The **Address** is unchanged, because it hashes only the keys. The **Output Data** is different, though, and `policy_utxos` matches outputs on their data (`helm-core/src/multisig.rs:520-530`). A wallet must therefore recognise both script forms for as long as outputs with the current script exist.
+This is wallet code only: `MultisigPolicy::script`, `witness`, `witness_size`, and `build_spend_inputs` in `helm-core/src/multisig.rs`, plus the CLI and API types that carry a signature list. The **Address** is unchanged, because it hashes only the keys. The **Output Data** is different, though, and `policy_utxos` matches outputs on their data (`helm-core/src/multisig.rs:520-530`). Outputs carrying the ADR 0006 script are no longer selected, so they must be spent before upgrading.
 
 This direction contradicts ADR 0006's statement that `Input.public_key` and `Input.signature` are not read by a multisig spend. It is worth reopening, because the reason ADR 0006 rejected reading those fields was that the opcode read them *implicitly*. Here the script pushes them explicitly with `OP_PUSH_PK` and `OP_PUSH_SIG`, which keeps ADR 0006's principle that the script owns the operand order. It also removes the multisig motivation in ADR 0010, which assumes a policy spend carries 64 unused signature bytes. `GLOSSARY.md`'s **Witness** and **Key Index** entries describe the current layout and would need updating.
 
@@ -160,7 +160,7 @@ This is a consensus rule change. It would cap the policy size rather than reduce
 
 ## Multi-input co-signing
 
-A transaction can spend up to 256 distinct **UTXOs** (`helm-core/src/transaction.rs:34`, `553-558`). Every **Input** signs the same **Sighash All**, which covers every input outpoint and every **Output** but not the witness or the keys (`helm-core/src/transaction.rs:632-656`). The wallet already builds this shape when it signs every selected **UTXO** with one key (`helm-cli/src/main.rs:253-265`). When several participants each add their own **UTXO**, the transaction is atomic and costs 81 vsize per input. It is not shared custody: each participant can still spend their own **UTXO** elsewhere. The indexer rejects a **Block** that spends one **UTXO** twice (`helm-db/src/indexer.rs:277-292`).
+A transaction can spend up to 256 distinct **UTXOs** (`helm-core/src/transaction.rs:34`, `553-558`). Every **Input** signs the same **Sighash All**, which covers every input **Output ID** and every **Output** but not the witness or the keys (`helm-core/src/transaction.rs:632-656`). The wallet already builds this shape when it signs every selected **UTXO** with one key (`helm-cli/src/main.rs:253-265`). When several participants each add their own **UTXO**, the transaction is atomic and costs 81 vsize per input. It is not shared custody: each participant can still spend their own **UTXO** elsewhere. The indexer rejects a **Block** that spends one **UTXO** twice (`helm-db/src/indexer.rs:277-292`).
 
 ## Hand-written 2-of-2 without `OP_CHECKMULTISIG`
 
@@ -175,7 +175,7 @@ The probe `hand_written_2_of_2_without_checkmultisig_still_verifies` accepted a 
 ## Recommendation
 
 1. **When the policy does not have to be visible on-chain, use a FROST(Ed25519) group key in a Single-Key Output.** It costs 81 vsize per input for any m-of-n, needs no activation on any node version, and hides the policy. In exchange, the group needs a Coordinator, single-use random nonces, safe key generation (a DKG with proofs of knowledge, or a trusted dealer), and accepts that the chain cannot show who signed.
-2. **When the policy must be enforced and auditable on-chain, switch `MultisigPolicy` to the input-field layout.** It saves 48 vsize on every policy input, which is 25% of a 2-of-3 input. It closes the `Input.public_key` malleability, keeps the same keys, checks, and **Address**, and changes no consensus code. It needs an amendment to ADR 0006, a migration path in `policy_utxos` for outputs with the current script, and the same `OP_CHECKMULTISIG` activation as today.
+2. **When the policy must be enforced and auditable on-chain, switch `MultisigPolicy` to the input-field layout.** It saves 48 vsize on every policy input, which is 25% of a 2-of-3 input. It closes the `Input.public_key` malleability, keeps the same keys, checks, and **Address**, and changes no consensus code. It needs an amendment to ADR 0006, drops support for outputs with the ADR 0006 script, and the same `OP_CHECKMULTISIG` activation as today.
 3. **In both cases, select the fewest policy inputs that cover the amount** instead of sweeping every **UTXO**, and consolidate separately when block space is cheap.
 4. **Before every validating node enforces `OP_CHECKMULTISIG`, use only the hand-written 2-of-2 or FROST.**
 
@@ -199,7 +199,7 @@ Whole transaction, 2-of-3, one policy input, a payment **Output**, and a change 
 
 ## Open questions
 
-- Should `MultisigPolicy` switch to the input-field layout, or offer it as a second script form? Either way, `policy_utxos` must recognise both forms while current-layout outputs exist, and wallets that store only the policy must learn which form each output uses.
+- **Resolved:** `MultisigPolicy` switches to the input-field layout and does not offer a second script form. `policy_utxos` selects only the new script, so outputs carrying the ADR 0006 script must be spent before upgrading.
 - Should version 2 have a consensus witness bound? Today the 1,024-byte limit exists only in `MultisigPolicy::new`, which is a protocol question outside this note's scope.
 - The **Address** of a policy hashes only the keys, so a 1-of-3 and a 2-of-3 over the same keys share one **Address**. A payer who holds only the **Address** cannot build the version 2 **Output** and may create an unspendable version 1 output with `Output::to_address` (`helm-core/src/multisig.rs:937-950`). Should the commitment, or the way a policy is shared, include the threshold and the script form?
 - Is the cofactorless `verify` in `OP_CHECKSIG` and `OP_CHECKMULTISIG` the intended consensus rule? It matches every honest FROST signature, but RFC 9591 §6.1 specifies the cofactored check, and any second implementation of the HELM VM must reproduce dalek's exact behaviour.
