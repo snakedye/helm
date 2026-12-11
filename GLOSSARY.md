@@ -126,7 +126,7 @@ The protocol variant that fixes an **Output**'s **Spending Condition** and the m
 _Avoid_: output type, script version
 
 **Output Data**:
-The first 32-byte payload of an **Output**: the next **Mask** on a **LUTXO**, the associated data on a single-key output, or the script on a scripted output.
+The first 32-byte payload of an **Output**: the next **Mask** on a **LUTXO**, the associated data on a single-key output, the script on a scripted output, or the parameters on a **Witness Output**.
 _Avoid_: metadata, payload
 
 **Output Commitment**:
@@ -134,7 +134,7 @@ The second 32-byte payload of an **Output**: the **Address** on a spendable outp
 _Avoid_: hash, pubkey hash
 
 **Address**:
-The **Output Commitment** value used to look up an **Output**. On a **Single-Key Output** or **Witness Output** it also locks the output; on a **Script Output** the **Script** must enforce it, so it is only an index key.
+The **Output Commitment** value used to look up an **Output**. On a **Single-Key Output** or **Witness Output** it also locks the output; on a **Script Output** the **Script** must enforce it, so it is only an index key. It does not bind **Output Data** on a **Witness Output**, and the same value can appear on outputs of different versions.
 _Avoid_: public key, account, wallet
 
 **Spending Condition**:
@@ -150,7 +150,7 @@ A version 2 **Output** spendable by satisfying a **Script** carried in its **Out
 _Avoid_: smart contract output
 
 **Witness Output**:
-A version 3 **Output** spendable by a **Witness** whose hash the **Address** commits to (P2WSH-style).
+A version 3 **Output** whose **Address** commits to a **Public Key** and a **Witness** script; the **Output Data** are parameters chosen by whoever created the output and are not bound by the **Address**.
 _Avoid_: segwit output
 
 **Covenant**:

@@ -101,7 +101,7 @@ Macros are expanded before execution, so they change encoded size, not runtime s
 
 ## Version 3 cannot carry signatures added after output creation
 
-Version 3 commits to the witness itself. `Output::new_v3` computes the commitment as `H(public_key || data || witness_script)` (`helm-core/src/transaction.rs:409-422`), and verification runs the P2WSH script and then the witness as code (`helm-core/src/transaction.rs:555-561`). The witness is both the script and the committed value, so adding a signature to the witness changes the commitment.
+Version 3 commits to the witness itself. `Output::new_v3` computes the commitment as `H(public_key || witness_script)` (`helm-core/src/transaction.rs:409-422`), and verification runs the P2WSH script and then the witness as code (`helm-core/src/transaction.rs:555-561`). The witness is both the script and the committed value, so adding a signature to the witness changes the commitment. [ADR 0009](../adr/0009-unbind-witness-output-data-from-the-address.md) removed the output data from the commitment; the witness itself is still committed.
 
 A UTXO therefore has to be created after its witness bytes are final. A spending signature over the transaction sighash cannot exist before the UTXO outpoint is fixed, because the outpoint includes the creating transaction hash, which includes the witness. The only escape is to sign `OP_SIGHASH_OUT` over a fixed set of outputs and embed the signatures in the witness at creation. That produces a pre-signed transaction with fixed outputs, not a general m-of-n spending condition. Version 3 scripts can still use the input's single signature, and can embed fixed keys or data, but they have no second variable signature to verify.
 
