@@ -666,7 +666,8 @@ mod tests {
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
             op::r#const::{
-                OP_CHECKMULTISIG, OP_CLONE, OP_PUSH_WITNESS, OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY,
+                OP_CHECKMULTISIG, OP_CLONE, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA, OP_PUSH_BYTE,
+                OP_PUSH_WITNESS, OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY,
             },
             p2pkh, p2wsh,
         },
@@ -1065,6 +1066,67 @@ mod tests {
         match spending_tx.verify(&indexer) {
             Ok(_) => {}
             other => panic!("Expected Ok, got: {:?}", other),
+        }
+    }
+
+    // ---- OP_OUT_* index bounds (issue #56) ----
+    //
+    // These tests use the public verification path: a version 2 Output carries
+    // the script, so `Transaction::verify` runs the opcode without any test
+    // reaching into the VM internals.
+
+    fn out_index_script(index: u8, opcode: u8) -> Hash {
+        let mut script = [0u8; 32];
+        script[..3].copy_from_slice(&[OP_PUSH_BYTE, index, opcode]);
+        script
+    }
+
+    fn out_index_spend() -> Transaction {
+        Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(OutputId::new([7u8; 32], 0))
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            vec![Output::new_v1(50, &[0; 32], &[0; 32])],
+        )
+    }
+
+    #[test]
+    fn test_verify_out_opcodes_reject_out_of_range_index() {
+        for opcode in [OP_OUT_AMT, OP_OUT_DATA, OP_OUT_COMM] {
+            // The spending transaction has exactly one Output, so index 1
+            // (equal to the Output count) and index 2 are both out of range.
+            for index in [1, 2] {
+                let mut indexer = MockIndexer::default().with_balance_check();
+                indexer.insert(
+                    OutputId::new([7u8; 32], 0),
+                    Output::new_v2_with_commitment(50, &out_index_script(index, opcode), &[0; 32]),
+                );
+                let spending_tx = out_index_spend();
+
+                let result = spending_tx.verify(&indexer);
+                assert!(
+                    matches!(result, Err(TransactionError::Execution { .. })),
+                    "opcode {opcode:#x} at index {index} should fail execution, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_verify_out_opcodes_accept_in_range_index() {
+        for opcode in [OP_OUT_AMT, OP_OUT_DATA, OP_OUT_COMM] {
+            let mut indexer = MockIndexer::default().with_balance_check();
+            indexer.insert(
+                OutputId::new([7u8; 32], 0),
+                Output::new_v2_with_commitment(50, &out_index_script(0, opcode), &[0; 32]),
+            );
+            let spending_tx = out_index_spend();
+
+            assert_eq!(spending_tx.verify(&indexer), Ok(()));
         }
     }
 

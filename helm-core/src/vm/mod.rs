@@ -382,7 +382,10 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         StackValue::U8(n) => n as usize,
                         _ => return Err(ExecError::new(op, &stack)),
                     };
-                    let output = &self.get_outputs()[idx];
+                    let output = self
+                        .get_outputs()
+                        .get(idx)
+                        .ok_or_else(|| ExecError::new(op, &stack))?;
                     return self.exec(iter, parent.push(output.amount.into()));
                 }
                 Op::OutData => {
@@ -391,7 +394,10 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         StackValue::U8(n) => n as usize,
                         _ => return Err(ExecError::new(op, &stack)),
                     };
-                    let output = &self.get_outputs()[idx];
+                    let output = self
+                        .get_outputs()
+                        .get(idx)
+                        .ok_or_else(|| ExecError::new(op, &stack))?;
                     return self.exec(iter, parent.push(StackValue::Bytes(&output.data)));
                 }
                 Op::OutComm => {
@@ -400,7 +406,10 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         StackValue::U8(n) => n as usize,
                         _ => return Err(ExecError::new(op, &stack)),
                     };
-                    let output = &self.get_outputs()[idx];
+                    let output = self
+                        .get_outputs()
+                        .get(idx)
+                        .ok_or_else(|| ExecError::new(op, &stack))?;
                     return self.exec(iter, parent.push(StackValue::Bytes(&output.commitment)));
                 }
                 Op::OutCount => {
