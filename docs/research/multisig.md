@@ -2,13 +2,19 @@
 
 HELM already enforces general m-of-n on-chain. Issue #47 added `OP_CHECKMULTISIG` and `MultisigPolicy`, and every node that runs the current code enforces them. This note looks for a smaller encoding that the current verifier already accepts: no new **Opcode**, no consensus rule change, and no change to the **Output** or **Input** formats.
 
+> Update 2026-12-11: the `MultisigPolicy` helper, its CLI commands, and the
+> node's multisig plan/spend endpoints were removed from this repository.
+> `OP_CHECKMULTISIG` remains a VM primitive; scripts and witnesses are now
+> wallet-defined. References to `MultisigPolicy` below describe the helper as
+> it existed before removal.
+
 Two encodings beat today's. A FROST(Ed25519) group key in a **Single-Key Output** is the smallest by far: 81 vsize per **Input** for any m-of-n. For an on-chain **Multisig Policy**, an *input-field layout* moves key 1 and the first **Signature** out of the **Witness** and into the **Input**'s own **Public Key** and **Signature** fields. Today those fields carry 96 unused bytes. The change saves 48 vsize on every policy **Input** and changes only wallet code. It also pins `Input.public_key`, which closes the **Transaction Hash** malleability that `docs/research/payment-channels.md` lists as gap 6. Every other idea evaluated here either needs a protocol change or makes spends larger.
 
 | Approach | Policy visible on-chain | Bytes per policy input (vsize) | Consensus change | Status |
 |---|---|---|---|---|
 | Multi-input co-signing | No shared policy | 81 per participant | None | Works today; no shared custody |
-| `MultisigPolicy`, current layout | Yes, version 2 | `81 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented |
-| **`MultisigPolicy`, input-field layout** | Yes, version 2 | `33 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented; wallet-only change |
+| `MultisigPolicy`, current layout | Yes, version 2 | `81 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented before removal |
+| **`MultisigPolicy`, input-field layout** | Yes, version 2 | `33 + 16n + 32m` | None beyond `OP_CHECKMULTISIG` | Implemented before removal; wallet-only change |
 | **FROST(Ed25519) group key, version 1** | No | 81 | None | Works today with the `frost-ed25519` crate |
 | Hand-written 2-of-2, version 2 | Yes | 129 | None, not even `OP_CHECKMULTISIG` | Works today; fixed 2-of-2 only |
 | Merkle tree of keys or key subsets | Yes | Larger for most policies | New opcode or larger script field | Rejected |
@@ -18,7 +24,7 @@ Every script in this note was run against `Transaction::verify` in a scratch cop
 
 ## State analysed
 
-The analysis uses `main` at `c591465`. `OP_CHECKMULTISIG` and `MultisigPolicy` landed with issue #47 and shipped in release 0.2.1 (commits `df93b3f`, `de96de4`). The code has no activation height or version gate for the opcode. The opcode's byte value is `0x89` (`helm-core/src/vm/op.rs:51`), and the scanner decodes its two immediates (`helm-core/src/vm/scanner.rs:105-113`). A node older than #47 still treats `0x89` as the end of the script and accepts the spend without checking it (`helm-core/src/vm/scanner.rs:133`). The module documentation therefore warns against using the policy on a network until every validating node enforces the opcode (`helm-core/src/multisig.rs:13-19`). This note treats `OP_CHECKMULTISIG` as part of the current engine and carries that warning forward.
+The analysis uses `main` at `c591465`. `OP_CHECKMULTISIG` and `MultisigPolicy` landed with issue #47 and shipped in release 0.2.1 (commits `df93b3f`, `de96de4`). The code has no activation height or version gate for the opcode. The opcode's byte value is `0x89` (`helm-core/src/vm/op.rs:51`), and the scanner decodes its two immediates (`helm-core/src/vm/scanner.rs:105-113`). A node older than #47 still treats `0x89` as the end of the script and accepts the spend without checking it (`helm-core/src/vm/scanner.rs:133`). The removed module documentation warned against using the policy on a network until every validating node enforces the opcode; the same warning applies to any wallet-defined scheme. This note treats `OP_CHECKMULTISIG` as part of the current engine and carries that warning forward.
 
 [ADR 0009](../adr/0009-unbind-witness-output-data-from-the-address.md) is accepted but not implemented: `Output::new_v3` still hashes the **Output Data** into the **Address** (`helm-core/src/transaction.rs:430`). ADR 0010, "Keep Output and Input fields fixed-width; make only the Input Signature optional", exists only on the unmerged branch `adr/nullable-fields-tx` (commit `a66b2a9`), with status *proposed*.
 
@@ -95,7 +101,7 @@ The same 1,024-byte wallet bound admits policies 96 bytes larger, for example 1-
 
 ### What changes
 
-This is wallet code only: `MultisigPolicy::script`, `witness`, `witness_size`, and `build_spend_inputs` in `helm-core/src/multisig.rs`, plus the CLI and API types that carry a signature list. The **Address** is unchanged, because it hashes only the keys. The **Output Data** is different, though, and `policy_utxos` matches outputs on their data (`helm-core/src/multisig.rs:520-530`). Outputs carrying the ADR 0006 script are no longer selected, so they must be spent before upgrading.
+This was wallet code only: `MultisigPolicy::script`, `witness`, `witness_size`, and `build_spend_inputs` (since removed from `helm-core`), plus the CLI and API types that carried a signature list. The **Address** is unchanged, because it hashes only the keys. The **Output Data** is different, though, and `policy_utxos` matches outputs on their data (`helm-core/src/multisig.rs:520-530`). Outputs carrying the ADR 0006 script are no longer selected, so they must be spent before upgrading.
 
 This direction contradicts ADR 0006's statement that `Input.public_key` and `Input.signature` are not read by a multisig spend. It is worth reopening, because the reason ADR 0006 rejected reading those fields was that the opcode read them *implicitly*. Here the script pushes them explicitly with `OP_PUSH_PK` and `OP_PUSH_SIG`, which keeps ADR 0006's principle that the script owns the operand order. It also removes the multisig motivation in ADR 0010, which assumes a policy spend carries 64 unused signature bytes. `GLOSSARY.md`'s **Witness** and **Key Index** entries describe the current layout and would need updating.
 
@@ -175,7 +181,7 @@ The probe `hand_written_2_of_2_without_checkmultisig_still_verifies` accepted a 
 ## Recommendation
 
 1. **When the policy does not have to be visible on-chain, use a FROST(Ed25519) group key in a Single-Key Output.** It costs 81 vsize per input for any m-of-n, needs no activation on any node version, and hides the policy. In exchange, the group needs a Coordinator, single-use random nonces, safe key generation (a DKG with proofs of knowledge, or a trusted dealer), and accepts that the chain cannot show who signed.
-2. **When the policy must be enforced and auditable on-chain, switch `MultisigPolicy` to the input-field layout.** It saves 48 vsize on every policy input, which is 25% of a 2-of-3 input. It closes the `Input.public_key` malleability, keeps the same keys, checks, and **Address**, and changes no consensus code. It needs an amendment to ADR 0006, drops support for outputs with the ADR 0006 script, and the same `OP_CHECKMULTISIG` activation as today.
+2. **When the policy must be enforced and auditable on-chain, build wallet scripts with the input-field layout.** It saves 48 vsize on every policy input, which is 25% of a 2-of-3 input. It closes the `Input.public_key` malleability, keeps the same keys, checks, and **Address**, and changes no consensus code. It needs an amendment to ADR 0006, drops support for outputs with the ADR 0006 script, and the same `OP_CHECKMULTISIG` activation as today.
 3. **In both cases, select the fewest policy inputs that cover the amount** instead of sweeping every **UTXO**, and consolidate separately when block space is cheap.
 4. **Before every validating node enforces `OP_CHECKMULTISIG`, use only the hand-written 2-of-2 or FROST.**
 
@@ -220,7 +226,7 @@ The probe ran in a scratch copy of the workspace at `c591465`, with `frost-ed255
 
 ## References
 
-- `helm-core/src/multisig.rs:13-30`: activation warning and caller obligations. `245-273`: policy validation and the witness bound. `291-368`: script output, witness, script, and commitment. `398-402`, `426-428`, `487-512`: input selection. `520-530`: `policy_utxos`. `553-565`: change. `584-604`: placeholder key and zero signature. `606-630`: split encoding and witness size.
+- `docs/adr/0011-multisig-reads-the-input-fields.md`: input-field layout; the reference helper that implemented it has been removed from `helm-core`.
 - `helm-core/src/transaction.rs:31`, `34`: `MAX_WITNESS_SIZE`, `MAX_ALLOWED`. `116-139`: `Input`. `149-156`, `193-199`: `InputBuilder` defaults and the non-zero key check. `220-226`, `271-275`, `313-318`: vsize. `355-437`: output constructors. `510-528`: Transaction Hash. `543-616`: `verify`, including the version 3-only witness bound at `590-594`. `632-656`: Sighash.
 - `helm-core/src/vm/mod.rs:23-60`: `p2pkh`, `p2wsh`. `256-258`: the VM reads only the current input. `297-314`: stack operations. `388-405`: output introspection. `446-467`: key, signature, witness, and sighash pushes. `474-503`: `OP_CHECKSIG`. `504-595`: `OP_CHECKMULTISIG`. `610-620`, `630-651`, `680-692`: `OP_GREATER`, `OP_SPLIT`, `OP_IF`.
 - `helm-core/src/vm/op.rs:10-76`: opcode set. `helm-core/src/vm/scanner.rs:82-88`, `105-133`: `OP_CLONE`, `OP_CHECKMULTISIG` immediates, macros, and the unknown-byte end of script.

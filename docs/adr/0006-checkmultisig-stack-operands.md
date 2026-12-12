@@ -6,6 +6,10 @@
 
 accepted
 
+The reference `MultisigPolicy` helper described below was later removed from
+`helm-core`. The script and witness layout are left to spenders; the opcode and
+its stack semantics are unchanged.
+
 ## Context
 
 ADR 0003 introduced `OP_CHECKMULTISIGVERIFY` as a VM execution primitive that read key 1 from `Input.public_key`, keys 2..=n from `Input.witness`, and indexed signature entries from the rest of the witness. It verified the key commitment and the signatures and did not push a result.
@@ -27,7 +31,7 @@ Script authors cannot reorder, subset, or otherwise arrange the keys themselves,
 - Signatures must appear in ascending key order. Verification walks the key list in order, so each signature consumes a distinct key.
 - The key list must hash to the spent **Output**'s **Commitment**, exactly as ADR 0003 required.
 - On success the opcode pushes `1`; on a failed commitment or signature it pushes `0`. Malformed operand sizes, invalid `m`/`n`, and non-ascending keys are execution errors.
-- `MultisigPolicy` encodes the script as `OP_SIGHASH_ALL, OP_PUSH_WITNESS`, `n` splits at 32 bytes, `m - 1` splits at 64 bytes, `OP_CHECKMULTISIG m n, OP_VERIFY`. It compresses repeated splits with `OP_CLONE`. The witness is the complete key list followed by the signatures, without index bytes.
+- A wallet-side multisig script encodes `OP_SIGHASH_ALL, OP_PUSH_WITNESS`, `n` splits at 32 bytes, `m - 1` splits at 64 bytes, `OP_CHECKMULTISIG m n, OP_VERIFY`. It compresses repeated splits with `OP_CLONE`. The witness is the complete key list followed by the signatures, without index bytes. Core provides no canonical policy helper: the scheme is up to spenders.
 - `Input.public_key` and `Input.signature` are not read by a multisig spend. The builder still requires a non-zero public key, so the helper keeps setting the first policy key; it has no consensus effect. *Superseded by ADR 0011: the policy script now reads both fields. The key covered by the **Transaction Hash** is bound by the **Address**, so a relayer can no longer change it.*
 
 ## Considered options
