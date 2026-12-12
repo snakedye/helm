@@ -191,6 +191,28 @@ _Avoid_: emission schedule
 The rule that a **Block**'s new **LUTXO** amount must fall between the previous amount minus the maximum reward and the previous amount plus collected **Fees**.
 _Avoid_: inflation check, balance check
 
+### Mempool and fees
+
+**Mempool**:
+The **Transactions** that have been validated against the **UTXO Set** and are held, without a **Confirmation**, for inclusion in a future **Block**. Only **UTXOs** can be spent, so it never holds a chain of **Transactions** that spend each other's **Outputs**.
+_Avoid_: txpool, pending pool, unconfirmed pool
+
+**Replacement**:
+The eviction of **Mempool** **Transactions** by a conflicting **Transaction** that spends one of the same **Outputs** at a strictly higher **Fee Rate** than each of them. The absolute **Fee** may fall.
+_Avoid_: RBF, replace-by-fee, fee bump
+
+**Virtual Size**:
+The size of a **Transaction** or **Block** after discounting data that can be pruned once validated: **Signatures**, **Public Keys**, **Witnesses**, and zero-amount **Outputs**. It is the unit of the **Block** size limit and of the **Fee Rate**.
+_Avoid_: weight, byte size
+
+**Fee Rate**:
+The **Fee** of a **Transaction** per unit of its **Virtual Size**. Miners prefer higher rates and the **Mempool** ranks **Transactions** by it.
+_Avoid_: fee per byte, gas price
+
+**Relay Fee Rate**:
+The minimum **Fee Rate** the **Mempool** accepts. It is local policy, not a consensus rule: a **Block** may include a **Transaction** below it.
+_Avoid_: minimum fee, dust limit
+
 ### Consensus and mining
 
 **Chained Mask Proof of Work**:
