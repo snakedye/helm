@@ -442,22 +442,6 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     // For typical transactions this will fit in a u8.
                     return self.exec(iter, stack.push(StackValue::U8(count as u8)));
                 }
-                Op::LockVersion => {
-                    // Expects the actual version below the expected version,
-                    // e.g. `OP_SELF_VERSION OP_PUSH_BYTE 2 OP_LOCK_VERSION`.
-                    // Both values are consumed; a mismatch fails the script.
-                    let (expected, parent1) = Self::pop_stack(op, stack)?;
-                    let (actual, parent2) = Self::pop_stack(op, *parent1)?;
-                    return match (actual, expected) {
-                        (StackValue::U8(actual), StackValue::U8(expected))
-                            if actual == expected =>
-                        {
-                            self.exec(iter, *parent2)
-                        }
-                        _ => Err(ExecError::new(op, &stack)),
-                    };
-                }
-
                 // Chain state
                 Op::Supply => {
                     let supply = self
@@ -1097,35 +1081,22 @@ mod tests {
 
     #[test]
     fn test_op_lock_version() {
-        let indexer = MockLedger::default();
-        let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
-
-        // Equal versions consume both values and let the script continue.
-        let code = [OP_PUSH_BYTE, 3, OP_PUSH_BYTE, 3, OP_LOCK_VERSION, OP_TRUE];
-        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
-
-        // Both values are consumed: a following DROP finds an empty stack.
-        let code = [OP_PUSH_BYTE, 3, OP_PUSH_BYTE, 3, OP_LOCK_VERSION, OP_DROP];
-        assert!(vm.run(&code).is_err());
-    }
-
-    #[test]
-    fn test_op_lock_version_with_version_opcodes() {
         let output_id = OutputId::new(TransactionHash::default(), 0);
         let input = Input::builder()
             .with_output_id(output_id)
             .with_public_key([1; 32])
             .build()
             .unwrap();
-        let utxo = Output {
-            version: Version::TWO,
-            amount: 100,
-            commitment: [0; 32],
-            data: [0; 32],
-        };
         let mut indexer = MockLedger::default();
-        indexer.utxos.insert(output_id, utxo);
+        indexer.utxos.insert(
+            output_id,
+            Output {
+                version: Version::TWO,
+                amount: 100,
+                commitment: [0; 32],
+                data: [0; 32],
+            },
+        );
         let mut transaction = Transaction::new(vec![input], vec![]);
         transaction.outputs.push(Output {
             version: Version::TWO,
@@ -1133,41 +1104,32 @@ mod tests {
             commitment: [0; 32],
             data: [0; 32],
         });
+        transaction.outputs.push(Output {
+            version: Version::THREE,
+            amount: 10,
+            commitment: [0; 32],
+            data: [0; 32],
+        });
         let vm = create_vm(&indexer, 0, &transaction);
 
-        let self_code = [OP_SELF_VERSION, OP_PUSH_BYTE, 2, OP_LOCK_VERSION, OP_TRUE];
-        assert_eq!(vm.run(&self_code), Ok(OwnedStackValue::U8(1)));
+        // Output 0 has the spent UTXO's version (2).
+        let code = [OP_PUSH_BYTE, 0, OP_LOCK_VERSION, OP_TRUE];
+        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
 
-        let out_code = [
-            OP_PUSH_BYTE,
-            0,
-            OP_OUT_VERSION,
-            OP_PUSH_BYTE,
-            2,
-            OP_LOCK_VERSION,
-            OP_TRUE,
-        ];
-        assert_eq!(vm.run(&out_code), Ok(OwnedStackValue::U8(1)));
-    }
-
-    #[test]
-    fn test_op_lock_version_rejects_mismatch() {
-        let indexer = MockLedger::default();
-        let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
-
-        // version 2 does not match expected version 3.
-        let code = [OP_PUSH_BYTE, 2, OP_PUSH_BYTE, 3, OP_LOCK_VERSION];
+        // Output 1 has version 3, which differs from the spent UTXO's version.
+        let code = [OP_PUSH_BYTE, 1, OP_LOCK_VERSION, OP_TRUE];
         assert!(vm.run(&code).is_err());
 
-        // A non-U8 version or expected value is not a valid lock.
-        let code = [OP_PUSH_U32, 3, 0, 0, 0, OP_PUSH_BYTE, 3, OP_LOCK_VERSION];
-        assert!(vm.run(&code).is_err());
-        let code = [OP_PUSH_BYTE, 3, OP_PUSH_U32, 3, 0, 0, 0, OP_LOCK_VERSION];
+        // An out-of-range index fails the script.
+        let code = [OP_PUSH_BYTE, 5, OP_LOCK_VERSION, OP_TRUE];
         assert!(vm.run(&code).is_err());
 
-        // Locking needs two stack values.
-        let code = [OP_PUSH_BYTE, 3, OP_LOCK_VERSION];
+        // A non-U8 index fails the script.
+        let code = [OP_PUSH_U32, 0, 0, 0, 0, OP_LOCK_VERSION, OP_TRUE];
+        assert!(vm.run(&code).is_err());
+
+        // The index is required on the stack.
+        let code = [OP_LOCK_VERSION];
         assert!(vm.run(&code).is_err());
     }
 

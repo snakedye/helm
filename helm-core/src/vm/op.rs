@@ -32,7 +32,7 @@ pub mod r#const {
     pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U8 (truncated past 255).
     pub const OP_SELF_VERSION: u8 = 0x27; // Pushes the version of the UTXO being spent as a U8.
     pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of Output[index] as a U8.
-    pub const OP_LOCK_VERSION: u8 = 0x29; // Pops an expected U8 version and an actual U8 version; fails unless they match.
+    pub const OP_LOCK_VERSION: u8 = 0x29; // Macro: expands to [OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]. Pops a U8 index; fails unless Output[index] has the spent UTXO's version. Leaves a U8(0) on success.
 
     // Sighash Operations
     pub const OP_SIGHASH_ALL: u8 = 0x30; // Pushes the sighash for all inputs and outputs onto the stack.
@@ -138,9 +138,7 @@ pub enum Op<'a> {
     OutVersion,
     /// Pushes the number of outputs in the transaction as a `U8`, truncated past 255.
     OutCount,
-    /// Pops an expected `U8` version, then an actual `U8` version, and fails
-    /// unless they match. Neither value is pushed back.
-    LockVersion,
+    // `OP_LOCK_VERSION` is a scanner macro, not an `Op`.
     /// Pushes the available supply recorded at the indexer's tip.
     Supply,
     /// Pushes the supply of the UTXO being spent onto the stack.
@@ -260,7 +258,6 @@ impl core::convert::TryFrom<u8> for Op<'_> {
             OP_OUT_COMM => Ok(Op::OutComm),
             OP_OUT_VERSION => Ok(Op::OutVersion),
             OP_OUT_COUNT => Ok(Op::OutCount),
-            OP_LOCK_VERSION => Ok(Op::LockVersion),
             OP_PUSH_SUPPLY => Ok(Op::Supply),
             OP_PUSH_HEIGHT => Ok(Op::Height),
             OP_SELF_HEIGHT => Ok(Op::SelfHeight),
@@ -320,7 +317,6 @@ impl From<Op<'_>> for u8 {
             Op::OutComm => OP_OUT_COMM,
             Op::OutVersion => OP_OUT_VERSION,
             Op::OutCount => OP_OUT_COUNT,
-            Op::LockVersion => OP_LOCK_VERSION,
             Op::Supply => OP_PUSH_SUPPLY,
             Op::Height => OP_PUSH_HEIGHT,
             Op::SelfHeight => OP_SELF_HEIGHT,
@@ -371,7 +367,6 @@ impl<'a> core::fmt::Display for Op<'a> {
             Op::OutComm => write!(f, "OutComm"),
             Op::OutVersion => write!(f, "OutVersion"),
             Op::OutCount => write!(f, "OutCount"),
-            Op::LockVersion => write!(f, "LockVersion"),
             Op::Supply => write!(f, "Supply"),
             Op::Height => write!(f, "Height"),
             Op::SelfHeight => write!(f, "SelfHeight"),
@@ -450,7 +445,6 @@ mod tests {
             Op::ReadU32,
             Op::ReadByte,
             Op::SelfHeight,
-            Op::LockVersion,
         ];
 
         for &op in &all {

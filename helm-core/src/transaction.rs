@@ -691,8 +691,8 @@ mod tests {
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
             op::r#const::{
-                OP_CHECKMULTISIG, OP_CLONE, OP_EQUAL, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA,
-                OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_WITNESS, OP_RETURN, OP_SELF_DATA,
+                OP_CHECKMULTISIG, OP_CLONE, OP_EQUAL, OP_LOCK_VERSION, OP_OUT_AMT, OP_OUT_COMM,
+                OP_OUT_DATA, OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_WITNESS, OP_RETURN, OP_SELF_DATA,
                 OP_SIGHASH_ALL, OP_SIGHASH_OUT, OP_SPLIT, OP_VERIFY, OP_VERIFYSIG,
             },
             p2pkh, p2wsh,
@@ -1153,6 +1153,64 @@ mod tests {
             let spending_tx = out_index_spend();
 
             assert_eq!(spending_tx.verify(&indexer), Ok(()));
+        }
+    }
+
+    // ---- OP_LOCK_VERSION covenant ----
+
+    fn lock_version_script(index: u8) -> Hash {
+        let mut script = [0u8; 32];
+        script[..3].copy_from_slice(&[OP_PUSH_BYTE, index, OP_LOCK_VERSION]);
+        script
+    }
+
+    fn lock_version_spend(versions: &[Version]) -> Transaction {
+        Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(OutputId::new([7u8; 32], 0))
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            versions
+                .iter()
+                .map(|&version| Output {
+                    version,
+                    amount: 10,
+                    commitment: [0; 32],
+                    data: [0; 32],
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_lock_version_covenant_pins_output_version() {
+        let cases = [
+            (0, vec![Version::TWO], true),
+            (0, vec![Version::THREE], false),
+            (1, vec![Version::THREE, Version::TWO], true),
+            (1, vec![Version::TWO, Version::THREE], false),
+        ];
+
+        for (index, versions, valid) in cases {
+            let mut indexer = MockIndexer::default().with_balance_check();
+            indexer.insert(
+                OutputId::new([7u8; 32], 0),
+                Output::new_v2_with_commitment(50, &lock_version_script(index), &[0; 32]),
+            );
+            let spending_tx = lock_version_spend(&versions);
+
+            let result = spending_tx.verify(&indexer);
+            if valid {
+                assert_eq!(result, Ok(()), "index {index}, outputs {versions:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(TransactionError::Execution { .. })),
+                    "index {index}, outputs {versions:?} should fail execution, got {result:?}"
+                );
+            }
         }
     }
 

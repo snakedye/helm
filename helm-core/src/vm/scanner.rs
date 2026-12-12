@@ -11,9 +11,9 @@ use crate::vm::{
 };
 
 use super::op::{
-    OP_CHECKMULTISIG, OP_CHECKSIG, OP_CLONE, OP_ENDPRAGMA, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA,
-    OP_PRAGMA, OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_PK, OP_PUSH_SIG, OP_PUSH_U32, OP_SPLIT,
-    OP_SWAP, OP_VERIFY, OP_VERIFYSIG, Op,
+    OP_CHECKMULTISIG, OP_CHECKSIG, OP_CLONE, OP_ENDPRAGMA, OP_LOCK_VERSION, OP_OUT_AMT,
+    OP_OUT_COMM, OP_OUT_DATA, OP_OUT_VERSION, OP_PRAGMA, OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_PK,
+    OP_PUSH_SIG, OP_PUSH_U32, OP_SELF_VERSION, OP_SPLIT, OP_SWAP, OP_VERIFY, OP_VERIFYSIG, Op,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -124,6 +124,9 @@ impl<'a> Iterator for Scanner<'a> {
             OP_VERIFY => Some(Expr::iter(
                 Scanner::new(&[OP_FALSE, OP_EQUAL, OP_IF, OP_ERR, OP_ENDIF]).flatten(),
             )),
+            OP_LOCK_VERSION => Some(Expr::iter(
+                Scanner::new(&[OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]).flatten(),
+            )),
             OP_PRAGMA => match self.read_pragma_body() {
                 Some(body) => Some(Expr::iter(Scanner::new(body).flatten())),
                 None => self.fail_eof(),
@@ -230,7 +233,19 @@ mod tests {
     fn scan_lock_version() {
         let bytes = [OP_LOCK_VERSION];
         let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
-        assert_eq!(collected, vec![Op::LockVersion]);
+        assert_eq!(
+            collected,
+            vec![
+                Op::OutVersion,
+                Op::SelfVersion,
+                Op::Equal,
+                Op::PushByte(0),
+                Op::Equal,
+                Op::If,
+                Op::Err,
+                Op::EndIf,
+            ]
+        );
     }
 
     #[test]
