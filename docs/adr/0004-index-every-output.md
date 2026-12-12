@@ -1,10 +1,14 @@
 # Index every output in the node address index
 
-The node's **Address Index** must contain every **Output**, not only outputs that pay the node's own key. The previous scanner matched version 1 outputs whose **Commitment** was derived from the node's **Public Key**, so `/outputs/search` could not find multisig policy outputs, and `send-to` only worked for the node's key. Indexing every output makes address queries authoritative for all wallets and lets `multisig::prepare` find policy **UTXOs** through the same path as any other wallet.
+The node's **Address Index** must contain every **Output**, not only outputs that pay the node's own key. The previous scanner matched version 1 outputs whose **Commitment** was derived from the node's **Public Key**, so `/outputs/search` could not find outputs belonging to other keys, and `send-to` only worked for the node's key. Indexing every output makes address queries authoritative for all wallets, including those holding **Script Outputs** such as multisig policies.
 
 ## Status
 
 accepted
+
+The wallet-side multisig workflow that motivated part of this decision was
+later removed from `helm-core`; wallets find their own UTXOs through
+`/outputs/search`. The decision to index every output stands.
 
 ## Considered options
 
@@ -15,7 +19,7 @@ accepted
 
 ## Consequences
 
-- `multisig::prepare` can select policy **UTXOs** with `Query::Addresses`, with or without pinned inputs, against a default node.
+- Wallets can select their **UTXOs** with `Query::Addresses` against a default node, including **Script Outputs** such as `OP_CHECKMULTISIG` policies.
 - `send-to` works for any key whose **UTXOs** the node has seen; the node no longer needs a special relationship with the wallet.
 - The address index is no longer a wallet-only cache. Storage grows with the **UTXO Set**, and index maintenance costs one multimap insert per output. Operators who need a smaller index can add a retention or filtering policy later.
 - Changing the scanner does not backfill an existing database. A node upgraded with the old address index must resync or reindex before old policy outputs and third-party **UTXOs** become visible.

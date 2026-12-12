@@ -402,9 +402,9 @@ impl Output {
     ///
     /// Use this when the spending condition defines its own commitment rather
     /// than `H(public_key || script)`. The caller is responsible for ensuring
-    /// that the script enforces the commitment. `MultisigPolicy` uses this to
-    /// bind the complete public key list to a multisig Script Output.
-    pub(crate) fn new_v2_with_commitment(amount: u64, script: &Hash, commitment: &Hash) -> Self {
+    /// that the script enforces the commitment. This lets a wallet bind, for
+    /// example, a sorted list of public keys to a multisig Script Output.
+    pub fn new_v2_with_commitment(amount: u64, script: &Hash, commitment: &Hash) -> Self {
         Self {
             version: Version::TWO,
             amount,
@@ -413,7 +413,7 @@ impl Output {
         }
     }
 
-    /// Creates a new THREE output (SegWit style).
+    /// Creates a new V3 output (SegWit style).
     ///
     /// # Arguments
     ///
@@ -580,7 +580,7 @@ impl Transaction {
                     vm.run(&check_sig_script())
                 }
                 Version::ONE => {
-                    // ONE transactions use a simple P2PK script
+                    // V1 transactions use a simple P2PK script
                     vm.run(&p2pkh())
                 }
                 Version::TWO => {
@@ -588,7 +588,7 @@ impl Transaction {
                     vm.run(&utxo.data)
                 }
                 Version::THREE => {
-                    // THREE transactions support segwit
+                    // V3 transactions support segwit
                     if input.witness.len() > MAX_WITNESS_SIZE {
                         return Err(TransactionError::InvalidWitnessSize);
                     }
@@ -661,11 +661,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        Hash, MultisigPolicy, PublicKey, Signature,
+        Hash, PublicKey, Signature,
         block::{Block, BlockError},
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
-            op::r#const::{OP_CHECKMULTISIG, OP_SIGHASH_ALL},
+            op::r#const::{
+                OP_CHECKMULTISIG, OP_CLONE, OP_PUSH_WITNESS, OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY,
+            },
             p2pkh, p2wsh,
         },
     };
@@ -1233,6 +1235,10 @@ mod tests {
     }
 
     // ---- Multisig (issue #47) ----
+    //
+    // These tests exercise the consensus primitive directly: each fixture
+    // builds the ADR 0006 script and key commitment by hand, so no wallet-side
+    // policy helper is needed.
 
     const MS_AMOUNT: u64 = 50;
 
@@ -1244,8 +1250,66 @@ mod tests {
         ms_key(seed).verifying_key().to_bytes()
     }
 
-    fn ms_policy(threshold: u8, seeds: &[u8]) -> MultisigPolicy {
-        MultisigPolicy::new(threshold, seeds.iter().copied().map(ms_pk).collect()).unwrap()
+    fn ms_sorted_keys(seeds: &[u8]) -> Vec<PublicKey> {
+        let mut keys: Vec<PublicKey> = seeds.iter().copied().map(ms_pk).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn ms_push_splits(script: &mut Vec<u8>, count: usize, index: u8) {
+        match count {
+            0 => {}
+            1 => script.extend_from_slice(&[OP_SPLIT, index]),
+            _ => {
+                script.push(OP_CLONE);
+                script.push(count as u8);
+                script.extend_from_slice(&[OP_SPLIT, index]);
+            }
+        }
+    }
+
+    /// Push the witness, split it into keys and signatures, then verify.
+    fn ms_script(threshold: u8, key_count: usize) -> Hash {
+        let mut script = Vec::with_capacity(32);
+        script.push(OP_SIGHASH_ALL);
+        script.push(OP_PUSH_WITNESS);
+        ms_push_splits(&mut script, key_count, 32);
+        ms_push_splits(&mut script, threshold as usize - 1, 64);
+        script.push(OP_CHECKMULTISIG);
+        script.push(threshold);
+        script.push(key_count as u8);
+        script.push(OP_VERIFY);
+
+        let mut data = [0u8; 32];
+        data[..script.len()].copy_from_slice(&script);
+        data
+    }
+
+    fn ms_commitment(keys: &[PublicKey]) -> Hash {
+        let mut hasher = Blake2s256::new();
+        for key in keys {
+            hasher.update(key);
+        }
+        hasher.finalize().into()
+    }
+
+    fn ms_script_output(amount: u64, threshold: u8, keys: &[PublicKey]) -> Output {
+        Output::new_v2_with_commitment(
+            amount,
+            &ms_script(threshold, keys.len()),
+            &ms_commitment(keys),
+        )
+    }
+
+    fn ms_raw_script_output(amount: u64, script: &[u8]) -> Output {
+        let mut data = [0u8; 32];
+        data[..script.len()].copy_from_slice(script);
+        Output {
+            version: Version::TWO,
+            amount,
+            data,
+            commitment: [0u8; 32],
+        }
     }
 
     fn ms_outputs(amount: u64) -> Vec<Output> {
@@ -1258,6 +1322,7 @@ mod tests {
         keys
     }
 
+    /// Keys followed by signatures, in the order the entries are given.
     fn ms_assemble_witness(keys: &[PublicKey], entries: &[(u8, Signature)]) -> Vec<u8> {
         let mut witness = Vec::new();
         for key in keys {
@@ -1269,17 +1334,6 @@ mod tests {
         witness
     }
 
-    fn ms_script_output(amount: u64, script: &[u8]) -> Output {
-        let mut data = [0u8; 32];
-        data[..script.len()].copy_from_slice(script);
-        Output {
-            version: Version::TWO,
-            amount,
-            data,
-            commitment: [0u8; 32],
-        }
-    }
-
     fn ms_assert_rejected(result: Result<(), TransactionError>) {
         match result {
             Err(TransactionError::Execution { .. }) => {}
@@ -1287,12 +1341,12 @@ mod tests {
         }
     }
 
-    /// Shared setup for multisig spending tests: a funded policy output plus
-    /// the keys, unsigned outputs, and indexer needed to build and verify a
-    /// spend.
+    /// Shared setup for multisig spending tests: a funded script output plus
+    /// its sorted keys, unsigned outputs, and indexer.
     struct MultisigFixture {
-        policy: MultisigPolicy,
-        keys: Vec<SigningKey>,
+        threshold: u8,
+        keys: Vec<PublicKey>,
+        signers: Vec<SigningKey>,
         utxo_id: OutputId,
         indexer: MockIndexer,
         outputs: Vec<Output>,
@@ -1300,13 +1354,14 @@ mod tests {
 
     impl MultisigFixture {
         fn new(threshold: u8, seeds: &[u8]) -> Self {
-            let policy = ms_policy(threshold, seeds);
+            let keys = ms_sorted_keys(seeds);
             let utxo_id = OutputId::new([7u8; 32], 0);
             let mut indexer = MockIndexer::default().with_balance_check();
-            indexer.insert(utxo_id, policy.script_output(MS_AMOUNT));
+            indexer.insert(utxo_id, ms_script_output(MS_AMOUNT, threshold, &keys));
             Self {
-                policy,
-                keys: ms_ordered_keys(seeds),
+                threshold,
+                keys,
+                signers: ms_ordered_keys(seeds),
                 utxo_id,
                 indexer,
                 outputs: ms_outputs(MS_AMOUNT),
@@ -1317,39 +1372,40 @@ mod tests {
             sighash(&[self.utxo_id], &self.outputs)
         }
 
-        fn witness(&self, signers: &[(u8, &SigningKey)]) -> (Signature, Vec<u8>) {
+        fn witness(&self, signers: &[(u8, &SigningKey)]) -> Vec<u8> {
             let digest = self.digest();
-            let signatures: Vec<(u8, Signature)> = signers
+            let mut entries: Vec<(u8, Signature)> = signers
                 .iter()
                 .map(|(index, key)| (*index, key.sign(&digest).to_bytes()))
                 .collect();
-            self.policy.witness(&signatures).unwrap()
+            entries.sort_unstable_by_key(|(index, _)| *index);
+            ms_assemble_witness(&self.keys, &entries)
         }
 
         fn spend(&self, signers: &[(u8, &SigningKey)]) -> Transaction {
-            let (first_signature, witness) = self.witness(signers);
-            let mut input = Input::builder()
+            let input = Input::builder()
                 .with_output_id(self.utxo_id)
-                .with_public_key(self.policy.keys()[0])
-                .with_witness(witness)
+                .with_public_key(self.keys[0])
+                .with_witness(self.witness(signers))
                 .build()
                 .unwrap();
-            input.set_signature(first_signature);
             Transaction::new(vec![input], self.outputs.clone())
         }
 
         fn reject(&self, witness: Vec<u8>) {
             let mut input = Input::builder()
                 .with_output_id(self.utxo_id)
-                .with_public_key(self.policy.keys()[0])
+                .with_public_key(self.keys[0])
                 .with_witness(witness)
                 .build()
                 .unwrap();
-            // The malformed witness is the subject of the test, so keep the
-            // Input's own signature valid.
-            input.set_signature(self.keys[0].sign(&self.digest()).to_bytes());
+            input.signature = [0u8; 64];
             let tx = Transaction::new(vec![input], self.outputs.clone());
             ms_assert_rejected(tx.verify(&self.indexer));
+        }
+
+        fn output(&self) -> Output {
+            ms_script_output(MS_AMOUNT, self.threshold, &self.keys)
         }
     }
 
@@ -1365,7 +1421,7 @@ mod tests {
     #[test]
     fn test_multisig_2_of_3_non_adjacent_keys_valid() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let tx = fixture.spend(&[(1, &fixture.keys[0]), (3, &fixture.keys[2])]);
+        let tx = fixture.spend(&[(1, &fixture.signers[0]), (3, &fixture.signers[2])]);
 
         assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
     }
@@ -1373,7 +1429,7 @@ mod tests {
     #[test]
     fn test_multisig_2_of_3_other_pair_valid() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let tx = fixture.spend(&[(2, &fixture.keys[1]), (3, &fixture.keys[2])]);
+        let tx = fixture.spend(&[(2, &fixture.signers[1]), (3, &fixture.signers[2])]);
 
         assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
     }
@@ -1382,9 +1438,9 @@ mod tests {
     fn test_multisig_3_of_3_valid() {
         let fixture = MultisigFixture::new(3, &[1, 2, 3]);
         let tx = fixture.spend(&[
-            (1, &fixture.keys[0]),
-            (2, &fixture.keys[1]),
-            (3, &fixture.keys[2]),
+            (1, &fixture.signers[0]),
+            (2, &fixture.signers[1]),
+            (3, &fixture.signers[2]),
         ]);
 
         assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
@@ -1395,7 +1451,7 @@ mod tests {
         let seeds: Vec<u8> = (1..=12u8).collect();
         let fixture = MultisigFixture::new(10, &seeds);
         let signers: Vec<(u8, &SigningKey)> = fixture
-            .keys
+            .signers
             .iter()
             .take(10)
             .enumerate()
@@ -1407,18 +1463,15 @@ mod tests {
     }
 
     #[test]
-    fn test_multisig_input_signature_is_used() {
+    fn test_multisig_unused_input_signature_is_ignored() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut tx = fixture.spend(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]);
+        let mut tx = fixture.spend(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
 
-        assert_eq!(
-            tx.inputs[0].signature,
-            fixture.keys[0].sign(&fixture.digest()).to_bytes()
-        );
+        assert_eq!(tx.inputs[0].signature, [0u8; 64]);
         assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
 
         tx.inputs[0].signature = [0xAB; 64];
-        ms_assert_rejected(tx.verify(&fixture.indexer));
+        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
     }
 
     #[test]
@@ -1426,8 +1479,8 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
-            fixture.policy.keys(),
-            &[(1, fixture.keys[0].sign(&digest).to_bytes())],
+            &fixture.keys,
+            &[(1, fixture.signers[0].sign(&digest).to_bytes())],
         );
 
         fixture.reject(witness);
@@ -1437,8 +1490,8 @@ mod tests {
     fn test_multisig_duplicate_signature_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
-        let signature = fixture.keys[0].sign(&digest).to_bytes();
-        let witness = ms_assemble_witness(fixture.policy.keys(), &[(1, signature), (2, signature)]);
+        let signature = fixture.signers[0].sign(&digest).to_bytes();
+        let witness = ms_assemble_witness(&fixture.keys, &[(1, signature), (2, signature)]);
 
         fixture.reject(witness);
     }
@@ -1448,10 +1501,10 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
-            fixture.policy.keys(),
+            &fixture.keys,
             &[
-                (3, fixture.keys[2].sign(&digest).to_bytes()),
-                (1, fixture.keys[0].sign(&digest).to_bytes()),
+                (3, fixture.signers[2].sign(&digest).to_bytes()),
+                (1, fixture.signers[0].sign(&digest).to_bytes()),
             ],
         );
 
@@ -1463,14 +1516,10 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
+            &[fixture.keys[1], fixture.keys[1], fixture.keys[2]],
             &[
-                fixture.policy.keys()[1],
-                fixture.policy.keys()[1],
-                fixture.policy.keys()[2],
-            ],
-            &[
-                (1, fixture.keys[0].sign(&digest).to_bytes()),
-                (2, fixture.keys[1].sign(&digest).to_bytes()),
+                (1, fixture.signers[0].sign(&digest).to_bytes()),
+                (2, fixture.signers[1].sign(&digest).to_bytes()),
             ],
         );
 
@@ -1482,14 +1531,10 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let digest = fixture.digest();
         let witness = ms_assemble_witness(
+            &[fixture.keys[2], fixture.keys[1], fixture.keys[0]],
             &[
-                fixture.policy.keys()[2],
-                fixture.policy.keys()[1],
-                fixture.policy.keys()[0],
-            ],
-            &[
-                (1, fixture.keys[0].sign(&digest).to_bytes()),
-                (2, fixture.keys[1].sign(&digest).to_bytes()),
+                (1, fixture.signers[0].sign(&digest).to_bytes()),
+                (2, fixture.signers[1].sign(&digest).to_bytes()),
             ],
         );
 
@@ -1499,11 +1544,11 @@ mod tests {
     #[test]
     fn test_multisig_mismatched_commitment_rejected() {
         let mut fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut output = fixture.policy.script_output(MS_AMOUNT);
+        let mut output = fixture.output();
         output.commitment = [0xAA; 32];
         fixture.indexer.insert(fixture.utxo_id, output);
 
-        let tx = fixture.spend(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]);
+        let tx = fixture.spend(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
 
         ms_assert_rejected(tx.verify(&fixture.indexer));
     }
@@ -1511,7 +1556,7 @@ mod tests {
     #[test]
     fn test_multisig_truncated_witness_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut witness = fixture.witness(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]).1;
+        let mut witness = fixture.witness(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
         witness.pop();
 
         fixture.reject(witness);
@@ -1520,7 +1565,7 @@ mod tests {
     #[test]
     fn test_multisig_trailing_witness_bytes_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut witness = fixture.witness(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]).1;
+        let mut witness = fixture.witness(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
         witness.push(0);
 
         fixture.reject(witness);
@@ -1529,7 +1574,7 @@ mod tests {
     #[test]
     fn test_multisig_wrong_sighash_rejected() {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
-        let mut tx = fixture.spend(&[(1, &fixture.keys[0]), (2, &fixture.keys[1])]);
+        let mut tx = fixture.spend(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
         // Change the outputs after signing so the sighash no longer matches.
         tx.outputs = vec![Output::new_v1(MS_AMOUNT, &[1u8; 32], &[2u8; 32])];
 
@@ -1542,10 +1587,10 @@ mod tests {
         let digest = fixture.digest();
         let outsider = ms_key(9);
         let witness = ms_assemble_witness(
-            fixture.policy.keys(),
+            &fixture.keys,
             &[
                 (1, outsider.sign(&digest).to_bytes()),
-                (2, fixture.keys[1].sign(&digest).to_bytes()),
+                (2, fixture.signers[1].sign(&digest).to_bytes()),
             ],
         );
 
@@ -1555,7 +1600,7 @@ mod tests {
     fn ms_verify_script(script: &[u8]) {
         let utxo_id = OutputId::new([7u8; 32], 0);
         let mut indexer = MockIndexer::default().with_balance_check();
-        indexer.insert(utxo_id, ms_script_output(MS_AMOUNT, script));
+        indexer.insert(utxo_id, ms_raw_script_output(MS_AMOUNT, script));
 
         let input = Input::builder()
             .with_output_id(utxo_id)

@@ -33,9 +33,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let public_key = config.public_key();
 
     // Create a ledger
-    // Index every output, not just the node's own wallet. Address queries are how
-    // wallets find their UTXOs and how `multisig::prepare` finds policy outputs;
-    // restricting the index to the node's key makes both invisible to clients.
+    // Index every output, not just the node's own wallet. Address queries are
+    // how wallets find their UTXOs; restricting the index to the node's key
+    // makes those outputs invisible to clients.
     let mut indexer = config
         .index_db_path()
         .map(RedbIndexer::from)

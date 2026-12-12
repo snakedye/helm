@@ -5,13 +5,11 @@ use serde::{Deserialize, Serialize};
 mod block;
 pub mod ledger;
 pub mod miner;
-pub mod multisig;
 mod transaction;
 pub mod vm;
 
 pub use block::*;
 use const_hex as hex;
-pub use multisig::{MultisigError, MultisigPolicy};
 pub use transaction::*;
 
 pub use ed25519_dalek::Signer;

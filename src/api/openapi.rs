@@ -75,9 +75,7 @@ pub fn document() -> OpenApi {
             "/peers": { "get": { "summary": "Connected peers", "responses": {} } },
             "/peers/dial": { "post": { "summary": "Dial a peer", "responses": {} } },
             "/version": { "get": { "summary": "Node version", "responses": {} } },
-            "/openapi.json": { "get": { "summary": "This document", "responses": {} } },
-            "/multisig/plan": { "post": { "summary": "Plan a multisig spend", "responses": {} } },
-            "/multisig/spend": { "post": { "summary": "Assemble a multisig spend", "responses": {} } }
+            "/openapi.json": { "get": { "summary": "This document", "responses": {} } }
         }
     }))
     .expect("static OpenAPI paths are valid");

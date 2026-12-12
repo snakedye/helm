@@ -84,7 +84,7 @@ These hazards shape every script below.
 
 ## Design A: Spilman one-way channel
 
-A payer A streams payments to a payee B (BIP 65, "Payment Channels"). A 29-byte version 2 script holds the whole policy. It needs no ADR 0009 and no consensus change beyond the `OP_CHECKMULTISIG` that `helm-core` already implements (`helm-core/src/multisig.rs:13-19`).
+A payer A streams payments to a payee B (BIP 65, "Payment Channels"). A 29-byte version 2 script holds the whole policy. It needs no ADR 0009 and no consensus change beyond the `OP_CHECKMULTISIG` that `helm-core` already implements (ADR 0003 and ADR 0006).
 
 ```text
 F: funding (A's inputs) ──► O_F  v2  data = S_spilman(T)   commitment = H(sort(pkA, pkB))
@@ -101,7 +101,7 @@ OP_PUSH_BYTE 0 OP_OUT_DATA OP_READ_BYTE OP_FALSE OP_EQUAL   ; payment = out0.dat
 OP_ADD OP_FALSE OP_GREATER OP_VERIFY             ; expired || payment
 ```
 
-- **Funding:** the witness is `pk_sorted_1 || pk_sorted_2 || sig_1 || sig_2`, as built by `MultisigPolicy::witness` (`helm-core/src/multisig.rs:310-343`). The output is built by hand like `MultisigPolicy::script_output`, with the extended script (`helm-core/src/multisig.rs:291-294`).
+- **Funding:** the witness is `pk_sorted_1 || pk_sorted_2 || sig_1 || sig_2`, built by the wallet as sorted keys followed by signatures. The output is built with `Output::new_v2_with_commitment` and the extended script (ADR 0006).
 - **Update:** A signs a new `P_x` for each payment and sends `sig_A`. B keeps only the highest one.
 - **Close:** B adds `sig_B` and broadcasts. A cannot broadcast a payment without `sig_B`. Before `T`, A cannot broadcast `R`, because `R`'s output 0 is marked.
 - **Refund and dispute:** none. B must close before `T`, after which A can broadcast `R`. Both sign `R` before A signs `F`, which works because `F`'s hash does not depend on `F`'s signatures.
@@ -308,7 +308,7 @@ Ranked by how much they block channels.
 3. **Version 3 has no spend-time arguments.** No second signature can be passed in, and `OP_CHECKMULTISIG` cannot succeed in version 3. The workaround is a carrier output (D1) or version 2's 32-byte script. See D2.
 4. **Version 3 forces a Sighash All key signature.** Floating signatures need the public-secret key workaround. D3 closes this gap, and gaps 2 and 3 for channels, by moving the signature check from `p2wsh()` into the witness.
 5. **No in-block parent and child.** There is no child-pays-for-parent, every close step takes at least one block, and the mempool holds no unconfirmed chains (`helm-core/src/block.rs:305-307`, `helm-net/src/node/mempool.rs:162-163`). Fees must be agreed in advance, or the design must sign over **Sighash Out** or templates so that inputs can be added.
-6. **Version 2 Transaction Hash malleability.** `Input.public_key` is in the Transaction Hash (`helm-core/src/transaction.rs:517`), but a `MultisigPolicy` spend never reads it (`helm-core/src/multisig.rs:29-30`). The version 2 witness is also outside the Sighash. A relayer can therefore change the hash of a 2-of-2 spend. The probe `hazard_v2_multisig_txid_malleable` confirms this. Any pre-signed child of a version 2 spend is at risk, so funding and commitment paths should use a FROST key in version 1 or 3, or a script that pins `OP_PUSH_PK`.
+6. **Version 2 Transaction Hash malleability.** `Input.public_key` is in the Transaction Hash (`helm-core/src/transaction.rs:517`), but a multisig spend never reads it (ADR 0006). The version 2 witness is also outside the Sighash. A relayer can therefore change the hash of a 2-of-2 spend. The probe `hazard_v2_multisig_txid_malleable` confirms this. Any pre-signed child of a version 2 spend is at risk, so funding and commitment paths should use a FROST key in version 1 or 3, or a script that pins `OP_PUSH_PK`.
 7. **Height opcodes read the tip.** `OP_PUSH_HEIGHT` is not the height of the block being validated, and on a side branch it is another chain's height (`helm-core/src/vm/mod.rs:430-436`). Timelocks count from the tip, one below the including block's height, and on a side branch they are not a pure function of the block's ancestry. Proposed fix: pass the validated block's height into the VM.
 8. **Script ergonomics.** `OP_VERIFY` accepts `U64(0)`. `OP_IF` does not nest and has no `OP_ELSE`. There is no boolean AND or OR, and no `OP_PICK` or `OP_OVER`. None of these blocks a design, but each makes covenant scripts easier to get wrong.
 9. **Unknown opcodes end the script instead of failing it** (`helm-core/src/vm/scanner.rs:133`). Every proposed opcode needs this fixed first (ADR 0003).
@@ -373,7 +373,7 @@ D3 ran in a second copy that also had `OP_SIGHASH_ALL, OP_VERIFYSIG` removed fro
 - `helm-core/src/vm/mod.rs:23-66`: `p2pkh`, `p2wsh`, `check_sig_script`.
 - `helm-core/src/vm/mod.rs:355-471`: introspection, heights, and sighash opcodes. `474-595`: `OP_CHECKSIG` and `OP_CHECKMULTISIG`. `603-692`: comparisons, `OP_CAT`, `OP_SPLIT`, arithmetic, `OP_IF`.
 - `helm-core/src/vm/op.rs:13-76`: opcode set. `helm-core/src/vm/scanner.rs:46-49`, `80-133`: immediates and macros.
-- `helm-core/src/multisig.rs:13-30`, `291-369`: `MultisigPolicy`.
+- `docs/adr/0006-checkmultisig-stack-operands.md`: multisig stack operands and witness layout.
 - `helm-core/src/block.rs:290-307`: lead-output version check and pre-block transaction validation.
 - `helm-db/src/indexer.rs:277-323`, `363-372`, `478-482`: UTXO updates, verify before apply, heights.
 - `helm-net/src/node/mempool.rs:149-205`: mempool verification and replace-by-fee-rate.

@@ -1,5 +1,10 @@
 # Wallet API Design Spec — Stage 1
 
+> Update 2026-12-11: the core multisig module, its CLI commands, and the
+> `/multisig/plan` and `/multisig/spend` endpoints were removed. References to
+> those endpoints below are historical; the `OP_CHECKMULTISIG` primitive is
+> still available for wallet-defined schemes.
+
 ## Summary
 
 Extend the Helm node's HTTP API into a wallet-facing Tier 1 without changing consensus except for one approved validation safety fix. Stage 1 adds transaction status/lookup/outputs, validation, planning, sighash, address balance/UTXOs/derivation, fee estimation, mempool statistics, block latest/by-hash, peers, request hardening, JSON errors, OpenAPI, a mempool spend index with fee-rate conflict priority, and a shared block-acceptance path that quarantines the node on a fork instead of writing it.
@@ -619,7 +624,7 @@ Middleware order, outermost first: request ID → error-body finalizer → CORS/
 | GET | `/version` | no | `200` |
 | GET | `/openapi.json` | no | `200` |
 
-Existing routes retained with path and success-body compatibility: `/`, `/info`, `/transactions/{hash}/confirmations`, `/transactions/{hash}/block`, `/outputs/search`, `/multisig/plan`, `/multisig/spend`. Two response contracts change: `/confirmations` gains the canonicality check (unknown/orphaned still returns `{ "confirmations": 0 }`), and `GET /blocks/{hash}` returns `404 block_not_found` instead of `400` for an unknown hash. `GET /mempool` is listed for OpenAPI registration only; `POST /transactions` adds the headers below.
+Existing routes retained with path and success-body compatibility: `/`, `/info`, `/transactions/{hash}/confirmations`, `/transactions/{hash}/block`, `/outputs/search`. Two response contracts change: `/confirmations` gains the canonicality check (unknown/orphaned still returns `{ "confirmations": 0 }`), and `GET /blocks/{hash}` returns `404 block_not_found` instead of `400` for an unknown hash. `GET /mempool` is listed for OpenAPI registration only; `POST /transactions` adds the headers below.
 
 Not registered in Stage 1: `/addresses/{address}/history`, `/blocks?height=`, `/blocks?from_height=`, `/blocks/{hash}/full`, `/blocks/{hash}/transactions`, `/utxos/reservations`, `/utxos/reservations/{id}`, and `/events`. `GET /transactions/{hash}/outputs` has no `include_spent` parameter.
 
@@ -710,7 +715,7 @@ Request rules:
 - `change_address` defaults to `from_addresses[0]`; required when `from_addresses` is empty.
 - `recipients` must be non-empty and every amount must be `> 0`; otherwise `400`.
 - `fee_rate` is optional. If omitted, the node uses the current suggested fee rate (the same value `GET /fees` returns, including `HELM_MIN_RELAY_FEE_RATE` when the mempool is empty). If supplied, it must be finite and `0.0..=1_000_000.0`; otherwise `400`. Never default to `0.0` silently.
-- Plan supports V1/P2PKH inputs only. Candidates from `from_addresses` are filtered to V1 outputs; V2/V3 candidates are ignored. Pinned V2/V3 outputs return `422 unsupported_input_version`. Multisig spends use `/multisig/plan` and `/multisig/spend`.
+- Plan supports V1/P2PKH inputs only. Candidates from `from_addresses` are filtered to V1 outputs; V2/V3 candidates are ignored. Pinned V2/V3 outputs return `422 unsupported_input_version`. Multisig spends are built by wallets; the node exposes no multisig plan/spend endpoints.
 - Candidates spent in the mempool are excluded.
 - Pinned inputs are validated for existence, mempool-spend, and V1 output version:
   - `get_output` returns `Some` → unspent.

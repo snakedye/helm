@@ -347,9 +347,7 @@ pub fn router(state: RpcClient, config: ApiConfig) -> Router {
         .route("/peers", get(get_peers))
         .route("/peers/dial", post(dial_peer))
         .route("/version", get(get_version))
-        .route("/openapi.json", get(get_openapi))
-        .route("/multisig/plan", post(plan_multisig))
-        .route("/multisig/spend", post(spend_multisig));
+        .route("/openapi.json", get(get_openapi));
 
     // Deterministic slow handler for the timeout test. Debug builds only, and
     // only when explicitly enabled.
@@ -588,20 +586,6 @@ async fn send_raw_tx(
     }
 
     Ok((StatusCode::CREATED, headers, Json(outcome.hash)).into_response())
-}
-
-async fn plan_multisig(
-    State(client): State<RpcClient>,
-    ApiJson(request): ApiJson<protocol::MultisigSpend>,
-) -> Result<Json<protocol::MultisigPlan>, ApiError> {
-    Ok(Json(client.plan_multisig(request).await?))
-}
-
-async fn spend_multisig(
-    State(client): State<RpcClient>,
-    ApiJson(request): ApiJson<protocol::MultisigSpendRequest>,
-) -> Result<Json<Transaction>, ApiError> {
-    Ok(Json(client.spend_multisig(request).await?))
 }
 
 async fn get_peers(State(client): State<RpcClient>) -> Result<Json<PeerList>, ApiError> {

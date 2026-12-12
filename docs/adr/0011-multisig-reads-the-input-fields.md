@@ -6,6 +6,10 @@ A **Multisig Policy** spend takes key 1 from `Input.public_key` and the **Signat
 
 accepted
 
+The reference `MultisigPolicy` implementation of this layout was later removed
+from `helm-core`. The script form remains available to wallets that want it;
+core provides no policy helper or transaction workflow.
+
 ## Context
 
 ADR 0006 made `OP_CHECKMULTISIG` a stack primitive and left `Input.public_key` and `Input.signature` unread by a multisig spend. Both fields are fixed width and always encoded, so each policy **Input** carries 96 bytes the script ignores. `build_spend_inputs` fills the key with key 1 only because the builder rejects an all-zero key (`helm-core/src/multisig.rs:589-591`).
