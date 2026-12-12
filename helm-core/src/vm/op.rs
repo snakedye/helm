@@ -30,6 +30,9 @@ pub mod r#const {
     pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of Output[index].
     pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of Output[index].
     pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U8 (truncated past 255).
+    pub const OP_SELF_VERSION: u8 = 0x27; // Pushes the version of the UTXO being spent as a U8.
+    pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of Output[index] as a U8.
+    pub const OP_LOCK_VERSION: u8 = 0x29; // Pops an expected U8 version and an actual U8 version; fails unless they match.
 
     // Sighash Operations
     pub const OP_SIGHASH_ALL: u8 = 0x30; // Pushes the sighash for all inputs and outputs onto the stack.
@@ -111,6 +114,8 @@ pub enum Op<'a> {
     SelfData,
     /// Pushes the Commitment of the UTXO being spent.
     SelfComm,
+    /// Pushes the version of the UTXO being spent as a `U8`.
+    SelfVersion,
     /// Pops a `U8` index, pushes Amount of Output[index].
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
@@ -126,8 +131,16 @@ pub enum Op<'a> {
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutComm,
+    /// Pops a `U8` index, pushes the version of Output[index] as a `U8`.
+    ///
+    /// The index is taken from the stack at runtime; the opcode itself carries
+    /// no immediate operand.
+    OutVersion,
     /// Pushes the number of outputs in the transaction as a `U8`, truncated past 255.
     OutCount,
+    /// Pops an expected `U8` version, then an actual `U8` version, and fails
+    /// unless they match. Neither value is pushed back.
+    LockVersion,
     /// Pushes the available supply recorded at the indexer's tip.
     Supply,
     /// Pushes the supply of the UTXO being spent onto the stack.
@@ -241,10 +254,13 @@ impl core::convert::TryFrom<u8> for Op<'_> {
             OP_SELF_AMT => Ok(Op::SelfAmt),
             OP_SELF_DATA => Ok(Op::SelfData),
             OP_SELF_COMM => Ok(Op::SelfComm),
+            OP_SELF_VERSION => Ok(Op::SelfVersion),
             OP_OUT_AMT => Ok(Op::OutAmt),
             OP_OUT_DATA => Ok(Op::OutData),
             OP_OUT_COMM => Ok(Op::OutComm),
+            OP_OUT_VERSION => Ok(Op::OutVersion),
             OP_OUT_COUNT => Ok(Op::OutCount),
+            OP_LOCK_VERSION => Ok(Op::LockVersion),
             OP_PUSH_SUPPLY => Ok(Op::Supply),
             OP_PUSH_HEIGHT => Ok(Op::Height),
             OP_SELF_HEIGHT => Ok(Op::SelfHeight),
@@ -298,10 +314,13 @@ impl From<Op<'_>> for u8 {
             Op::SelfAmt => OP_SELF_AMT,
             Op::SelfData => OP_SELF_DATA,
             Op::SelfComm => OP_SELF_COMM,
+            Op::SelfVersion => OP_SELF_VERSION,
             Op::OutAmt => OP_OUT_AMT,
             Op::OutData => OP_OUT_DATA,
             Op::OutComm => OP_OUT_COMM,
+            Op::OutVersion => OP_OUT_VERSION,
             Op::OutCount => OP_OUT_COUNT,
+            Op::LockVersion => OP_LOCK_VERSION,
             Op::Supply => OP_PUSH_SUPPLY,
             Op::Height => OP_PUSH_HEIGHT,
             Op::SelfHeight => OP_SELF_HEIGHT,
@@ -346,10 +365,13 @@ impl<'a> core::fmt::Display for Op<'a> {
             Op::SelfAmt => write!(f, "SelfAmt"),
             Op::SelfData => write!(f, "SelfData"),
             Op::SelfComm => write!(f, "SelfComm"),
+            Op::SelfVersion => write!(f, "SelfVersion"),
             Op::OutAmt => write!(f, "OutAmt"),
             Op::OutData => write!(f, "OutData"),
             Op::OutComm => write!(f, "OutComm"),
+            Op::OutVersion => write!(f, "OutVersion"),
             Op::OutCount => write!(f, "OutCount"),
+            Op::LockVersion => write!(f, "LockVersion"),
             Op::Supply => write!(f, "Supply"),
             Op::Height => write!(f, "Height"),
             Op::SelfHeight => write!(f, "SelfHeight"),
@@ -394,9 +416,11 @@ mod tests {
             Op::SelfAmt,
             Op::SelfData,
             Op::SelfComm,
+            Op::SelfVersion,
             Op::OutAmt,
             Op::OutData,
             Op::OutComm,
+            Op::OutVersion,
             Op::Supply,
             Op::SelfSupply,
             Op::Height,
@@ -426,6 +450,7 @@ mod tests {
             Op::ReadU32,
             Op::ReadByte,
             Op::SelfHeight,
+            Op::LockVersion,
         ];
 
         for &op in &all {

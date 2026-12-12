@@ -213,6 +213,27 @@ mod tests {
     }
 
     #[test]
+    fn scan_self_version() {
+        let bytes = [OP_SELF_VERSION];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::SelfVersion]);
+    }
+
+    #[test]
+    fn scan_out_version() {
+        let bytes = [OP_OUT_VERSION];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::OutVersion]);
+    }
+
+    #[test]
+    fn scan_lock_version() {
+        let bytes = [OP_LOCK_VERSION];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::LockVersion]);
+    }
+
+    #[test]
     fn eof_in_payload_returns_error() {
         let bytes = [OP_PUSH_U32, 1, 2]; // incomplete 4-byte payload
         let mut s = Scanner::new(&bytes);
