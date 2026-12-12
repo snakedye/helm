@@ -26,7 +26,7 @@ Every script in this note was run against `Transaction::verify` in a scratch cop
 
 The analysis uses `main` at `c591465`. `OP_CHECKMULTISIG` and `MultisigPolicy` landed with issue #47 and shipped in release 0.2.1 (commits `df93b3f`, `de96de4`). The code has no activation height or version gate for the opcode. The opcode's byte value is `0x89` (`helm-core/src/vm/op.rs:51`), and the scanner decodes its two immediates (`helm-core/src/vm/scanner.rs:105-113`). A node older than #47 still treats `0x89` as the end of the script and accepts the spend without checking it (`helm-core/src/vm/scanner.rs:133`). The removed module documentation warned against using the policy on a network until every validating node enforces the opcode; the same warning applies to any wallet-defined scheme. This note treats `OP_CHECKMULTISIG` as part of the current engine and carries that warning forward.
 
-[ADR 0009](../adr/0009-unbind-witness-output-data-from-the-address.md) is accepted but not implemented: `Output::new_v3` still hashes the **Output Data** into the **Address** (`helm-core/src/transaction.rs:430`). ADR 0010, "Keep Output and Input fields fixed-width; make only the Input Signature optional", exists only on the unmerged branch `adr/nullable-fields-tx` (commit `a66b2a9`), with status *proposed*.
+[ADR 0009](../adr/0009-unbind-witness-output-data-from-the-address.md) is accepted and implemented (issue #55): `Output::new_v3` hashes only the public key and the witness script, and the **Output Data** is a free parameter. ADR 0010, "Keep Output and Input fields fixed-width; make only the Input Signature optional", exists only on the unmerged branch `adr/nullable-fields-tx` (commit `a66b2a9`), with status *proposed*.
 
 ## How the current code spends a Multisig Policy
 
@@ -154,7 +154,7 @@ The VM reads only the current **Input** (`helm-core/src/vm/mod.rs:256-258`), and
 
 ### Use a version 3 Witness Output
 
-A version 3 **Address** commits to the witness: `H(pk || data || witness)` today and `H(pk || witness)` under ADR 0009 (`helm-core/src/transaction.rs:424-437`). Verification runs `p2wsh()` and then the witness as code (`helm-core/src/transaction.rs:590-596`). A signature added at spend time would change the **Address**. A spending signature also cannot exist before the **Output ID** is fixed, and the **Output ID** depends on a **Transaction Hash** that includes the witness. The only free spend-time value is `Input.signature`, which `p2wsh()` checks against the committed key. A version 3 **Address** is never a key-list hash, so `OP_CHECKMULTISIG` cannot succeed there either. Shared custody of a version 3 output needs a FROST key.
+A version 3 **Address** commits to the witness: `H(pk || witness)` since ADR 0009 (`Output::new_v3` in `helm-core/src/transaction.rs`). Verification runs `p2wsh()` and then the witness as code (`Transaction::verify`, version 3 arm). A signature added at spend time would change the **Address**. A spending signature also cannot exist before the **Output ID** is fixed, and the **Output ID** depends on a **Transaction Hash** that includes the witness. The only free spend-time value is `Input.signature`, which `p2wsh()` checks against the committed key. A version 3 **Address** is never a key-list hash, so `OP_CHECKMULTISIG` cannot succeed there either. Shared custody of a version 3 output needs a FROST key.
 
 ### Drop the unused signature field (ADR 0010)
 

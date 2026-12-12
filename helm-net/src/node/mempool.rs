@@ -354,7 +354,12 @@ mod tests {
     }
 
     fn spend_to(id: OutputId, amount: u64, tag: u8) -> Transaction {
-        let outputs = vec![Output::to_address(amount, &[tag; 32], &[0; 32])];
+        let outputs = vec![Output::to_address(
+            Version::ONE,
+            amount,
+            &[tag; 32],
+            &[0; 32],
+        )];
         let digest = sighash([&id], &outputs);
         let input = Input::builder()
             .with_output_id(id)
@@ -369,7 +374,12 @@ mod tests {
     }
 
     fn spend_many(ids: &[OutputId], amount: u64, tag: u8) -> Transaction {
-        let outputs = vec![Output::to_address(amount, &[tag; 32], &[0; 32])];
+        let outputs = vec![Output::to_address(
+            Version::ONE,
+            amount,
+            &[tag; 32],
+            &[0; 32],
+        )];
         let digest = sighash(ids.iter(), &outputs);
         let inputs = ids
             .iter()

@@ -773,7 +773,7 @@ loop:
       return plan
 ```
 
-`input_vsize = 81` for V1 inputs (`OutputId` 33 + `(32 + 64) / 2`). `recipient_vsize = 73` for non-zero V1 outputs. `change_output = Output::to_address(change, change_address, &[0; 32])`. `sighash = helm_core::sighash(selected_ids.iter(), outputs.iter())`.
+`input_vsize = 81` for V1 inputs (`OutputId` 33 + `(32 + 64) / 2`). `recipient_vsize = 73` for non-zero V1 outputs. `change_output = Output::to_address(Version::ONE, change, change_address, &[0; 32])`. `sighash = helm_core::sighash(selected_ids.iter(), outputs.iter())`.
 
 `insufficient_funds.required` is `recipient_total + fee_no_change` computed with all eligible candidates selected. For the UTXO-1000/recipient-1000/rate-1.0 case, one input plus one recipient is 154 vbytes, so `required = 1000 + 154 = 1154`. `available` is the sum of all eligible candidates after filtering.
 

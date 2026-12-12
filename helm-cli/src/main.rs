@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use const_hex as hex;
 use helm_core::{
-    Hash, Input, Output, Transaction, TransactionHash, commitment, keypair,
+    Hash, Input, Output, Transaction, TransactionHash, Version, commitment, keypair,
     ledger::{OutputEntry, Query},
     sighash,
 };
@@ -168,7 +168,7 @@ fn cmd_send_to(peer: &str, secret_key: &str, address_hex: Option<&String>, amoun
 
     // --- Build transaction ---
     let data: Hash = [0u8; 32];
-    let to_remote = Output::to_address(amount, &recipient_address, &data);
+    let to_remote = Output::to_address(Version::ONE, amount, &recipient_address, &data);
     let change = balance.saturating_sub(amount);
     let to_self = Output::new_v1(change, &public_key, &data);
     let new_outputs = vec![to_remote, to_self];

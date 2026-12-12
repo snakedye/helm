@@ -51,6 +51,8 @@ pub enum TransactionError {
     InvalidVersion(u8),
     /// Witness script is too large.
     InvalidWitnessSize,
+    /// The input has no witness script.
+    EmptyWitness,
     /// The transaction has no inputs.
     MissingInputs,
     /// Number of inputs exceeds maximum allowed.
@@ -88,6 +90,9 @@ impl fmt::Display for TransactionError {
                     "Witness data size exceeds maximum allowed ({} bytes)",
                     MAX_WITNESS_SIZE
                 )
+            }
+            TransactionError::EmptyWitness => {
+                write!(f, "Input contains no witness script")
             }
             TransactionError::MissingInputs => {
                 write!(f, "Transaction contains no inputs")
@@ -362,19 +367,22 @@ impl Output {
         }
     }
 
-    /// Creates a new ONE output locked to a pre-computed address (commitment hash).
+    /// Creates an output locked to a pre-computed address (commitment hash).
     ///
-    /// Use this when you only have the recipient's public key hash (address)
-    /// rather than their full public key.
+    /// Use this when you only have the recipient's address rather than the full
+    /// public key or witness script. The output is built verbatim for the given
+    /// version: no check is made that the address matches the data or that the
+    /// version's spending condition can be satisfied.
     ///
     /// # Arguments
     ///
+    /// * `version` - The version of the output to build.
     /// * `amount` - The amount for the output.
     /// * `address` - The recipient's address (commitment hash).
     /// * `data` - Associated data for the output.
-    pub fn to_address(amount: u64, address: &Hash, data: &Hash) -> Self {
+    pub fn to_address(version: Version, amount: u64, address: &Hash, data: &Hash) -> Self {
         Self {
-            version: Version::ONE,
+            version,
             amount,
             data: *data,
             commitment: *address,
@@ -413,21 +421,35 @@ impl Output {
         }
     }
 
-    /// Creates a new V3 output (SegWit style).
+    /// Creates a new V3 (Witness) output.
+    ///
+    /// The **Address** commits to `public_key` and `witness_script` only. The
+    /// `data` is retained as the output's parameters but is not bound by the
+    /// Address; whoever funds the output chooses it.
     ///
     /// # Arguments
     ///
     /// * `amount` - The amount for the output.
     /// * `public_key` - The public key for the output.
-    /// * `data` - Associated data for the output (typically a hash).
+    /// * `data` - Parameters for the witness script.
     /// * `witness_script` - The witness script for the output.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `witness_script` is empty: `H(public_key)` would be an
+    /// unspendable Address because the spend-time witness check rejects an
+    /// empty witness.
     pub fn new_v3(
         amount: u64,
         public_key: &PublicKey,
         data: &[u8; 32],
         witness_script: &[u8],
     ) -> Self {
-        let commitment = commitment(public_key, [data.as_slice(), witness_script]);
+        assert!(
+            !witness_script.is_empty(),
+            "witness script must not be empty"
+        );
+        let commitment = commitment(public_key, [witness_script]);
         Self {
             version: Version::THREE,
             amount,
@@ -589,6 +611,9 @@ impl Transaction {
                 }
                 Version::THREE => {
                     // V3 transactions support segwit
+                    if input.witness.is_empty() {
+                        return Err(TransactionError::EmptyWitness);
+                    }
                     if input.witness.len() > MAX_WITNESS_SIZE {
                         return Err(TransactionError::InvalidWitnessSize);
                     }
@@ -666,8 +691,9 @@ mod tests {
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
             op::r#const::{
-                OP_CHECKMULTISIG, OP_CLONE, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA, OP_PUSH_BYTE,
-                OP_PUSH_WITNESS, OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY,
+                OP_CHECKMULTISIG, OP_CLONE, OP_EQUAL, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA,
+                OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_WITNESS, OP_RETURN, OP_SELF_DATA,
+                OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY,
             },
             p2pkh, p2wsh,
         },
@@ -1188,25 +1214,41 @@ mod tests {
     }
 
     #[test]
+    fn test_new_v3_address_commits_public_key_and_witness_only() {
+        let public_key = [7u8; 32];
+        let witness = p2pkh().to_vec();
+        let first = Output::new_v3(42, &public_key, &[1u8; 32], &witness);
+        let second = Output::new_v3(42, &public_key, &[2u8; 32], &witness);
+
+        assert_eq!(first.address(), second.address());
+        assert_eq!(
+            first.address(),
+            &commitment(&public_key, [witness.as_slice()])
+        );
+        assert_ne!(first.data(), second.data());
+    }
+
+    #[test]
+    #[should_panic(expected = "witness script must not be empty")]
+    fn test_new_v3_rejects_empty_witness_script() {
+        Output::new_v3(42, &[7u8; 32], &[1u8; 32], &[]);
+    }
+
+    #[test]
     fn test_transaction_verify_v3_invalid_witness_script() {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
         let pubkey = signing_key.verifying_key().to_bytes();
 
-        let witness = p2pkh().to_vec();
-        let bad_data = [0u8; 32]; // does NOT match blake2s(witness)
-        let commitment = commitment(&pubkey, None);
+        // The Address commits to the p2pkh script, but the spend supplies a
+        // different script. Output Data is no longer part of the Address.
+        let witness = p2wsh().to_vec();
         let amount = 42;
 
         let utxo_id = OutputId::new([1u8; 32], 0);
         let mut indexer = MockIndexer::default().with_balance_check();
         indexer.insert(
             utxo_id,
-            Output {
-                version: Version::THREE,
-                amount,
-                data: bad_data,
-                commitment,
-            },
+            Output::new_v3(amount, &pubkey, &[0u8; 32], p2pkh()),
         );
 
         let new_outputs = vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])];
@@ -1294,6 +1336,81 @@ mod tests {
             Err(TransactionError::Execution { .. }) => {}
             other => panic!("Expected Execution error, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_transaction_verify_v3_same_address_uses_each_outputs_own_data() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let amount = 42;
+
+        // The witness script enforces its parameters with OP_SELF_DATA. Both
+        // outputs use the same Address but carry different parameters.
+        let expected_data = [9u8; 32];
+        let mut witness = vec![OP_SELF_DATA, OP_PUSH_BYTES, 32];
+        witness.extend_from_slice(&expected_data);
+        witness.extend_from_slice(&[OP_EQUAL, OP_VERIFY, OP_RETURN]);
+
+        let matching = Output::new_v3(amount, &pubkey, &expected_data, &witness);
+        let mismatched = Output::new_v3(amount, &pubkey, &[8u8; 32], &witness);
+        assert_eq!(matching.address(), mismatched.address());
+        assert_ne!(matching.data(), mismatched.data());
+
+        let outputs = vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])];
+        let spend = |utxo_id| {
+            let sighash = sighash(&[utxo_id], &outputs);
+            Input::builder()
+                .with_output_id(utxo_id)
+                .with_witness(witness.clone())
+                .sign(signing_key.as_bytes(), sighash)
+                .build()
+                .unwrap()
+        };
+
+        let matching_id = OutputId::new([1u8; 32], 0);
+        let mismatched_id = OutputId::new([2u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(matching_id, matching);
+        indexer.insert(mismatched_id, mismatched);
+
+        let tx = Transaction::new(vec![spend(matching_id)], outputs.clone());
+        assert_eq!(tx.verify(&indexer), Ok(()));
+
+        let tx = Transaction::new(vec![spend(mismatched_id)], outputs);
+        assert!(matches!(
+            tx.verify(&indexer),
+            Err(TransactionError::Execution { .. })
+        ));
+    }
+
+    #[test]
+    fn test_transaction_verify_v3_rejects_empty_witness() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let witness = p2wsh().to_vec();
+        let amount = 42;
+
+        let utxo_id = OutputId::new([1u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(
+            utxo_id,
+            Output::new_v3(amount, &pubkey, &[0u8; 32], &witness),
+        );
+
+        let outputs = vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])];
+        let sighash = sighash(&[utxo_id], &outputs);
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .with_witness(vec![])
+            .sign(signing_key.as_bytes(), sighash)
+            .build()
+            .unwrap();
+        let spending_tx = Transaction::new(vec![input], outputs);
+
+        assert_eq!(
+            spending_tx.verify(&indexer),
+            Err(TransactionError::EmptyWitness)
+        );
     }
 
     // ---- Multisig (issue #47) ----

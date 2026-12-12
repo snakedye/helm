@@ -9,7 +9,9 @@
 //! ```
 
 use const_hex as hex;
-use helm_core::{Hash, Input, Output, SecretKey, Transaction, commitment, keypair, sighash};
+use helm_core::{
+    Hash, Input, Output, SecretKey, Transaction, Version, commitment, keypair, sighash,
+};
 use helm_net::protocol::{
     AddressSummary, DeriveAddressResponse, FeeEstimate, NodeInfo, NodeStatus, SighashResponse,
     TransactionPlan, TransactionStatus,
@@ -262,7 +264,12 @@ fn api_plan_and_broadcast_flow() {
     for round in 0..2u8 {
         let tx = Transaction::new(
             Vec::new(),
-            vec![Output::to_address(0, &miner_address, &[round; 32])],
+            vec![Output::to_address(
+                Version::ONE,
+                0,
+                &miner_address,
+                &[round; 32],
+            )],
         );
         let response = node.post_json("/transactions", &tx);
         assert_eq!(response.status(), reqwest::StatusCode::CREATED);

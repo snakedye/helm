@@ -752,7 +752,14 @@ where
     let recipient_outputs: Vec<Output> = request
         .recipients
         .iter()
-        .map(|payment| Output::to_address(payment.amount, &payment.address, &payment.data))
+        .map(|payment| {
+            Output::to_address(
+                Version::ONE,
+                payment.amount,
+                &payment.address,
+                &payment.data,
+            )
+        })
         .collect();
     let recipient_total: u64 = request.recipients.iter().map(|p| p.amount).sum();
     let recipient_vsize: u64 = recipient_outputs
@@ -787,7 +794,12 @@ where
             if request.recipients.len() < PLAN_CAP && change > ceil_rate(fee_rate, V1_OUTPUT_VSIZE)
             {
                 let mut outputs = recipient_outputs.clone();
-                outputs.push(Output::to_address(change, &change_address, &[0u8; 32]));
+                outputs.push(Output::to_address(
+                    Version::ONE,
+                    change,
+                    &change_address,
+                    &[0u8; 32],
+                ));
                 (outputs, fee_with_change, vsize_with_change, change)
             } else {
                 no_change()
@@ -2161,7 +2173,10 @@ mod tests {
     }
 
     fn v1(id: OutputId, amount: u64, tag: u8) -> (OutputId, Output) {
-        (id, Output::to_address(amount, &address(tag), &[0; 32]))
+        (
+            id,
+            Output::to_address(Version::ONE, amount, &address(tag), &[0; 32]),
+        )
     }
 
     fn payment(tag: u8, amount: u64) -> Payment {
@@ -2380,11 +2395,11 @@ mod tests {
             ),
             (
                 OutputId::new(tx_hash, 1),
-                Output::to_address(2, &[2; 32], &[0; 32]),
+                Output::to_address(Version::ONE, 2, &[2; 32], &[0; 32]),
             ),
             (
                 OutputId::new(tx_hash, 255),
-                Output::to_address(3, &[3; 32], &[0; 32]),
+                Output::to_address(Version::ONE, 3, &[3; 32], &[0; 32]),
             ),
         ]);
 
@@ -2403,7 +2418,7 @@ mod tests {
             Vec::new(),
             vec![
                 Output::new_v0(0, &[0; 32], &[0; 32]),
-                Output::to_address(7, &[2; 32], &[0; 32]),
+                Output::to_address(Version::ONE, 7, &[2; 32], &[0; 32]),
             ],
         );
         let mempool = StubMempool::with_transactions(vec![tx.clone()]);
@@ -2452,7 +2467,10 @@ mod tests {
     fn status_confirmed_pending_and_unknown() {
         let genesis = metadata([10; 32], [0; 32], 0);
         let mut tip = metadata([11; 32], [10; 32], 1);
-        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let tx = Transaction::new(
+            vec![],
+            vec![Output::to_address(Version::ONE, 1, &[7; 32], &[0; 32])],
+        );
         tip.lead_output = OutputId::new(tx.hash(), 0);
         let mut block = Block::new(Version::ONE, [10; 32]);
         block.transactions.push(tx.clone());
@@ -2467,7 +2485,10 @@ mod tests {
         assert_eq!(status.confirmations, 1);
         assert_eq!(status.block_hash, Some(tip.hash));
 
-        let pending = Transaction::new(vec![], vec![Output::to_address(2, &[8; 32], &[0; 32])]);
+        let pending = Transaction::new(
+            vec![],
+            vec![Output::to_address(Version::ONE, 2, &[8; 32], &[0; 32])],
+        );
         let mempool = StubMempool::with_transactions(vec![pending.clone()]);
         let status = transaction_status(&indexer, &mempool, pending.hash()).unwrap();
         assert_eq!(status.status, TxStatus::Pending);
@@ -2484,7 +2505,10 @@ mod tests {
         let fork = metadata([12; 32], [10; 32], 1);
 
         let canonical = Block::new(Version::ONE, [10; 32]);
-        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let tx = Transaction::new(
+            vec![],
+            vec![Output::to_address(Version::ONE, 1, &[7; 32], &[0; 32])],
+        );
         let mut fork_block = Block::new(Version::ONE, [10; 32]);
         fork_block.transactions.push(tx.clone());
 
@@ -2507,7 +2531,10 @@ mod tests {
         let tip = metadata([11; 32], [10; 32], 1);
         let fork = metadata([12; 32], [10; 32], 1);
 
-        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let tx = Transaction::new(
+            vec![],
+            vec![Output::to_address(Version::ONE, 1, &[7; 32], &[0; 32])],
+        );
         let mut canonical = Block::new(Version::ONE, [10; 32]);
         canonical.transactions.push(tx.clone());
         let mut fork_block = Block::new(Version::ONE, [10; 32]);
@@ -2534,7 +2561,10 @@ mod tests {
         let fork = metadata([12; 32], [10; 32], 1);
 
         let canonical = Block::new(Version::ONE, [10; 32]);
-        let tx = Transaction::new(vec![], vec![Output::to_address(1, &[7; 32], &[0; 32])]);
+        let tx = Transaction::new(
+            vec![],
+            vec![Output::to_address(Version::ONE, 1, &[7; 32], &[0; 32])],
+        );
         let mut fork_block = Block::new(Version::ONE, [10; 32]);
         fork_block.transactions.push(tx.clone());
 

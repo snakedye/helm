@@ -39,6 +39,10 @@ pub const fn p2pkh() -> &'static [u8] {
 }
 
 /// Returns a standard pay to witness script hash script.
+///
+/// The commitment is `H(public_key || witness)`. The output's parameters are
+/// left for the witness script to read with `OP_SELF_DATA`; `Vm::run` starts a
+/// fresh stack for the witness run, so nothing carries over from this script to the witness run.
 pub const fn p2wsh() -> &'static [u8] {
     use op::r#const::*;
     &[
@@ -48,9 +52,7 @@ pub const fn p2wsh() -> &'static [u8] {
         // Verify commitment
         OP_SELF_COMM,
         OP_PUSH_WITNESS,
-        OP_SELF_DATA,
         OP_PUSH_PK,
-        OP_CAT,
         OP_CAT,
         OP_HASH_B2,
         OP_EQUAL,
@@ -429,10 +431,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .get_outputs()
                         .get(idx)
                         .ok_or_else(|| ExecError::new(op, &stack))?;
-                    return self.exec(
-                        iter,
-                        parent.push(StackValue::U8(output.version.inner())),
-                    );
+                    return self.exec(iter, parent.push(StackValue::U8(output.version.inner())));
                 }
                 Op::OutCount => {
                     // Push the number of outputs in the current transaction as a single byte.
@@ -1134,13 +1133,7 @@ mod tests {
         });
         let vm = create_vm(&indexer, 0, &transaction);
 
-        let self_code = [
-            OP_SELF_VERSION,
-            OP_PUSH_BYTE,
-            2,
-            OP_LOCK_VERSION,
-            OP_TRUE,
-        ];
+        let self_code = [OP_SELF_VERSION, OP_PUSH_BYTE, 2, OP_LOCK_VERSION, OP_TRUE];
         assert_eq!(vm.run(&self_code), Ok(OwnedStackValue::U8(1)));
 
         let out_code = [

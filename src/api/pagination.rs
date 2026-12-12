@@ -124,12 +124,12 @@ pub fn paginate_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helm_core::Output;
+    use helm_core::{Output, Version};
 
     fn entry(tx: u8, index: u8) -> WalletOutputEntry {
         WalletOutputEntry {
             id: OutputId::new([tx; 32], index),
-            output: Output::to_address(1, &[0; 32], &[0; 32]),
+            output: Output::to_address(Version::ONE, 1, &[0; 32], &[0; 32]),
             spent_in_mempool: false,
             pending: false,
         }

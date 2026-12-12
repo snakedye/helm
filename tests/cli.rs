@@ -14,7 +14,7 @@
 
 use const_hex as hex;
 use helm_core::{
-    Hash, Input, Output, PublicKey, SecretKey, Transaction, commitment, keypair,
+    Hash, Input, Output, PublicKey, SecretKey, Transaction, Version, commitment, keypair,
     ledger::{OutputEntry, Query},
     sighash,
 };
@@ -408,7 +408,7 @@ fn cli_broadcast() {
         .filter(|entry| entry.id.index == 0)
         .collect();
     let outputs = vec![
-        Output::to_address(4_000, &alice.address(), &DATA),
+        Output::to_address(Version::ONE, 4_000, &alice.address(), &DATA),
         Output::new_v1(6_000, &bob.public, &DATA),
     ];
     let digest = sighash(utxos.iter().map(|entry| &entry.id), &outputs);
@@ -452,7 +452,7 @@ fn api_mempool_lists_pending_transactions() {
     // accepted into the mempool without funding a wallet first.
     let tx = Transaction::new(
         Vec::new(),
-        vec![Output::to_address(0, &miner.address(), &DATA)],
+        vec![Output::to_address(Version::ONE, 0, &miner.address(), &DATA)],
     );
     let resp = node
         .http
