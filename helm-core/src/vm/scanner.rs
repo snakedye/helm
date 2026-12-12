@@ -48,6 +48,13 @@ impl<'a> Scanner<'a> {
         Some(u32::from_le_bytes(bytes))
     }
 
+    /// Fail the script: yield `Op::Err` and drop the remaining bytes, so that
+    /// nothing after the offending instruction is ever executed.
+    fn fail(&mut self) -> Option<Expr<'a>> {
+        self.bytes = &[];
+        Some(Op::Err.into())
+    }
+
     fn fail_eof(&mut self) -> Option<Expr<'a>> {
         self.bytes = &[];
         None
@@ -104,12 +111,7 @@ impl<'a> Iterator for Scanner<'a> {
             },
             OP_CHECKMULTISIG => match (self.read_u8(), self.read_u8()) {
                 (Some(m), Some(n)) => Some(Op::CheckMultisig(m, n).into()),
-                // A truncated multisig instruction must never be treated as a
-                // successful end of script.
-                _ => {
-                    self.bytes = &[];
-                    Some(Op::Err.into())
-                }
+                _ => self.fail(),
             },
             OP_PUSH_BYTES => match self.read_u8() {
                 Some(n) => match self.read_exact(n as usize) {
@@ -132,8 +134,10 @@ impl<'a> Iterator for Scanner<'a> {
                 None => self.fail_eof(),
             },
             OP_ENDPRAGMA => self.fail_eof(),
-            // For other single-byte opcodes rely on Op::try_from
-            other => Op::try_from(other).ok().map(Expr::from),
+            other => match Op::try_from(other) {
+                Ok(op) => Some(Expr::from(op)),
+                Err(_) => self.fail(),
+            },
         }
     }
 }
@@ -261,14 +265,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_opcode_ends_scan() {
-        // An unknown byte ends the script rather than failing it.
-        let bytes = [0x99u8];
-        let mut s = Scanner::new(&bytes);
-        match s.next() {
-            None => {}
-            _ => panic!("expected None, got Expr"),
-        }
+    fn unknown_opcode_fails_scan() {
+        // An unknown byte fails the script and drops everything after it.
+        let bytes = [OP_TRUE, 0x99u8, OP_TRUE];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::PushByte(1), Op::Err]);
+    }
+
+    #[test]
+    fn unknown_opcode_in_macro_fails_scan() {
+        let bytes = [OP_CLONE, 2, 0x99u8];
+        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        assert_eq!(collected, vec![Op::Err, Op::Err]);
     }
 
     #[test]

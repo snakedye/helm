@@ -39,15 +39,6 @@ pub const fn p2pkh() -> &'static [u8] {
 }
 
 /// Returns a standard pay to witness script hash script.
-///
-/// The commitment is `H(public_key || witness)`, and that is all this script
-/// checks. It does not check `Input.signature`: the witness script decides
-/// what, if anything, the signature must sign. A witness that wants a
-/// signature by the committed key over **Sighash All** starts with
-/// `OP_SIGHASH_ALL, OP_VERIFYSIG` (see [`check_sig_script`]). The output's
-/// parameters are left for the witness script to read with `OP_SELF_DATA`;
-/// `Vm::run` starts a fresh stack for the witness run, so nothing carries over
-/// from this script to the witness run.
 pub const fn p2wsh() -> &'static [u8] {
     use op::r#const::*;
     &[
@@ -1671,5 +1662,18 @@ mod tests {
 
         assert!(vm.run(&missing_n).is_err());
         assert!(vm.run(&missing_both).is_err());
+    }
+
+    #[test]
+    fn test_unknown_opcode_fails_execution() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        // Unknown bytes fail the script rather than ending it successfully.
+        assert!(vm.run(&[0x99]).is_err());
+        assert!(vm.run(&[OP_TRUE, 0x99, OP_TRUE]).is_err());
+        // An unknown byte in an untaken branch is skipped, like any other op.
+        assert!(vm.run(&[OP_FALSE, OP_IF, 0x99, OP_ENDIF, OP_TRUE]).is_ok());
     }
 }
