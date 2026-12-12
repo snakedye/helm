@@ -693,7 +693,7 @@ mod tests {
             op::r#const::{
                 OP_CHECKMULTISIG, OP_CLONE, OP_EQUAL, OP_OUT_AMT, OP_OUT_COMM, OP_OUT_DATA,
                 OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_WITNESS, OP_RETURN, OP_SELF_DATA,
-                OP_SIGHASH_ALL, OP_SPLIT, OP_VERIFY,
+                OP_SIGHASH_ALL, OP_SIGHASH_OUT, OP_SPLIT, OP_VERIFY, OP_VERIFYSIG,
             },
             p2pkh, p2wsh,
         },
@@ -1273,69 +1273,21 @@ mod tests {
 
     #[test]
     fn test_transaction_verify_v3_valid_witness() {
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
-        let pubkey = signing_key.verifying_key().to_bytes();
-
-        let witness = p2wsh().to_vec();
-        let amount = 42;
-
-        let utxo_id = OutputId::new([1u8; 32], 0);
-        let mut indexer = MockIndexer::default().with_balance_check();
-        indexer.insert(utxo_id, Output::new_v3(amount, &pubkey, &[0; 32], &witness));
-
-        let new_outputs = vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])];
-        let sighash = sighash(&[utxo_id], &new_outputs);
-        let input = Input::builder()
-            .with_output_id(utxo_id)
-            .with_witness(witness)
-            .sign(signing_key.as_bytes(), sighash)
-            .build()
-            .unwrap();
-
-        let spending_tx = Transaction {
-            inputs: vec![input],
-            outputs: new_outputs,
-        };
-
-        match spending_tx.verify(&indexer) {
-            Ok(_) => {}
-            other => panic!("Expected Ok, got: {:?}", other),
-        }
+        // A witness that starts with `OP_SIGHASH_ALL, OP_VERIFYSIG` restores the
+        // pre-ADR 0012 rule: a valid signature by the committed key spends.
+        assert_eq!(
+            verify_v3_spend(&signature_checking_witness(), Signs::SighashAll),
+            Ok(())
+        );
     }
 
     #[test]
     fn test_transaction_verify_v3_invalid_signature() {
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
-        let pubkey = signing_key.verifying_key().to_bytes();
-
-        let witness = p2wsh().to_vec();
-        let amount = 42;
-
-        let utxo_id = OutputId::new([1u8; 32], 0);
-        let mut indexer = MockIndexer::default().with_balance_check();
-        indexer.insert(utxo_id, Output::new_v3(amount, &pubkey, &[0; 32], &witness));
-
-        let new_outputs = vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])];
-        let sighash = sighash(&[utxo_id], &new_outputs);
-
-        // Create an input with an invalid signature
-        let mut input = Input::builder()
-            .with_output_id(utxo_id)
-            .with_witness(witness)
-            .sign(signing_key.as_bytes(), sighash)
-            .build()
-            .unwrap();
-        input.signature[0] ^= 0xFF; // Corrupt the signature to make it invalid
-
-        let spending_tx = Transaction {
-            inputs: vec![input],
-            outputs: new_outputs,
-        };
-
-        match spending_tx.verify(&indexer) {
-            Err(TransactionError::Execution { .. }) => {}
-            other => panic!("Expected Execution error, got: {:?}", other),
-        }
+        // The same prefixed witness rejects a corrupted signature.
+        assert!(matches!(
+            verify_v3_spend(&signature_checking_witness(), Signs::CorruptedSighashAll),
+            Err(TransactionError::Execution { .. })
+        ));
     }
 
     #[test]
@@ -1411,6 +1363,83 @@ mod tests {
             spending_tx.verify(&indexer),
             Err(TransactionError::EmptyWitness)
         );
+    }
+
+    // ---- Version 3: the witness decides its own signature check ----
+
+    /// What the input of a version 3 spend signs.
+    #[derive(Clone, Copy)]
+    enum Signs {
+        /// Sighash All, as `OP_SIGHASH_ALL` pushes it.
+        SighashAll,
+        /// Sighash Out, as `OP_SIGHASH_OUT` pushes it.
+        SighashOut,
+        /// Sighash All with one bit of the signature flipped.
+        CorruptedSighashAll,
+    }
+
+    /// A witness that requires a valid Sighash All signature by the committed
+    /// key: the rule `p2wsh()` enforced before ADR 0012.
+    fn signature_checking_witness() -> Vec<u8> {
+        check_sig_script().to_vec()
+    }
+
+    /// Spends a version 3 output holding `witness` and returns the result of
+    /// `Transaction::verify`.
+    fn verify_v3_spend(witness: &[u8], signs: Signs) -> Result<(), TransactionError> {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let amount = 42;
+
+        let utxo_id = OutputId::new([1u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, Output::new_v3(amount, &pubkey, &[0; 32], witness));
+
+        let outputs = vec![Output::new_v1(amount, &[0u8; 32], &[0u8; 32])];
+        let digest = match signs {
+            Signs::SighashAll | Signs::CorruptedSighashAll => sighash([&utxo_id], &outputs),
+            Signs::SighashOut => sighash([], &outputs),
+        };
+        let mut input = Input::builder()
+            .with_output_id(utxo_id)
+            .with_witness(witness.to_vec())
+            .sign(signing_key.as_bytes(), digest)
+            .build()
+            .unwrap();
+        if let Signs::CorruptedSighashAll = signs {
+            input.signature[0] ^= 0xFF;
+        }
+
+        Transaction::new(vec![input], outputs).verify(&indexer)
+    }
+
+    #[test]
+    fn test_transaction_verify_v3_witness_without_signature_check_ignores_signature() {
+        // The Address owner is responsible for the whole spending condition:
+        // a witness that never checks `Input.signature` spends with any bytes.
+        let witness = [OP_RETURN];
+
+        assert_eq!(
+            verify_v3_spend(&witness, Signs::CorruptedSighashAll),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_transaction_verify_v3_witness_checks_sighash_out_signature() {
+        let witness = [OP_SIGHASH_OUT, OP_VERIFYSIG, OP_RETURN];
+
+        assert_eq!(verify_v3_spend(&witness, Signs::SighashOut), Ok(()));
+    }
+
+    #[test]
+    fn test_transaction_verify_v3_sighash_out_witness_rejects_sighash_all_signature() {
+        let witness = [OP_SIGHASH_OUT, OP_VERIFYSIG, OP_RETURN];
+
+        assert!(matches!(
+            verify_v3_spend(&witness, Signs::SighashAll),
+            Err(TransactionError::Execution { .. })
+        ));
     }
 
     // ---- Multisig (issue #47) ----

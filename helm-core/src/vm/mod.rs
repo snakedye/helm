@@ -40,15 +40,17 @@ pub const fn p2pkh() -> &'static [u8] {
 
 /// Returns a standard pay to witness script hash script.
 ///
-/// The commitment is `H(public_key || witness)`. The output's parameters are
-/// left for the witness script to read with `OP_SELF_DATA`; `Vm::run` starts a
-/// fresh stack for the witness run, so nothing carries over from this script to the witness run.
+/// The commitment is `H(public_key || witness)`, and that is all this script
+/// checks. It does not check `Input.signature`: the witness script decides
+/// what, if anything, the signature must sign. A witness that wants a
+/// signature by the committed key over **Sighash All** starts with
+/// `OP_SIGHASH_ALL, OP_VERIFYSIG` (see [`check_sig_script`]). The output's
+/// parameters are left for the witness script to read with `OP_SELF_DATA`;
+/// `Vm::run` starts a fresh stack for the witness run, so nothing carries over
+/// from this script to the witness run.
 pub const fn p2wsh() -> &'static [u8] {
     use op::r#const::*;
     &[
-        // Verify signature
-        OP_SIGHASH_ALL,
-        OP_VERIFYSIG,
         // Verify commitment
         OP_SELF_COMM,
         OP_PUSH_WITNESS,

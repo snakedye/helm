@@ -150,7 +150,7 @@ A version 2 **Output** spendable by satisfying a **Script** carried in its **Out
 _Avoid_: smart contract output
 
 **Witness Output**:
-A version 3 **Output** whose **Address** commits to a **Public Key** and a **Witness** script; the **Output Data** are parameters chosen by whoever created the output and are not bound by the **Address**.
+A version 3 **Output** whose **Address** commits to a **Public Key** and a **Witness** script; the **Output Data** are parameters chosen by whoever created the output and are not bound by the **Address**. The **Address** check does not verify a **Signature**: the **Witness** decides what `Input.signature` must sign, and a **Witness** that starts with `OP_SIGHASH_ALL, OP_VERIFYSIG` requires a **Sighash All** signature by the committed key.
 _Avoid_: segwit output
 
 **Covenant**:

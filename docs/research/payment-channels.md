@@ -1,5 +1,7 @@
 # Payment channels on the HELM protocol
 
+> **Status update (2026-12-11).** ADR 0009 ([#55](https://github.com/snakedye/helm/issues/55)) and the `p2wsh()` prefix change ([ADR 0012](../adr/0012-witness-script-decides-the-signature-check.md), [#60](https://github.com/snakedye/helm/issues/60)) are now implemented. Statements below that `p2wsh()` forces a **Sighash All** signature, or that those changes are pending, describe the code at the time of writing. Design D3 no longer needs a consensus change beyond them. A witness that wants the old rule starts with `OP_SIGHASH_ALL, OP_VERIFYSIG`.
+
 HELM can run two-party payment channels today without any consensus change. The old state-transition design does not work as drawn, because its central assumption, that a signature by the joint key `pkAB` can spend whichever earlier state was published, is false: every version 3 spend is signed over a **Sighash All** that commits to the spent outpoint. The designs below fit the protocol instead.
 
 The goal is the old diagram's model: the newest state wins, with no penalty and no revocation secrets. Design C, the Lightning penalty model, is kept only for comparison. D1, D2, and D3 meet the goal, and D3 is the recommendation: it needs one change to the version 3 prefix, which can be made when ADR 0009 is implemented.
