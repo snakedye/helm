@@ -47,6 +47,10 @@ pub enum TransactionError {
     },
     /// Total outputs exceed total inputs.
     InvalidBalance { total_input: u64, total_output: u64 },
+    /// A referenced output is missing while computing the transaction fee.
+    MissingOutput(OutputId),
+    /// An amount or total cannot be represented as a `u64`.
+    AmountOverflow,
     /// The output's version is invalid.
     InvalidVersion(u8),
     /// Witness script is too large.
@@ -89,6 +93,19 @@ impl fmt::Display for TransactionError {
                     f,
                     "Witness data size exceeds maximum allowed ({} bytes)",
                     MAX_WITNESS_SIZE
+                )
+            }
+            TransactionError::MissingOutput(output_id) => {
+                write!(
+                    f,
+                    "Transaction input references missing output {}",
+                    output_id
+                )
+            }
+            TransactionError::AmountOverflow => {
+                write!(
+                    f,
+                    "Transaction amount cannot be represented as a 64-bit value"
                 )
             }
             TransactionError::EmptyWitness => {
@@ -522,6 +539,24 @@ impl VirtualSize for Transaction {
     }
 }
 
+fn add_amount(total: &mut u128, amount: u64) -> Result<(), TransactionError> {
+    *total = total
+        .checked_add(amount as u128)
+        .ok_or(TransactionError::AmountOverflow)?;
+    Ok(())
+}
+
+fn sum_amounts(amounts: impl IntoIterator<Item = u64>) -> Result<u128, TransactionError> {
+    amounts.into_iter().try_fold(0_u128, |mut total, amount| {
+        add_amount(&mut total, amount)?;
+        Ok(total)
+    })
+}
+
+fn amount_u64(total: u128) -> Result<u64, TransactionError> {
+    u64::try_from(total).map_err(|_| TransactionError::AmountOverflow)
+}
+
 impl Transaction {
     /// Creates a new transaction.
     pub fn new(inputs: Vec<Input>, outputs: Vec<Output>) -> Self {
@@ -563,7 +598,7 @@ impl Transaction {
 
     /// Verifies the transaction against the indexer.
     pub fn verify<L: Indexer>(&self, indexer: &L) -> Result<(), TransactionError> {
-        let mut total_input_amount = 0_u64;
+        let mut total_input_amount = 0_u128;
         let prev_block = indexer.get_last_block_metadata();
         let reward = self
             .inputs
@@ -594,7 +629,7 @@ impl Transaction {
             let utxo = indexer
                 .get_output(&input.output_id)
                 .ok_or(TransactionError::InvalidOutput(input.output_id))?;
-            total_input_amount = total_input_amount.saturating_add(utxo.amount);
+            add_amount(&mut total_input_amount, utxo.amount)?;
 
             match utxo.version {
                 Version::ZERO => {
@@ -630,26 +665,39 @@ impl Transaction {
             return Ok(());
         }
 
-        let total_output_amount = self.outputs.iter().map(|output| output.amount).sum();
+        let total_output_amount = sum_amounts(self.outputs.iter().map(|output| output.amount))?;
         if prev_block.is_some() && total_output_amount > total_input_amount {
             return Err(TransactionError::InvalidBalance {
-                total_input: total_input_amount,
-                total_output: total_output_amount,
+                total_input: amount_u64(total_input_amount)?,
+                total_output: amount_u64(total_output_amount)?,
             });
         }
         Ok(())
     }
 
     /// Calculates the transaction fee as sum(inputs) - sum(outputs).
-    pub fn fee<L: Indexer>(&self, indexer: &L) -> u64 {
-        let total_input_amount: u64 = self
-            .inputs
-            .iter()
-            .filter_map(|input| indexer.get_output(&input.output_id))
-            .map(|output| output.amount)
-            .sum();
-        let total_output_amount = self.outputs.iter().map(|output| output.amount).sum();
-        total_input_amount.saturating_sub(total_output_amount)
+    ///
+    /// Returns [`TransactionError::MissingOutput`] when an input references an
+    /// output the indexer does not know, and
+    /// [`TransactionError::AmountOverflow`] when an input total or the
+    /// resulting fee cannot be represented as a `u64`.
+    ///
+    /// Like the protocol's Fee definition, the result is clamped at zero when
+    /// outputs exceed inputs. Validation, not Fee calculation, rejects that
+    /// imbalance.
+    pub fn fee<L: Indexer>(&self, indexer: &L) -> Result<u64, TransactionError> {
+        let mut total_input_amount = 0_u128;
+        for input in &self.inputs {
+            let output = indexer
+                .get_output(&input.output_id)
+                .ok_or(TransactionError::MissingOutput(input.output_id))?;
+            add_amount(&mut total_input_amount, output.amount)?;
+        }
+        let total_output_amount = sum_amounts(self.outputs.iter().map(|output| output.amount))?;
+        let fee = total_input_amount
+            .checked_sub(total_output_amount)
+            .unwrap_or(0);
+        amount_u64(fee)
     }
 }
 
@@ -690,10 +738,12 @@ mod tests {
         block::{Block, BlockError},
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
+            DecodeError,
             op::r#const::{
-                OP_CHECKMULTISIG, OP_CLONE, OP_EQUAL, OP_LOCK_VERSION, OP_OUT_AMT, OP_OUT_COMM,
-                OP_OUT_DATA, OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_WITNESS, OP_RETURN, OP_SELF_DATA,
-                OP_SIGHASH_ALL, OP_SIGHASH_OUT, OP_SPLIT, OP_VERIFY, OP_VERIFYSIG,
+                OP_CHECKMULTISIG, OP_CHECKSIG, OP_CLONE, OP_EQUAL, OP_FALSE, OP_LOCK_VERSION,
+                OP_OUT_AMT, OP_OUT_COMM, OP_OUT_COUNT, OP_OUT_DATA, OP_PRAGMA, OP_PUSH_BYTE,
+                OP_PUSH_BYTES, OP_PUSH_SIG, OP_PUSH_U32, OP_PUSH_WITNESS, OP_RETURN, OP_SELF_DATA,
+                OP_SIGHASH_ALL, OP_SIGHASH_OUT, OP_SPLIT, OP_TRUE, OP_VERIFY, OP_VERIFYSIG,
             },
             p2pkh, p2wsh,
         },
@@ -904,7 +954,89 @@ mod tests {
             outputs: new_outputs,
         };
 
-        assert_eq!(spending_tx.fee(&indexer), 10);
+        assert_eq!(spending_tx.fee(&indexer), Ok(10));
+    }
+
+    #[test]
+    fn test_transaction_fee_reports_a_missing_output() {
+        let missing = OutputId::new([1u8; 32], 0);
+        let spending_tx = Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(missing)
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            vec![],
+        );
+
+        assert_eq!(
+            spending_tx.fee(&MockIndexer::default()),
+            Err(TransactionError::MissingOutput(missing))
+        );
+    }
+
+    #[test]
+    fn test_transaction_fee_reports_an_unrepresentable_value() {
+        let first = OutputId::new([1u8; 32], 0);
+        let second = OutputId::new([2u8; 32], 0);
+        let mut indexer = MockIndexer::default();
+        indexer.insert(first, Output::new_v1(u64::MAX, &[0; 32], &[0; 32]));
+        indexer.insert(second, Output::new_v1(u64::MAX, &[0; 32], &[0; 32]));
+
+        let spending_tx = Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(first)
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+                Input::builder()
+                    .with_output_id(second)
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            vec![],
+        );
+
+        assert_eq!(
+            spending_tx.fee(&indexer),
+            Err(TransactionError::AmountOverflow)
+        );
+    }
+
+    #[test]
+    fn test_transaction_verify_rejects_a_wrapping_output_total() {
+        // In a wrapping comparison, u64::MAX + 1 would be 0 and this spend
+        // would appear balanced. The widened sum must reject it instead.
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let utxo_id = OutputId::new([1u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, Output::new_v1(100, &pubkey, &[0; 32]));
+
+        let outputs = vec![
+            Output::new_v1(u64::MAX, &[0u8; 32], &[0; 32]),
+            Output::new_v1(1, &[0u8; 32], &[0; 32]),
+        ];
+        let sighash = sighash(&[utxo_id], &outputs);
+        let spending_tx = Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(utxo_id)
+                    .sign(signing_key.as_bytes(), sighash)
+                    .build()
+                    .unwrap(),
+            ],
+            outputs,
+        );
+
+        assert_eq!(
+            spending_tx.verify(&indexer),
+            Err(TransactionError::AmountOverflow)
+        );
     }
 
     #[test]
@@ -1069,7 +1201,7 @@ mod tests {
 
         // Build a V2 UTXO whose data contains a p2pkh script
         let mut script_data = [0u8; 32];
-        script_data.as_mut_slice().write(&p2pkh()).unwrap();
+        script_data.as_mut_slice().write_all(&p2pkh()).unwrap();
 
         let utxo_id = OutputId::new([1u8; 32], 0);
         let amount = 50;
@@ -1154,6 +1286,78 @@ mod tests {
 
             assert_eq!(spending_tx.verify(&indexer), Ok(()));
         }
+    }
+
+    // ---- OP_OUT_COUNT range (issue #70) ----
+
+    fn out_count_script(expected: u32, push_u32: bool) -> Hash {
+        let mut script = [0u8; 32];
+        let mut index = 0;
+        script[index] = OP_OUT_COUNT;
+        index += 1;
+        if push_u32 {
+            script[index] = OP_PUSH_U32;
+            index += 1;
+            script[index..index + 4].copy_from_slice(&expected.to_le_bytes());
+            index += 4;
+        } else {
+            script[index] = OP_PUSH_BYTE;
+            script[index + 1] = expected as u8;
+            index += 2;
+        }
+        script[index] = OP_EQUAL;
+        script[index + 1] = OP_VERIFY;
+        script[index + 2] = OP_RETURN;
+        script
+    }
+
+    fn out_count_spend(output_count: usize) -> Transaction {
+        let outputs = (0..output_count)
+            .map(|_| Output::new_v1(0, &[0; 32], &[0; 32]))
+            .collect();
+        Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(OutputId::new([7u8; 32], 0))
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            outputs,
+        )
+    }
+
+    fn verify_out_count(expected: u32, push_u32: bool, output_count: usize) -> bool {
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(
+            OutputId::new([7u8; 32], 0),
+            Output::new_v2_with_commitment(50, &out_count_script(expected, push_u32), &[0; 32]),
+        );
+        out_count_spend(output_count).verify(&indexer).is_ok()
+    }
+
+    #[test]
+    fn test_out_count_reports_zero_255_and_256_outputs() {
+        for count in [0, 255, 256] {
+            assert!(
+                verify_out_count(count, true, count as usize),
+                "OP_OUT_COUNT should match {count} outputs"
+            );
+        }
+    }
+
+    #[test]
+    fn test_out_count_rejects_a_mismatched_count() {
+        assert!(!verify_out_count(256, true, 255));
+        assert!(!verify_out_count(255, true, 256));
+    }
+
+    #[test]
+    fn test_out_count_compares_numerically_with_a_byte_operand() {
+        // Wider output counts remain equal to the same value pushed as a
+        // single byte, preserving comparisons written before the widening.
+        assert!(verify_out_count(1, false, 1));
+        assert!(!verify_out_count(1, false, 2));
     }
 
     // ---- OP_LOCK_VERSION covenant ----
@@ -1498,6 +1702,177 @@ mod tests {
             verify_v3_spend(&witness, Signs::SighashAll),
             Err(TransactionError::Execution { .. })
         ));
+    }
+
+    // ---- OP_CHECKSIG operand lengths (issue #73) ----
+    //
+    // A Script can supply any bytes as a Public Key. OP_CHECKSIG must reject a
+    // key that is not exactly 32 bytes instead of copying it into a fixed
+    // buffer.
+
+    fn checksig_public_key_script(public_key: &[u8]) -> Vec<u8> {
+        // OP_CHECKSIG pops the Public Key, then the message, then the
+        // Signature, so the Script pushes them in reverse order.
+        let mut script = vec![
+            OP_PUSH_SIG,
+            OP_SIGHASH_ALL,
+            OP_PUSH_BYTES,
+            public_key.len() as u8,
+        ];
+        script.extend_from_slice(public_key);
+        script.push(OP_CHECKSIG);
+        script
+    }
+
+    fn verify_v2_script(script: &[u8]) -> Result<(), TransactionError> {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let amount = 50;
+        let mut data = [0u8; 32];
+        data[..script.len()].copy_from_slice(script);
+
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(
+            utxo_id,
+            Output::new_v2_with_commitment(amount, &data, &[0; 32]),
+        );
+
+        let outputs = vec![Output::new_v1(amount, &[0; 32], &[0; 32])];
+        let digest = sighash(&[utxo_id], &outputs);
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .sign(signing_key.as_bytes(), digest)
+            .build()
+            .unwrap();
+
+        Transaction::new(vec![input], outputs).verify(&indexer)
+    }
+
+    #[test]
+    fn test_verify_checksig_rejects_empty_public_key() {
+        let script = checksig_public_key_script(&[]);
+
+        let result = verify_v2_script(&script);
+        assert!(matches!(result, Err(TransactionError::Execution { .. })));
+    }
+
+    #[test]
+    fn test_verify_checksig_rejects_long_public_key() {
+        // A 33-byte key does not fit in a 32-byte Script Output, so exercise
+        // the same operand check through a Witness Output.
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let witness = checksig_public_key_script(&[0xAA; 33]);
+        let amount = 50;
+
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(
+            utxo_id,
+            Output::new_v3(amount, &public_key, &[0; 32], &witness),
+        );
+
+        let spending_tx = Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(utxo_id)
+                    .sign(
+                        signing_key.as_bytes(),
+                        sighash(&[utxo_id], &[Output::new_v1(amount, &[0; 32], &[0; 32])]),
+                    )
+                    .with_witness(witness)
+                    .build()
+                    .unwrap(),
+            ],
+            vec![Output::new_v1(amount, &[0; 32], &[0; 32])],
+        );
+
+        assert!(matches!(
+            spending_tx.verify(&indexer),
+            Err(TransactionError::Execution { .. })
+        ));
+    }
+
+    // ---- Script decoding (issue #66) ----
+
+    fn execution_decode_error(result: Result<(), TransactionError>) -> Option<DecodeError> {
+        match result {
+            Err(TransactionError::Execution { error, .. }) => error.decode_error(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_verify_rejects_truncated_script_output() {
+        // A Script Output always carries 32 bytes, so put the incomplete
+        // immediate at the end of the Data.
+        let mut script = [OP_FALSE; 32];
+        script[29] = OP_PUSH_U32;
+        script[30] = 1;
+        script[31] = 2;
+
+        assert_eq!(
+            execution_decode_error(verify_v2_script(&script)),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_U32
+            })
+        );
+    }
+
+    #[test]
+    fn test_verify_rejects_truncated_push_bytes_in_a_script_output() {
+        let mut script = [OP_FALSE; 32];
+        script[30] = OP_PUSH_BYTES;
+        script[31] = 5;
+
+        assert_eq!(
+            execution_decode_error(verify_v2_script(&script)),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_BYTES
+            })
+        );
+    }
+
+    #[test]
+    fn test_verify_rejects_unterminated_macro_in_a_script_output() {
+        let mut script = [OP_FALSE; 32];
+        script[30] = OP_PRAGMA;
+        script[31] = OP_TRUE;
+
+        assert_eq!(
+            execution_decode_error(verify_v2_script(&script)),
+            Some(DecodeError::UnterminatedMacro)
+        );
+    }
+
+    #[test]
+    fn test_verify_rejects_truncated_witness_output() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let witness = vec![OP_PUSH_BYTES, 4, 0xAA];
+        let amount = 50;
+
+        let utxo_id = OutputId::new([7u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(
+            utxo_id,
+            Output::new_v3(amount, &public_key, &[0; 32], &witness),
+        );
+
+        let outputs = vec![Output::new_v1(amount, &[0; 32], &[0; 32])];
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .sign(signing_key.as_bytes(), sighash(&[utxo_id], &outputs))
+            .with_witness(witness)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            execution_decode_error(Transaction::new(vec![input], outputs).verify(&indexer)),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_BYTES
+            })
+        );
     }
 
     // ---- Multisig (issue #47) ----

@@ -19,6 +19,32 @@ use super::transaction::{Input, Output, Transaction, sighash};
 
 const MAX_VALUE_SIZE: usize = 1024;
 
+/// Maximum number of expanded operations a single VM run may execute.
+///
+/// Execution keeps the allocation-free linked-list stack and therefore recurses
+/// once per operation. This bound is chosen to keep that recursion inside a
+/// normal thread stack; it is a consensus constant.
+pub const MAX_EXPANDED_OPS: usize = 48;
+
+/// Maximum nesting depth of macros while decoding a Script.
+pub const MAX_MACRO_DEPTH: usize = 32;
+
+fn expanded_operation_count(code: &[u8]) -> Result<usize, ExecError> {
+    let mut count = 0;
+    for op in Scanner::new(code).flatten() {
+        if let Op::DecodeError(error) = op {
+            return Err(ExecError::decode(error));
+        }
+        count += 1;
+        if count > MAX_EXPANDED_OPS {
+            return Err(ExecError::decode(DecodeError::OperationLimitExceeded {
+                max: MAX_EXPANDED_OPS,
+            }));
+        }
+    }
+    Ok(count)
+}
+
 /// Returns a standard pay to public key hash script.
 pub const fn p2pkh() -> &'static [u8] {
     use op::r#const::*;
@@ -60,12 +86,82 @@ pub const fn check_sig_script() -> &'static [u8] {
     &[OP_SIGHASH_ALL, OP_VERIFYSIG]
 }
 
-/// VM-level execution error kinds.
+/// A structured failure to decode Script bytecode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// A known instruction ended before its immediate bytes were complete.
+    TruncatedImmediate {
+        /// The opcode whose operands were incomplete.
+        opcode: u8,
+    },
+    /// The opcode byte is not part of the instruction set.
+    UnknownOpcode(u8),
+    /// A pragma body ended at end-of-input instead of `OP_ENDPRAGMA`.
+    UnterminatedMacro,
+    /// `OP_ENDPRAGMA` appeared outside a pragma body.
+    UnexpectedMacroEnd,
+    /// Macro nesting exceeded [`MAX_MACRO_DEPTH`].
+    MacroDepthExceeded {
+        /// The configured maximum depth.
+        max: usize,
+    },
+    /// Macro expansion exceeded [`MAX_EXPANDED_OPS`].
+    OperationLimitExceeded {
+        /// The configured maximum number of expanded operations.
+        max: usize,
+    },
+}
+
+impl DecodeError {
+    /// Returns the byte of the instruction that could not be decoded, when
+    /// the error identifies one.
+    pub fn opcode(&self) -> Option<u8> {
+        match self {
+            Self::TruncatedImmediate { opcode } | Self::UnknownOpcode(opcode) => Some(*opcode),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TruncatedImmediate { opcode } => {
+                write!(f, "truncated immediate for opcode 0x{opcode:02x}")
+            }
+            Self::UnknownOpcode(opcode) => write!(f, "unknown opcode byte: 0x{opcode:02x}"),
+            Self::UnterminatedMacro => write!(f, "unterminated macro body"),
+            Self::UnexpectedMacroEnd => write!(f, "unexpected end of macro body"),
+            Self::MacroDepthExceeded { max } => {
+                write!(f, "macro nesting exceeds the maximum depth of {max}")
+            }
+            Self::OperationLimitExceeded { max } => {
+                write!(f, "macro expansion exceeds the maximum of {max} operations")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Why a VM run failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum ExecErrorKind {
+    /// A known opcode rejected the values on the stack.
+    Execution,
+    /// The Script bytecode could not be decoded.
+    Decode(DecodeError),
+}
+
+/// VM-level execution error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecError {
     pub(self) op: String,
     pub(self) code: u8,
     pub(self) trace: Vec<u8>,
+    pub(self) kind: ExecErrorKind,
 }
 
 impl ExecError {
@@ -81,6 +177,39 @@ impl ExecError {
                     a
                 })
                 .unwrap_or_default(),
+            kind: ExecErrorKind::Execution,
+        }
+    }
+
+    fn decode(error: DecodeError) -> Self {
+        Self {
+            op: "decode".to_string(),
+            code: error.opcode().unwrap_or_default(),
+            trace: Vec::new(),
+            kind: ExecErrorKind::Decode(error),
+        }
+    }
+
+    /// The opcode that failed, or `0` when the failure is not tied to one.
+    pub fn code(&self) -> u8 {
+        self.code
+    }
+
+    /// The name of the failing operation, or `"decode"` for a decoding error.
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    /// Why the run failed.
+    pub fn kind(&self) -> &ExecErrorKind {
+        &self.kind
+    }
+
+    /// Returns the decoding failure, if this error came from decoding.
+    pub fn decode_error(&self) -> Option<DecodeError> {
+        match self.kind {
+            ExecErrorKind::Decode(error) => Some(error),
+            ExecErrorKind::Execution => None,
         }
     }
 }
@@ -91,9 +220,15 @@ impl std::fmt::Display for ExecError {
             f,
             "Failed at opcode '{}' (code {}), stack trace: {:?}",
             self.op, self.code, self.trace
-        )
+        )?;
+        if let ExecErrorKind::Decode(error) = &self.kind {
+            write!(f, " ({error})")?;
+        }
+        Ok(())
     }
 }
+
+impl std::error::Error for ExecError {}
 
 /// VM runtime holding a reference to a indexer.
 pub struct Vm<'a, I> {
@@ -269,6 +404,10 @@ impl<'a, I: Indexer> Vm<'a, I> {
     /// element first) after execution completes successfully. On error, a
     /// `VmError` is returned.
     pub fn run(&'a self, code: &'a [u8]) -> Result<OwnedStackValue, ExecError> {
+        // Count the expanded operations first. This is iterative and also
+        // rejects malformed Scripts, including bytes after `OP_RETURN`.
+        expanded_operation_count(code)?;
+
         let scanner = Scanner::new(code);
         // start with an empty persistent stack
         let stack: VmStack = Stack::new();
@@ -288,6 +427,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
     {
         if let Some(op) = iter.next() {
             return match op {
+                Op::DecodeError(error) => Err(ExecError::decode(error)),
                 // Stack manipulation
                 Op::Dup => {
                     // duplicate top item
@@ -427,11 +567,10 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     return self.exec(iter, parent.push(StackValue::U8(output.version.inner())));
                 }
                 Op::OutCount => {
-                    // Push the number of outputs in the current transaction as a single byte.
-                    let count = self.get_outputs().len();
-                    // If there are more outputs than fit in a single byte, wrap/truncate.
-                    // For typical transactions this will fit in a u8.
-                    return self.exec(iter, stack.push(StackValue::U8(count as u8)));
+                    // Push the number of outputs as a U32 so the full
+                    // supported range, including 256, is representable.
+                    let count = self.get_outputs().len() as u32;
+                    return self.exec(iter, stack.push(StackValue::U32(count)));
                 }
                 // Chain state
                 Op::Supply => {
@@ -515,8 +654,8 @@ impl<'a, I: Indexer> Vm<'a, I> {
 
                     let signature = ed25519_dalek::Signature::from_slice(sig)
                         .map_err(|_| ExecError::new(op, &stack))?;
-                    let mut pubkey_bytes = [0u8; 32];
-                    pubkey_bytes.copy_from_slice(pk);
+                    let pubkey_bytes: [u8; 32] =
+                        pk.try_into().map_err(|_| ExecError::new(op, &stack))?;
                     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pubkey_bytes)
                         .map_err(|_| ExecError::new(op, &stack))?;
 
@@ -625,7 +764,14 @@ impl<'a, I: Indexer> Vm<'a, I> {
                 Op::Equal => {
                     let (a, parent1) = Self::pop_stack(op, stack)?;
                     let (b, parent2) = Self::pop_stack(op, *parent1)?;
-                    let res = (a == b) as u8;
+                    // Integer values compare numerically across their widths,
+                    // so widening OP_OUT_COUNT from U8 to U32 does not break
+                    // Scripts that compare it with a byte-sized immediate.
+                    let numeric = match (a.try_into(), b.try_into()) {
+                        (Ok::<u64, _>(a), Ok::<u64, _>(b)) => Some(a == b),
+                        _ => None,
+                    };
+                    let res = numeric.unwrap_or(a == b) as u8;
                     return self.exec(iter, parent2.push(res.into()));
                 }
                 // Pops a,b pushes 1 if b>a (consistent with earlier spec)
@@ -702,8 +848,16 @@ impl<'a, I: Indexer> Vm<'a, I> {
                 Op::If => {
                     let (cond, parent) = Self::pop_stack(op, stack)?;
                     if matches!(cond, StackValue::U32(0) | StackValue::U8(0)) {
-                        iter.find(|op| matches!(op, Op::EndIf));
                         // Skip the if block and recurse with the parent stack.
+                        // A decoding failure in the skipped operations still
+                        // fails the Script.
+                        while let Some(skipped) = iter.next() {
+                            match skipped {
+                                Op::EndIf => break,
+                                Op::DecodeError(error) => return Err(ExecError::decode(error)),
+                                _ => {}
+                            }
+                        }
                         return self.exec(iter, stack);
                     } else if matches!(cond, StackValue::Bytes(_)) {
                         return Err(ExecError::new(op, &stack));
@@ -1149,9 +1303,9 @@ mod tests {
 
         let vm = create_vm(&indexer, 0, &transaction);
 
-        // OP_OUT_COUNT should push the number of outputs (2) as a byte.
+        // OP_OUT_COUNT should push the number of outputs (2) as a U32.
         let code = [OP_OUT_COUNT];
-        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(2)));
+        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U32(2)));
     }
 
     #[test]
@@ -1563,7 +1717,7 @@ mod tests {
         // Create a script that continuously pushes onto the stack and concatenates
         let mut code = vec![];
         code.push(OP_PUSH_SIG);
-        for _ in 0..32 {
+        for _ in 0..16 {
             code.push(OP_DUP);
             code.push(OP_CAT); // Concatenate with the previous stack value
         }
@@ -1673,7 +1827,65 @@ mod tests {
         // Unknown bytes fail the script rather than ending it successfully.
         assert!(vm.run(&[0x99]).is_err());
         assert!(vm.run(&[OP_TRUE, 0x99, OP_TRUE]).is_err());
-        // An unknown byte in an untaken branch is skipped, like any other op.
-        assert!(vm.run(&[OP_FALSE, OP_IF, 0x99, OP_ENDIF, OP_TRUE]).is_ok());
+        // A decoding failure in a skipped branch still fails the Script.
+        assert!(vm.run(&[OP_FALSE, OP_IF, 0x99, OP_ENDIF, OP_TRUE]).is_err());
+    }
+
+    #[test]
+    fn test_truncated_instruction_returns_a_decode_error() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        let error = vm.run(&[OP_PUSH_U32, 1]).unwrap_err();
+        assert_eq!(
+            error.decode_error(),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_U32
+            })
+        );
+    }
+
+    #[test]
+    fn test_truncated_instruction_after_return_is_rejected() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        // Decoding checks the whole Script before execution, so OP_RETURN
+        // cannot hide a malformed instruction later in the bytecode.
+        let error = vm.run(&[OP_RETURN, OP_PUSH_U32, 1]).unwrap_err();
+        assert_eq!(
+            error.decode_error(),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_U32
+            })
+        );
+    }
+
+    #[test]
+    fn test_expansion_budget_at_the_limit_is_accepted() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        let code = vec![OP_TRUE; MAX_EXPANDED_OPS];
+        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
+    }
+
+    #[test]
+    fn test_expansion_budget_above_the_limit_returns_a_decode_error() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        let code = vec![OP_TRUE; MAX_EXPANDED_OPS + 1];
+        let error = vm.run(&code).unwrap_err();
+        assert_eq!(
+            error.decode_error(),
+            Some(DecodeError::OperationLimitExceeded {
+                max: MAX_EXPANDED_OPS
+            })
+        );
     }
 }

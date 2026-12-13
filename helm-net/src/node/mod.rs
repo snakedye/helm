@@ -464,7 +464,11 @@ where
             confirmations: 0,
             block_hash: None,
             height: None,
-            fee: Some(transaction.fee(indexer)),
+            fee: Some(
+                transaction
+                    .fee(indexer)
+                    .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?,
+            ),
             vsize: Some(transaction.vsize() as u64),
         });
     }
@@ -595,7 +599,7 @@ fn fee_estimate<I: Indexer>(
     indexer: &I,
     mempool: &impl Mempool,
     tx_vsize: Option<u64>,
-) -> FeeEstimate {
+) -> Result<FeeEstimate, RpcError> {
     let mut rates = Vec::new();
     let mut mempool_size = 0usize;
     let mut mempool_vsize = 0u64;
@@ -605,7 +609,10 @@ fn fee_estimate<I: Indexer>(
         let vsize = transaction.vsize() as u64;
         mempool_vsize = mempool_vsize.saturating_add(vsize);
         if vsize > 0 {
-            rates.push(transaction.fee(indexer) as f64 / vsize as f64);
+            let fee = transaction
+                .fee(indexer)
+                .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?;
+            rates.push(fee as f64 / vsize as f64);
         }
     }
 
@@ -625,7 +632,7 @@ fn fee_estimate<I: Indexer>(
         (min, median, max, median)
     };
 
-    FeeEstimate {
+    Ok(FeeEstimate {
         mempool_size,
         mempool_vsize,
         min_fee_rate,
@@ -633,7 +640,7 @@ fn fee_estimate<I: Indexer>(
         max_fee_rate,
         suggested_fee_rate,
         suggested_fee: tx_vsize.map(|vsize| ceil_rate(suggested_fee_rate, vsize)),
-    }
+    })
 }
 
 fn plan_transaction<I>(
@@ -667,7 +674,7 @@ where
             }
             rate
         }
-        None => fee_estimate(indexer, mempool, None).suggested_fee_rate,
+        None => fee_estimate(indexer, mempool, None)?.suggested_fee_rate,
     };
 
     let change_address = request
@@ -1768,13 +1775,16 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 // (indexer first, then mempool) to avoid deadlocks.
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
-                let mempool = mp
-                    .get_transactions()
-                    .map(|tx| MempoolEntry {
-                        fee: tx.fee(&*idxer),
+                let mut mempool = Vec::new();
+                for tx in mp.get_transactions() {
+                    let fee = tx
+                        .fee(&*idxer)
+                        .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?;
+                    mempool.push(MempoolEntry {
+                        fee,
                         transaction: tx.into_owned(),
-                    })
-                    .collect();
+                    });
+                }
                 Ok(RpcResponse::Transactions(mempool))
             }
             RpcRequest::GetMempoolEntry { tx_hash } => {
@@ -1786,7 +1796,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     id: hex::encode(tx_hash),
                 })?;
                 let entry = MempoolEntry {
-                    fee: transaction.fee(&*idxer),
+                    fee: transaction
+                        .fee(&*idxer)
+                        .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?,
                     transaction: transaction.into_owned(),
                 };
                 Ok(RpcResponse::MempoolEntry(entry))
@@ -1806,7 +1818,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 conflicts.dedup();
                 Ok(RpcResponse::Validation(ValidationResult {
                     valid: true,
-                    fee: tx.fee(&*idxer),
+                    fee: tx
+                        .fee(&*idxer)
+                        .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?,
                     vsize: tx.vsize() as u64,
                     conflicts,
                 }))
@@ -1825,7 +1839,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
                 Ok(RpcResponse::FeeEstimate(fee_estimate(
                     &*idxer, &*mp, tx_vsize,
-                )))
+                )?))
             }
             RpcRequest::GetMempoolStats => {
                 debug!("rpc_get_mempool_stats");
@@ -1837,7 +1851,11 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 for transaction in mp.get_transactions() {
                     count += 1;
                     total_vsize = total_vsize.saturating_add(transaction.vsize() as u64);
-                    total_fees = total_fees.saturating_add(transaction.fee(&*idxer));
+                    total_fees = total_fees.saturating_add(
+                        transaction
+                            .fee(&*idxer)
+                            .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?,
+                    );
                 }
                 Ok(RpcResponse::MempoolStats(MempoolStats {
                     count,
@@ -2432,7 +2450,7 @@ mod tests {
     #[test]
     fn fee_estimate_falls_back_to_relay_floor() {
         let indexer = MockIndexer::default();
-        let estimate = fee_estimate(&indexer, &StubMempool::default(), Some(250));
+        let estimate = fee_estimate(&indexer, &StubMempool::default(), Some(250)).unwrap();
         assert_eq!(estimate.min_fee_rate, 1.0);
         assert_eq!(estimate.median_fee_rate, 1.0);
         assert_eq!(estimate.max_fee_rate, 1.0);

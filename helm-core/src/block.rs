@@ -256,34 +256,47 @@ impl Block {
                 .and_then(|tx| tx.outputs.first())
                 .map(|o| o.amount)
                 .unwrap_or_default();
-            let fees = self.fees(indexer);
-            let old_supply = prev_lead_utxo.amount;
-            let max_reward = calculate_reward(mask);
-            let max_supply = old_supply + fees;
-            let min_supply = old_supply.saturating_sub(max_reward);
-            if new_supply < min_supply || new_supply > max_supply {
+            let fees = self.fees(indexer)?;
+            let old_supply = prev_lead_utxo.amount as u128;
+            let max_reward = calculate_reward(mask) as u128;
+            let max_supply = old_supply
+                .checked_add(fees as u128)
+                .ok_or(TransactionError::AmountOverflow)?;
+            let min_supply = old_supply.checked_sub(max_reward).unwrap_or(0);
+            let new_supply_wide = new_supply as u128;
+            if new_supply_wide < min_supply || new_supply_wide > max_supply {
                 return Err(BlockError::SupplyError {
-                    min_expected: min_supply,
+                    min_expected: u64::try_from(min_supply)
+                        .map_err(|_| TransactionError::AmountOverflow)?,
                     actual: new_supply,
                 });
             }
 
             // We verify the supply preservation on the mining transaction.
-            let total_input = self.transactions[0]
-                .inputs
-                .iter()
-                .filter_map(|input| indexer.get_output(&input.output_id))
-                .map(|output| output.amount)
-                .sum();
-            let total_output = self.transactions[0]
-                .outputs
-                .iter()
-                .map(|output| output.amount)
-                .sum();
-            if total_output > total_input + fees {
+            let mut total_input = 0_u128;
+            for input in &self.transactions[0].inputs {
+                let output = indexer
+                    .get_output(&input.output_id)
+                    .ok_or(TransactionError::MissingOutput(input.output_id))?;
+                total_input = total_input
+                    .checked_add(output.amount as u128)
+                    .ok_or(TransactionError::AmountOverflow)?;
+            }
+            let mut total_output = 0_u128;
+            for output in &self.transactions[0].outputs {
+                total_output = total_output
+                    .checked_add(output.amount as u128)
+                    .ok_or(TransactionError::AmountOverflow)?;
+            }
+            let max_mining_output = total_input
+                .checked_add(fees as u128)
+                .ok_or(TransactionError::AmountOverflow)?;
+            if total_output > max_mining_output {
                 Err(crate::transaction::TransactionError::InvalidBalance {
-                    total_input,
-                    total_output,
+                    total_input: u64::try_from(total_input)
+                        .map_err(|_| TransactionError::AmountOverflow)?,
+                    total_output: u64::try_from(total_output)
+                        .map_err(|_| TransactionError::AmountOverflow)?,
                 })?;
             }
 
@@ -308,12 +321,17 @@ impl Block {
     }
 
     /// Calculates the total fees.
-    pub fn fees<L: Indexer>(&self, indexer: &L) -> u64 {
-        self.transactions
-            .iter()
-            .skip(1) // The mining transaction is not included in the fees calculation.
-            .map(|tx| tx.fee(indexer))
-            .sum()
+    ///
+    /// Aggregation is fallible so a missing referenced output or an
+    /// unrepresentable total cannot be mistaken for a zero fee.
+    pub fn fees<L: Indexer>(&self, indexer: &L) -> Result<u64, TransactionError> {
+        let mut total = 0_u128;
+        for transaction in self.transactions.iter().skip(1) {
+            total = total
+                .checked_add(transaction.fee(indexer)? as u128)
+                .ok_or(TransactionError::AmountOverflow)?;
+        }
+        u64::try_from(total).map_err(|_| TransactionError::AmountOverflow)
     }
 
     /// Returns the lead (mint) Output if present.
@@ -836,5 +854,96 @@ mod tests {
                 TransactionError::MissingInputs
             ))
         ));
+    }
+
+    #[test]
+    fn test_block_accepts_max_mint_pool_with_fee_claim() {
+        // The Mint Pool starts at the maximum u64 amount. A valid claim both
+        // preserves supply and pays Fees, so the mining total exceeds u64::MAX
+        // and only a widened comparison accepts it.
+        let mask = [0; 32];
+        let mut genesis = Block::new(Version::ZERO, [0; 32]);
+        genesis.transactions.push(Transaction::new(
+            vec![],
+            vec![Output::new_v0(u64::MAX, &mask, &[0; 32])],
+        ));
+        let prev_block_hash = genesis.header().hash();
+        let prev_tx_hash = genesis.transactions[0].hash();
+        let lead_output = genesis.transactions[0].outputs[0];
+        let fees = 7;
+        let mut indexer = MockIndexer::default().with_genesis(&genesis);
+
+        // A fee-paying transaction included after the mining transaction.
+        let secret_key: SecretKey = [11; 32];
+        let public_key = crate::keypair(&secret_key).verifying_key().to_bytes();
+        let fee_utxo = OutputId::new([5; 32], 0);
+        indexer
+            .utxos
+            .insert(fee_utxo, Output::new_v1(20, &public_key, &[0; 32]));
+        let fee_outputs = vec![Output::new_v1(13, &[0; 32], &[0; 32])];
+        let digest = crate::transaction::sighash(&[fee_utxo], &fee_outputs);
+        let fee_input = Input::builder()
+            .with_output_id(fee_utxo)
+            .sign(&secret_key, digest)
+            .build()
+            .unwrap();
+        let fee_tx = Transaction::new(vec![fee_input], fee_outputs);
+
+        // Build the mining transaction by hand: the mining builder caps its
+        // payout with saturating arithmetic, so it cannot construct the
+        // u64::MAX + fees total that the validator must compare in u128.
+        let reward = calculate_reward(&mask);
+        let new_supply = lead_output.amount - reward;
+        let miner_amount = reward + fees;
+        let nonce = [0u8; 32];
+        let mining_outputs = vec![
+            Output::new_v0(new_supply, &mask, &nonce),
+            Output::new_v1(miner_amount, &public_key, &[0; 32]),
+        ];
+        let lead_utxo_id = OutputId::new(prev_tx_hash, 0);
+        let digest = crate::transaction::sighash(&[lead_utxo_id], &mining_outputs);
+        let mining_input = Input::builder()
+            .with_output_id(lead_utxo_id)
+            .sign(&secret_key, digest)
+            .build()
+            .unwrap();
+        let mining_tx = Transaction::new(vec![mining_input], mining_outputs);
+        let total_output: u128 = mining_tx
+            .outputs
+            .iter()
+            .map(|output| output.amount() as u128)
+            .sum();
+        assert!(
+            total_output > u64::MAX as u128,
+            "the mining total must exceed u64::MAX"
+        );
+
+        let mut block = Block::new(Version::ONE, prev_block_hash);
+        block.transactions.push(mining_tx);
+        block.transactions.push(fee_tx);
+
+        assert_eq!(block.verify(&indexer), Ok(()));
+    }
+
+    #[test]
+    fn test_block_fees_report_a_missing_output() {
+        let missing = OutputId::new([1; 32], 0);
+        let mut block = Block::new(Version::ZERO, [0; 32]);
+        block.transactions.push(Transaction::new(vec![], vec![]));
+        block.transactions.push(Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(missing)
+                    .with_public_key([1; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            vec![],
+        ));
+
+        assert_eq!(
+            block.fees(&MockIndexer::default()),
+            Err(TransactionError::MissingOutput(missing))
+        );
     }
 }
