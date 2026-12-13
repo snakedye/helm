@@ -5,6 +5,8 @@
 //! re-exports them at the module root. The `Op` enum and conversions remain
 //! defined here so callers can use `Op` alongside the opcode values.
 
+use super::DecodeError;
+
 /// Opcode constants are collected in this submodule so they are grouped and
 /// can be managed independently of the `Op` type.
 pub mod r#const {
@@ -29,7 +31,7 @@ pub mod r#const {
     pub const OP_OUT_AMT: u8 = 0x23; // Pops a U8 index, pushes the amount of Output[index].
     pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of Output[index].
     pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of Output[index].
-    pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U8 (truncated past 255).
+    pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U32.
     pub const OP_SELF_VERSION: u8 = 0x27; // Pushes the version of the UTXO being spent as a U8.
     pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of Output[index] as a U8.
     pub const OP_LOCK_VERSION: u8 = 0x29; // Macro: expands to [OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]. Pops a U8 index; fails unless Output[index] has the spent UTXO's version. Leaves a U8(0) on success.
@@ -53,7 +55,7 @@ pub mod r#const {
     pub const OP_CHECKSIG: u8 = 0x60; // Pops pk, message, sig (top first). Pushes 1 if sig is a valid Ed25519 signature by pk over message, 0 otherwise.
     pub const OP_CHECKMULTISIG: u8 = 0x89; // Pops m signatures, n keys, sighash (top first); pushes 1 if H(keys) is the spent output's commitment and the signatures verify, 0 otherwise. Immediate operands: m, n.
     pub const OP_HASH_B2: u8 = 0x61; // Pops data, pushes Blake2s256 hash.
-    pub const OP_EQUAL: u8 = 0x62; // Pops two items, pushes 1 if equal, 0 otherwise.
+    pub const OP_EQUAL: u8 = 0x62; // Pops two items, pushes 1 if equal, 0 otherwise. Integer values compare numerically across widths.
     pub const OP_GREATER: u8 = 0x63; // Pops a, b. Pushes 1 if b > a.
 
     // Data Manipulation
@@ -136,7 +138,7 @@ pub enum Op<'a> {
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutVersion,
-    /// Pushes the number of outputs in the transaction as a `U8`, truncated past 255.
+    /// Pushes the number of outputs in the transaction as a `U32`.
     OutCount,
     // `OP_LOCK_VERSION` is a scanner macro, not an `Op`.
     /// Pushes the available supply recorded at the indexer's tip.
@@ -171,7 +173,8 @@ pub enum Op<'a> {
     CheckMultisig(u8, u8),
     /// Pops data, pushes Blake2s256 hash.
     HashB2,
-    /// Pops two items, pushes 1 if equal, 0 otherwise.
+    /// Pops two items, pushes 1 if equal, 0 otherwise. Integer values compare
+    /// numerically across their widths; other values compare by type and bytes.
     Equal,
     /// Pops a, b. Pushes 1 if b > a.
     Greater,
@@ -206,6 +209,9 @@ pub enum Op<'a> {
     EndIf,
     /// Fails the script.
     Err,
+    /// A decoding failure produced by the scanner. This is never encoded in
+    /// Script bytecode.
+    DecodeError(DecodeError),
 
     // Sighash Operations
     /// Pushes the sighash for all inputs and outputs onto the stack.
@@ -338,6 +344,7 @@ impl From<Op<'_>> for u8 {
             Op::If => OP_IF,
             Op::EndIf => OP_ENDIF,
             Op::Err => OP_ERR,
+            Op::DecodeError(_) => OP_ERR,
             Op::SighashAll => OP_SIGHASH_ALL,
             Op::SighashOut => OP_SIGHASH_OUT,
             Op::PushWitness => OP_PUSH_WITNESS,
@@ -389,6 +396,7 @@ impl<'a> core::fmt::Display for Op<'a> {
             Op::If => write!(f, "If"),
             Op::EndIf => write!(f, "EndIf"),
             Op::Err => write!(f, "Err"),
+            Op::DecodeError(error) => write!(f, "DecodeError({error})"),
             Op::SighashAll => write!(f, "SighashAll"),
             Op::SighashOut => write!(f, "SighashOut"),
             Op::PushWitness => write!(f, "PushWitness"),
