@@ -35,7 +35,7 @@ use std::error::Error;
 use crate::{
     Version,
     miner::{legacy_mining_solution, mining_solution},
-    transaction::{OutputId, TransactionError},
+    transaction::{OutputId, TransactionError, ensure_unique_spends},
 };
 
 use super::{
@@ -197,6 +197,16 @@ impl Block {
         }
     }
 
+    /// Checks that the Block's Virtual Size does not exceed [`MAX_BLOCK_SIZE`].
+    pub fn check_size(&self) -> Result<(), BlockError> {
+        let vsize = self.vsize();
+        if vsize > MAX_BLOCK_SIZE {
+            Err(BlockError::InvalidBlockSize(vsize))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Verifies that the `Block` is valid.
     pub fn verify<L: Indexer>(&self, indexer: &L) -> Result<(), BlockError> {
         // A block with no transactions has no lead output and cannot be
@@ -204,6 +214,16 @@ impl Block {
         if self.transactions.is_empty() {
             return Err(TransactionError::MissingInputs.into());
         }
+
+        // Check the block virtual size before hashing or consulting the
+        // Indexer for Mining Root and Fee accounting.
+        self.check_size()?;
+
+        ensure_unique_spends(
+            self.transactions
+                .iter()
+                .flat_map(|tx| tx.inputs.iter().map(|input| input.output_id())),
+        )?;
 
         // If this block is not a genesis block
         if self.prev_block_hash != Hash::default() {
@@ -307,12 +327,6 @@ impl Block {
                     return Err(TransactionError::InvalidVersion(output.version.inner()).into());
                 }
             }
-        }
-
-        let vsize = self.vsize();
-        // Check if the block virtual size exceeds 1 megabyte
-        if vsize > MAX_BLOCK_SIZE {
-            return Err(BlockError::InvalidBlockSize(vsize));
         }
 
         self.transactions
@@ -552,6 +566,72 @@ mod tests {
                 .and_then(|hash| self.metadata.get(hash))
                 .map(Cow::Borrowed)
         }
+    }
+
+    struct PanicIndexer;
+
+    impl Indexer for PanicIndexer {
+        fn add_block(&mut self, _block: &Block) -> Result<(), BlockError> {
+            unimplemented!()
+        }
+
+        fn get_block_metadata(&'_ self, _hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
+            panic!("block metadata must not be looked up before the size check")
+        }
+
+        fn get_tip(&'_ self) -> Option<Hash> {
+            panic!("tip must not be looked up before the size check")
+        }
+
+        fn get_output(&self, _output_id: &OutputId) -> Option<Output> {
+            panic!("UTXO must not be looked up before the size check")
+        }
+
+        fn query_outputs(&self, _query: &Query) -> Vec<OutputEntry> {
+            unimplemented!()
+        }
+
+        fn get_block_from_output(&self, _output_id: &OutputId) -> Option<Hash> {
+            unimplemented!()
+        }
+    }
+
+    fn block_with_vsize(target: usize) -> Block {
+        const ZERO_OUTPUT_VSIZE: usize = 36;
+        const POSITIVE_OUTPUT_VSIZE: usize = 73;
+        const BLOCK_OVERHEAD: usize = 33;
+
+        let transaction_bytes = target - BLOCK_OVERHEAD;
+        let positive = (0..=ZERO_OUTPUT_VSIZE)
+            .find(|&positive| {
+                transaction_bytes >= positive * POSITIVE_OUTPUT_VSIZE
+                    && (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE) % ZERO_OUTPUT_VSIZE
+                        == 0
+            })
+            .expect("target virtual size is representable");
+        let total_outputs =
+            positive + (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE) / ZERO_OUTPUT_VSIZE;
+        let mut block = Block::new(Version::ZERO, [0; 32]);
+        let mut remaining_positive = positive;
+        let mut remaining_zero = total_outputs - positive;
+        while remaining_positive + remaining_zero > 0 {
+            let count = (remaining_positive + remaining_zero).min(256);
+            let positive_count = remaining_positive.min(count);
+            remaining_positive -= positive_count;
+            let zero_count = count - positive_count;
+            remaining_zero -= zero_count;
+            let mut outputs = Vec::with_capacity(count);
+            outputs.extend(
+                (0..positive_count)
+                    .map(|_| Output::to_address(Version::ONE, 1, &[0; 32], &[0; 32])),
+            );
+            outputs.extend(
+                (0..zero_count).map(|_| Output::to_address(Version::ONE, 0, &[0; 32], &[0; 32])),
+            );
+            block.transactions.push(Transaction::new(vec![], outputs));
+        }
+        assert_eq!(block.vsize(), target);
+        block
     }
 
     fn genesis_block(mask: [u8; 32]) -> Block {
@@ -923,6 +1003,44 @@ mod tests {
         block.transactions.push(fee_tx);
 
         assert_eq!(block.verify(&indexer), Ok(()));
+    }
+
+    #[test]
+    fn test_block_vsize_limit_and_first_byte_above() {
+        let at_limit = block_with_vsize(MAX_BLOCK_SIZE);
+        assert_eq!(at_limit.verify(&MockIndexer::default()), Ok(()));
+
+        let mut above_limit = block_with_vsize(MAX_BLOCK_SIZE + 1);
+        above_limit.prev_block_hash = [1; 32];
+        assert_eq!(
+            above_limit.verify(&PanicIndexer),
+            Err(BlockError::InvalidBlockSize(MAX_BLOCK_SIZE + 1))
+        );
+    }
+
+    #[test]
+    fn test_block_verify_rejects_repeated_spends_before_lookups() {
+        let spent = OutputId::new([7; 32], 0);
+        let input = Input::builder()
+            .with_output_id(spent)
+            .with_public_key([1; 32])
+            .build()
+            .unwrap();
+        let outputs = || vec![Output::new_v1(1, &[0; 32], &[0; 32])];
+        let mut block = Block::new(Version::ONE, [1; 32]);
+        block
+            .transactions
+            .push(Transaction::new(vec![input.clone()], outputs()));
+        block
+            .transactions
+            .push(Transaction::new(vec![input], outputs()));
+
+        assert_eq!(
+            block.verify(&PanicIndexer),
+            Err(BlockError::TransactionError(TransactionError::DoubleSpend(
+                spent
+            )))
+        );
     }
 
     #[test]

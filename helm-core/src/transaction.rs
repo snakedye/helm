@@ -22,7 +22,7 @@ use blake2::{Blake2s256, Digest};
 use const_hex as hex;
 use ed25519_dalek::{SecretKey, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 /// The hash of a transaction.
 pub type TransactionHash = Hash;
@@ -38,6 +38,8 @@ const MAX_ALLOWED: usize = 256;
 pub enum TransactionError {
     /// The referenced output (UTXO) was not found in the given transaction.
     InvalidOutput(OutputId),
+    /// The same output is consumed by more than one input.
+    DoubleSpend(OutputId),
     /// Execution error occurred during transaction validation.
     Execution {
         /// The output ID that caused the execution error.
@@ -70,6 +72,9 @@ impl fmt::Display for TransactionError {
         match self {
             TransactionError::InvalidOutput(output_id) => {
                 write!(f, "Invalid output {}", output_id)
+            }
+            TransactionError::DoubleSpend(output_id) => {
+                write!(f, "Output {} is spent more than once", output_id)
             }
             TransactionError::Execution { output_id, error } => {
                 write!(
@@ -557,6 +562,18 @@ fn amount_u64(total: u128) -> Result<u64, TransactionError> {
     u64::try_from(total).map_err(|_| TransactionError::AmountOverflow)
 }
 
+pub(crate) fn ensure_unique_spends(
+    output_ids: impl IntoIterator<Item = OutputId>,
+) -> Result<(), TransactionError> {
+    let mut spent = HashSet::new();
+    for output_id in output_ids {
+        if !spent.insert(output_id) {
+            return Err(TransactionError::DoubleSpend(output_id));
+        }
+    }
+    Ok(())
+}
+
 impl Transaction {
     /// Creates a new transaction.
     pub fn new(inputs: Vec<Input>, outputs: Vec<Output>) -> Self {
@@ -566,14 +583,16 @@ impl Transaction {
     /// Calculates the hash of the transaction.
     pub fn hash(&self) -> TransactionHash {
         let mut hasher = Blake2s256::new();
-        hasher.update(&self.inputs.len().to_be_bytes());
+        // Fixed-width counts keep the Transaction Hash identical across
+        // 32-bit and 64-bit targets.
+        hasher.update(&(self.inputs.len() as u64).to_be_bytes());
         for input in &self.inputs {
             hasher.update(&input.output_id.tx_hash);
             hasher.update(&input.output_id.index.to_be_bytes());
             hasher.update(&input.witness);
             hasher.update(&input.public_key);
         }
-        hasher.update(&self.outputs.len().to_be_bytes());
+        hasher.update(&(self.outputs.len() as u64).to_be_bytes());
         for output in &self.outputs {
             hasher.update(&[output.version.inner()]);
             hasher.update(&output.amount.to_be_bytes());
@@ -621,6 +640,8 @@ impl Transaction {
         if self.inputs.is_empty() && self.outputs.is_empty() {
             return Err(TransactionError::MissingInputs);
         }
+
+        ensure_unique_spends(self.inputs.iter().map(|input| input.output_id))?;
 
         for (i, input) in self.inputs.iter().enumerate() {
             let vm = Vm::new(indexer, i, self);
@@ -878,13 +899,13 @@ mod tests {
         let tx_hash = tx.hash();
 
         let mut hasher = Blake2s256::new();
-        hasher.update(&tx.inputs.len().to_be_bytes());
+        hasher.update(&(tx.inputs.len() as u64).to_be_bytes());
         for inp in &tx.inputs {
             hasher.update(&inp.output_id.tx_hash);
             hasher.update(&inp.output_id.index.to_be_bytes());
             hasher.update(&inp.public_key);
         }
-        hasher.update(&tx.outputs.len().to_be_bytes());
+        hasher.update(&(tx.outputs.len() as u64).to_be_bytes());
         for out in &tx.outputs {
             hasher.update(&[out.version.inner()]);
             hasher.update(&out.amount.to_be_bytes());
@@ -894,6 +915,33 @@ mod tests {
         let expected: [u8; 32] = hasher.finalize().as_slice().try_into().unwrap();
 
         assert_eq!(tx_hash, expected);
+    }
+
+    #[test]
+    fn test_transaction_hash_fixed_width_count_fixtures() {
+        // Expected hashes are computed independently with eight-byte
+        // big-endian input and output counts. They fail on any host that
+        // encodes either count with the pointer width.
+        let funding = Transaction::new(vec![], vec![Output::new_v1(10, &[0u8; 32], &[3u8; 32])]);
+        assert_eq!(
+            hex::encode(funding.hash()),
+            "e449b6c82483b94858d0462f9c7791db97a6e4601ef11accdf5b1c81c67e7381"
+        );
+
+        let spending = Transaction::new(
+            vec![
+                Input::builder()
+                    .with_output_id(OutputId::new([1u8; 32], 0))
+                    .with_public_key([1u8; 32])
+                    .build()
+                    .unwrap(),
+            ],
+            vec![Output::new_v1(10, &[0u8; 32], &[3u8; 32])],
+        );
+        assert_eq!(
+            hex::encode(spending.hash()),
+            "70bf3188b2cf61bfd78d9510e77e7fe3af5b4d9f61444dddde3274c2593ffd66"
+        );
     }
 
     #[test]
@@ -2294,5 +2342,28 @@ mod tests {
         let indexer = MockIndexer::default();
 
         assert_eq!(tx.verify(&indexer), Ok(()));
+    }
+
+    #[test]
+    fn test_transaction_verify_rejects_a_repeated_output_id() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let utxo_id = OutputId::new([1u8; 32], 0);
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, Output::new_v1(100, &pubkey, &[0; 32]));
+
+        let outputs = vec![Output::new_v1(100, &[0u8; 32], &[0; 32])];
+        let digest = sighash([&utxo_id, &utxo_id], &outputs);
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .sign(signing_key.as_bytes(), digest)
+            .build()
+            .unwrap();
+        let tx = Transaction::new(vec![input.clone(), input], outputs);
+
+        assert_eq!(
+            tx.verify(&indexer),
+            Err(TransactionError::DoubleSpend(utxo_id))
+        );
     }
 }

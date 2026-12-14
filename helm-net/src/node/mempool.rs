@@ -424,6 +424,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_transaction_that_spends_the_same_output_twice() {
+        let id = OutputId::new([1; 32], 0);
+        let indexer = TestIndexer::with_utxos([funding(id, 10)]);
+        let mut mempool = SimpleMempool::new(MempoolConfig {
+            min_relay_fee_rate: 0.0,
+        });
+        let tx = spend_many(&[id, id], 10, 2);
+
+        let err = mempool.add(tx, &indexer).unwrap_err();
+        match err {
+            MempoolError::FailedVerification(message) => assert!(
+                message.contains("spent more than once"),
+                "unexpected error: {message}"
+            ),
+            other => panic!("expected verification failure, got {other:?}"),
+        }
+        assert_eq!(mempool.get_transactions().count(), 0);
+    }
+
+    #[test]
     fn rejects_below_relay_floor() {
         let id = OutputId::new([1; 32], 0);
         let indexer = TestIndexer::with_utxos([funding(id, 10)]);
