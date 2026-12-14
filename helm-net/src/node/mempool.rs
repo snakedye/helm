@@ -149,7 +149,9 @@ impl Mempool for SimpleMempool {
         tx.verify(indexer)
             .map_err(|err: TransactionError| MempoolError::FailedVerification(err.to_string()))?;
 
-        let fee = tx.fee(indexer);
+        let fee = tx
+            .fee(indexer)
+            .map_err(|err| MempoolError::FailedVerification(err.to_string()))?;
         let vsize = tx.vsize() as u64;
         let rate = Self::rate(fee, vsize);
         if vsize > 0 && rate < self.config.min_relay_fee_rate {
@@ -177,7 +179,9 @@ impl Mempool for SimpleMempool {
                     .transactions
                     .get(conflict)
                     .expect("spend index points at a mempool transaction");
-                let conflict_fee = conflict_tx.fee(indexer);
+                let conflict_fee = conflict_tx
+                    .fee(indexer)
+                    .map_err(|err| MempoolError::FailedVerification(err.to_string()))?;
                 let conflict_vsize = conflict_tx.vsize() as u64;
 
                 // Integer cross-multiplication keeps the strict comparison exact.

@@ -173,7 +173,7 @@ async fn mining_loop(
     set_n_bits(&mut mask, difficulty);
 
     // Larger batch size for more mining attempts per iteration
-    const BATCH_SIZE: usize = 10_000;
+    const BATCH_SIZE: u64 = 10_000;
 
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -234,7 +234,7 @@ async fn mining_loop(
                     let prev_block_hash = block_summary.hash;
                     let lead_tx_hash = block_summary.lead_tx_hash;
                     let lead_output = outputs[0].output;
-                    let start = OsRng.try_next_u64().unwrap() as usize;
+                    let start = OsRng.try_next_u64().unwrap();
 
                     let result = tokio::task::spawn_blocking(move || {
                         miner::build_mining_tx(
@@ -245,7 +245,7 @@ async fn mining_loop(
                             fees,
                             Some(&mask),
                             &transaction_hashes,
-                            start..start + BATCH_SIZE,
+                            start..start.saturating_add(BATCH_SIZE),
                         )
                     })
                     .await

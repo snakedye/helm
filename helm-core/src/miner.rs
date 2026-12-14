@@ -75,7 +75,7 @@ pub fn build_mining_tx<R>(
     range: R,
 ) -> Option<Transaction>
 where
-    R: IntoIterator<Item = usize>,
+    R: IntoIterator<Item = u64>,
 {
     // Mask is stored in previous minting output's data
     let mask = lead_output.data;
@@ -138,7 +138,7 @@ pub fn build_next_block<L: Indexer>(
     indexer: &L,
     secret_key: &[u8; 32],
     mask: Option<&Hash>,
-    range: impl IntoIterator<Item = usize>,
+    range: impl IntoIterator<Item = u64>,
 ) -> Option<crate::block::Block> {
     let prev_block = indexer.get_last_block_metadata()?;
     let prev_block_hash = prev_block.hash;
@@ -256,6 +256,36 @@ mod tests {
             tx.outputs.iter().map(Output::amount).sum::<u64>(),
             100 + fees
         );
+    }
+
+    #[test]
+    fn test_build_mining_tx_encodes_nonce_as_fixed_width_be_bytes() {
+        // The attempt counter is a u64 regardless of the host's pointer width.
+        // The Nonce puts its big-endian bytes in the first eight bytes.
+        let mask = [0; 32];
+        let prev_mint_output = Output::new_v0(100, &mask, &[0; 32]);
+        let funding_tx = Transaction {
+            inputs: vec![],
+            outputs: vec![prev_mint_output],
+        };
+        let prev_tx_hash = funding_tx.hash();
+        let attempt = u64::MAX - 1;
+
+        let tx = build_mining_tx(
+            &[0u8; 32],
+            &[0u8; 32],
+            &prev_tx_hash,
+            &prev_mint_output,
+            0,
+            None,
+            &[],
+            attempt..attempt + 1,
+        )
+        .expect("a permissive mask accepts the first attempt");
+
+        let nonce = tx.outputs[0].commitment;
+        assert_eq!(&nonce[..8], &attempt.to_be_bytes());
+        assert_eq!(&nonce[8..], &[0u8; 24]);
     }
 
     #[test]

@@ -2,7 +2,6 @@
 VM runtime implementing opcode execution.
 */
 
-mod macros;
 pub mod op;
 mod scanner;
 mod stack;
@@ -11,13 +10,19 @@ use crate::ledger::Indexer;
 use blake2::Digest;
 use ed25519_dalek::Verifier;
 use op::Op;
-use scanner::Scanner;
 use serde::Serialize;
-use stack::{Stack, TakeStackIter};
+use stack::{Stack, StackTop};
+use std::cell::OnceCell;
 
 use super::transaction::{Input, Output, Transaction, sighash};
 
 const MAX_VALUE_SIZE: usize = 1024;
+
+/// Maximum number of expanded operations in a Script.
+pub const MAX_EXPANDED_OPS: usize = 1048;
+
+/// Maximum nesting depth of macros while decoding a Script.
+pub const MAX_MACRO_DEPTH: usize = 32;
 
 /// Returns a standard pay to public key hash script.
 pub const fn p2pkh() -> &'static [u8] {
@@ -60,27 +65,127 @@ pub const fn check_sig_script() -> &'static [u8] {
     &[OP_SIGHASH_ALL, OP_VERIFYSIG]
 }
 
-/// VM-level execution error kinds.
+/// A structured failure to decode Script bytecode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// A known instruction ended before its immediate bytes were complete.
+    TruncatedImmediate {
+        /// The opcode whose operands were incomplete.
+        opcode: u8,
+    },
+    /// The opcode byte is not part of the instruction set.
+    UnknownOpcode(u8),
+    /// A pragma body ended at end-of-input instead of `OP_ENDPRAGMA`.
+    UnterminatedMacro,
+    /// `OP_ENDPRAGMA` appeared outside a pragma body.
+    UnexpectedMacroEnd,
+    /// Macro nesting exceeded [`MAX_MACRO_DEPTH`].
+    MacroDepthExceeded {
+        /// The configured maximum depth.
+        max: usize,
+    },
+    /// Macro expansion exceeded [`MAX_EXPANDED_OPS`].
+    OperationLimitExceeded {
+        /// The configured maximum number of expanded operations.
+        max: usize,
+    },
+}
+
+impl DecodeError {
+    /// Returns the byte of the instruction that could not be decoded, when
+    /// the error identifies one.
+    pub fn opcode(&self) -> Option<u8> {
+        match self {
+            Self::TruncatedImmediate { opcode } | Self::UnknownOpcode(opcode) => Some(*opcode),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TruncatedImmediate { opcode } => {
+                write!(f, "truncated immediate for opcode 0x{opcode:02x}")
+            }
+            Self::UnknownOpcode(opcode) => write!(f, "unknown opcode byte: 0x{opcode:02x}"),
+            Self::UnterminatedMacro => write!(f, "unterminated macro body"),
+            Self::UnexpectedMacroEnd => write!(f, "unexpected end of macro body"),
+            Self::MacroDepthExceeded { max } => {
+                write!(f, "macro nesting exceeds the maximum depth of {max}")
+            }
+            Self::OperationLimitExceeded { max } => {
+                write!(f, "macro expansion exceeds the maximum of {max} operations")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Why a VM run failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum ExecErrorKind {
+    /// A known opcode rejected the values on the stack.
+    Execution,
+    /// The Script bytecode could not be decoded.
+    Decode(DecodeError),
+}
+
+/// VM-level execution error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecError {
     pub(self) op: String,
     pub(self) code: u8,
     pub(self) trace: Vec<u8>,
+    pub(self) kind: ExecErrorKind,
 }
 
 impl ExecError {
-    fn new(op: Op, trace: &VmStack) -> Self {
+    fn new(op: Op, stack: &VmStack, top: StackTop) -> Self {
+        let mut trace = Vec::new();
+        for value in stack.iter(top) {
+            value.with_bytes(|bytes| trace.extend_from_slice(bytes));
+        }
         Self {
             op: op.to_string(),
             code: op.into(),
-            trace: trace
-                .iter()
-                .map(|v| v.to_bytes())
-                .reduce(|mut a, b| {
-                    a.extend_from_slice(&b);
-                    a
-                })
-                .unwrap_or_default(),
+            trace,
+            kind: ExecErrorKind::Execution,
+        }
+    }
+
+    fn decode(error: DecodeError) -> Self {
+        Self {
+            op: "decode".to_string(),
+            code: error.opcode().unwrap_or_default(),
+            trace: Vec::new(),
+            kind: ExecErrorKind::Decode(error),
+        }
+    }
+
+    /// The opcode that failed, or `0` when the failure is not tied to one.
+    pub fn code(&self) -> u8 {
+        self.code
+    }
+
+    /// The name of the failing operation, or `"decode"` for a decoding error.
+    pub fn op(&self) -> &str {
+        &self.op
+    }
+
+    /// Why the run failed.
+    pub fn kind(&self) -> &ExecErrorKind {
+        &self.kind
+    }
+
+    /// Returns the decoding failure, if this error came from decoding.
+    pub fn decode_error(&self) -> Option<DecodeError> {
+        match self.kind {
+            ExecErrorKind::Decode(error) => Some(error),
+            ExecErrorKind::Execution => None,
         }
     }
 }
@@ -91,9 +196,15 @@ impl std::fmt::Display for ExecError {
             f,
             "Failed at opcode '{}' (code {}), stack trace: {:?}",
             self.op, self.code, self.trace
-        )
+        )?;
+        if let ExecErrorKind::Decode(error) = &self.kind {
+            write!(f, " ({error})")?;
+        }
+        Ok(())
     }
 }
+
+impl std::error::Error for ExecError {}
 
 /// VM runtime holding a reference to a indexer.
 pub struct Vm<'a, I> {
@@ -103,13 +214,13 @@ pub struct Vm<'a, I> {
 }
 
 /// Represents a value on the VM stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StackValue<'a> {
     U8(u8),
     U32(u32),
     U64(u64),
     Bytes(&'a [u8]),
-    Stream(TakeStackIter<'a, StackValue<'a>>),
+    Stream { bytes: &'a [u8], source: StackTop },
 }
 
 /// Represents an owned value on the VM stack.
@@ -164,69 +275,28 @@ impl TryInto<u64> for StackValue<'_> {
 }
 
 impl<'a> StackValue<'a> {
-    /// Returns the length of the stack value in bytes.
-    fn len(&self) -> usize {
-        match self {
-            StackValue::U8(_) => 1,
-            StackValue::U32(_) => 4,
-            StackValue::U64(_) => 8,
-            StackValue::Bytes(bytes) => bytes.len(),
-            StackValue::Stream(iter) => iter.map(|value| value.len()).sum(),
-        }
-    }
     fn to_owned(&self) -> OwnedStackValue {
         match self {
             StackValue::U8(value) => OwnedStackValue::U8(*value),
             StackValue::U32(value) => OwnedStackValue::U32(*value),
             StackValue::U64(value) => OwnedStackValue::U64(*value),
-            StackValue::Bytes(slice) => OwnedStackValue::Bytes(slice.to_vec()),
-            StackValue::Stream { .. } => OwnedStackValue::Bytes(self.to_bytes()),
+            StackValue::Bytes(bytes) | StackValue::Stream { bytes, .. } => {
+                OwnedStackValue::Bytes(bytes.to_vec())
+            }
         }
-    }
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut vec = vec![0; self.len()];
-        self.copy_from_self(&mut vec);
-        vec
     }
 
-    fn copy_from_self(&self, slice: &mut [u8]) -> usize {
+    fn with_bytes<T>(&self, use_bytes: impl FnOnce(&[u8]) -> T) -> T {
         match self {
-            StackValue::U8(value) => {
-                if slice.len() >= 1 {
-                    slice[0] = *value;
-                    1
-                } else {
-                    0
-                }
-            }
-            StackValue::Bytes(bytes) => {
-                let len = bytes.len().min(slice.len());
-                slice[..len].copy_from_slice(&bytes[..len]);
-                len
-            }
-            StackValue::U32(int) => {
-                let bytes = int.to_be_bytes();
-                let len = bytes.len().min(slice.len());
-                slice[..len].copy_from_slice(&bytes[..len]);
-                len
-            }
-            StackValue::U64(int) => {
-                let bytes = int.to_be_bytes();
-                let len = bytes.len().min(slice.len());
-                slice[..len].copy_from_slice(&bytes[..len]);
-                len
-            }
-            StackValue::Stream(iter) => {
-                let mut written = 0;
-                for value in *iter {
-                    if written >= slice.len() {
-                        break;
-                    }
-                    written += value.copy_from_self(&mut slice[written..]);
-                }
-                written
-            }
+            StackValue::U8(value) => use_bytes(&[*value]),
+            StackValue::U32(value) => use_bytes(&value.to_be_bytes()),
+            StackValue::U64(value) => use_bytes(&value.to_be_bytes()),
+            StackValue::Bytes(bytes) | StackValue::Stream { bytes, .. } => use_bytes(bytes),
         }
+    }
+
+    fn read_prefix<const N: usize>(&self) -> Option<[u8; N]> {
+        self.with_bytes(|bytes| bytes.get(..N)?.try_into().ok())
     }
 }
 
@@ -236,7 +306,7 @@ impl Default for OwnedStackValue {
     }
 }
 
-type VmStack<'a, 'b> = Stack<'a, StackValue<'b>>;
+type VmStack<'a> = Stack<StackValue<'a>>;
 
 impl<'a, I: Indexer> Vm<'a, I> {
     /// Create a VM that references the provided indexer.
@@ -257,181 +327,145 @@ impl<'a, I: Indexer> Vm<'a, I> {
     }
 
     fn pop_stack<'s>(
-        op: Op<'a>,
-        stack: VmStack<'s, 's>,
-    ) -> Result<(StackValue<'s>, &'s VmStack<'s, 's>), ExecError> {
-        stack.pop().ok_or_else(|| ExecError::new(op, &stack))
+        op: Op<'_>,
+        stack: &VmStack<'s>,
+        top: StackTop,
+    ) -> Result<(StackValue<'s>, StackTop), ExecError> {
+        stack.pop(top).ok_or_else(|| ExecError::new(op, stack, top))
     }
 
-    /// Execute the provided bytecode slice.
+    fn spent_output(
+        &self,
+        op: Op<'_>,
+        stack: &VmStack,
+        top: StackTop,
+    ) -> Result<Output, ExecError> {
+        self.indexer
+            .get_output(&self.get_input().output_id)
+            .ok_or_else(|| ExecError::new(op, stack, top))
+    }
+
+    fn indexed_output(
+        &self,
+        op: Op<'_>,
+        stack: &VmStack,
+        top: StackTop,
+    ) -> Result<(&Output, StackTop), ExecError> {
+        let (index, parent) = Self::pop_stack(op, stack, top)?;
+        let StackValue::U8(index) = index else {
+            return Err(ExecError::new(op, stack, top));
+        };
+        let output = self
+            .get_outputs()
+            .get(index as usize)
+            .ok_or_else(|| ExecError::new(op, stack, top))?;
+        Ok((output, parent))
+    }
+
+    /// Decode and execute the provided bytecode slice.
     ///
-    /// Returns a `u128` representing the exit code of the VM stack (top
-    /// element first) after execution completes successfully. On error, a
-    /// `VmError` is returned.
+    /// Returns the top stack value, or zero if the stack is empty.
     pub fn run(&'a self, code: &'a [u8]) -> Result<OwnedStackValue, ExecError> {
-        let scanner = Scanner::new(code);
-        // start with an empty persistent stack
-        let stack: VmStack = Stack::new();
-
-        // iterate and execute instructions
-        let mut iter = scanner.flatten();
-        let exit_code = self.exec(&mut iter, stack)?;
-
-        Ok(exit_code)
+        let ops = scanner::decode(code).map_err(ExecError::decode)?;
+        self.exec(&ops)
     }
 
-    /// Execute the provided bytecode.
-    // This function needs a huge refactor to make it more readable and maintainable.
-    fn exec<'i, S>(&self, iter: &'i mut S, stack: VmStack) -> Result<OwnedStackValue, ExecError>
-    where
-        S: Iterator<Item = Op<'a>>,
-    {
-        if let Some(op) = iter.next() {
-            return match op {
+    fn exec(&self, ops: &[Op<'a>]) -> Result<OwnedStackValue, ExecError> {
+        let mut stack = VmStack::new();
+        let mut top = None;
+        // Each operation generates at most one byte buffer. Keep those buffers
+        // alive for the run so stack values and split slices can borrow them.
+        let buffers: Vec<OnceCell<Box<[u8]>>> = (0..ops.len()).map(|_| OnceCell::new()).collect();
+
+        let mut iter = ops.iter().copied().zip(&buffers);
+        while let Some((op, buffer)) = iter.next() {
+            let store_bytes = |bytes| buffer.get_or_init(|| bytes).as_ref();
+            match op {
                 // Stack manipulation
                 Op::Dup => {
-                    // duplicate top item
-                    match stack.get() {
-                        Some(&v) => return self.exec(iter, stack.push(v)),
-                        None => Err(ExecError::new(op, &stack)),
-                    }
+                    let (value, _) = Self::pop_stack(op, &stack, top)?;
+                    top = stack.push(top, value);
                 }
                 Op::Drop => {
-                    // pop top
-                    let (_v, parent) = Self::pop_stack(op, stack)?;
-                    return self.exec(iter, *parent);
+                    let (_, parent) = Self::pop_stack(op, &stack, top)?;
+                    top = parent;
                 }
                 Op::Swap => {
                     // swap top two elements
-                    let (a, parent1) = Self::pop_stack(op, stack)?;
-                    let (b, parent2) = Self::pop_stack(op, *parent1)?;
-                    return self.exec(iter, parent2.push(a).push(b));
+                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
+                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
+                    let swapped = stack.push(parent2, a);
+                    top = stack.push(swapped, b);
                 }
 
                 // Immediate pushes
-                Op::PushU32(n) => return self.exec(iter, stack.push(n.into())),
-                Op::PushByte(b) => return self.exec(iter, stack.push(b.into())),
-                Op::PushBytes(bytes) => return self.exec(iter, stack.push(bytes.into())),
+                Op::PushU32(n) => top = stack.push(top, n.into()),
+                Op::PushByte(b) => top = stack.push(top, b.into()),
+                Op::PushBytes(bytes) => top = stack.push(top, bytes.into()),
 
                 Op::ReadByte => {
-                    let (value, parent) = Self::pop_stack(op, stack)?;
-                    let mut buffer = [0u8; 1];
-                    let bytes_written = value.copy_from_self(&mut buffer);
-                    if bytes_written > 0 {
-                        self.exec(iter, parent.push(buffer[0].into()))
-                    } else {
-                        Err(ExecError::new(op, &stack))
-                    }
+                    let (value, parent) = Self::pop_stack(op, &stack, top)?;
+                    let [byte] = value
+                        .read_prefix()
+                        .ok_or_else(|| ExecError::new(op, &stack, top))?;
+                    top = stack.push(parent, byte.into());
                 }
                 Op::ReadU32 => {
-                    let (value, parent) = Self::pop_stack(op, stack)?;
-                    let mut buffer = [0u8; 4];
-                    let bytes_written = value.copy_from_self(&mut buffer);
-                    if bytes_written < 4 {
-                        Err(ExecError::new(op, &stack))
-                    } else {
-                        let value = u32::from_be_bytes(buffer);
-                        self.exec(iter, parent.push(value.into()))
-                    }
+                    let (value, parent) = Self::pop_stack(op, &stack, top)?;
+                    let bytes = value
+                        .read_prefix()
+                        .ok_or_else(|| ExecError::new(op, &stack, top))?;
+                    top = stack.push(parent, u32::from_be_bytes(bytes).into());
                 }
                 Op::ReadU64 => {
-                    let (value, parent) = Self::pop_stack(op, stack)?;
-                    let mut buffer = [0u8; 8];
-                    let bytes_written = value.copy_from_self(&mut buffer);
-                    if bytes_written < 8 {
-                        Err(ExecError::new(op, &stack))
-                    } else {
-                        let value = u64::from_be_bytes(buffer);
-                        self.exec(iter, parent.push(value.into()))
-                    }
+                    let (value, parent) = Self::pop_stack(op, &stack, top)?;
+                    let bytes = value
+                        .read_prefix()
+                        .ok_or_else(|| ExecError::new(op, &stack, top))?;
+                    top = stack.push(parent, u64::from_be_bytes(bytes).into());
                 }
 
                 // Spent output introspection
                 Op::SelfAmt => {
-                    let utxo = self
-                        .indexer
-                        .get_output(&self.get_input().output_id)
-                        .ok_or(ExecError::new(op, &stack))?;
-                    return self.exec(iter, stack.push(utxo.amount.into()));
+                    let utxo = self.spent_output(op, &stack, top)?;
+                    top = stack.push(top, utxo.amount.into());
                 }
                 Op::SelfData => {
-                    let utxo = self
-                        .indexer
-                        .get_output(&self.get_input().output_id)
-                        .ok_or(ExecError::new(op, &stack))?;
-                    return self.exec(iter, stack.push(StackValue::Bytes(&utxo.data)));
+                    let utxo = self.spent_output(op, &stack, top)?;
+                    top = stack.push(top, store_bytes(Box::new(utxo.data)).into());
                 }
                 Op::SelfComm => {
-                    let utxo = self
-                        .indexer
-                        .get_output(&self.get_input().output_id)
-                        .ok_or(ExecError::new(op, &stack))?;
-                    return self.exec(iter, stack.push(StackValue::Bytes(&utxo.commitment)));
+                    let utxo = self.spent_output(op, &stack, top)?;
+                    top = stack.push(top, store_bytes(Box::new(utxo.commitment)).into());
                 }
                 Op::SelfVersion => {
-                    let utxo = self
-                        .indexer
-                        .get_output(&self.get_input().output_id)
-                        .ok_or(ExecError::new(op, &stack))?;
-                    return self.exec(iter, stack.push(StackValue::U8(utxo.version.inner())));
+                    let utxo = self.spent_output(op, &stack, top)?;
+                    top = stack.push(top, StackValue::U8(utxo.version.inner()));
                 }
 
                 // These opcodes pop an index from the stack at runtime and then
                 // push data from the referenced output.
                 Op::OutAmt => {
-                    let (idx_val, parent) = Self::pop_stack(op, stack)?;
-                    let idx = match idx_val {
-                        StackValue::U8(n) => n as usize,
-                        _ => return Err(ExecError::new(op, &stack)),
-                    };
-                    let output = self
-                        .get_outputs()
-                        .get(idx)
-                        .ok_or_else(|| ExecError::new(op, &stack))?;
-                    return self.exec(iter, parent.push(output.amount.into()));
+                    let (output, parent) = self.indexed_output(op, &stack, top)?;
+                    top = stack.push(parent, output.amount.into());
                 }
                 Op::OutData => {
-                    let (idx_val, parent) = Self::pop_stack(op, stack)?;
-                    let idx = match idx_val {
-                        StackValue::U8(n) => n as usize,
-                        _ => return Err(ExecError::new(op, &stack)),
-                    };
-                    let output = self
-                        .get_outputs()
-                        .get(idx)
-                        .ok_or_else(|| ExecError::new(op, &stack))?;
-                    return self.exec(iter, parent.push(StackValue::Bytes(&output.data)));
+                    let (output, parent) = self.indexed_output(op, &stack, top)?;
+                    top = stack.push(parent, StackValue::Bytes(&output.data));
                 }
                 Op::OutComm => {
-                    let (idx_val, parent) = Self::pop_stack(op, stack)?;
-                    let idx = match idx_val {
-                        StackValue::U8(n) => n as usize,
-                        _ => return Err(ExecError::new(op, &stack)),
-                    };
-                    let output = self
-                        .get_outputs()
-                        .get(idx)
-                        .ok_or_else(|| ExecError::new(op, &stack))?;
-                    return self.exec(iter, parent.push(StackValue::Bytes(&output.commitment)));
+                    let (output, parent) = self.indexed_output(op, &stack, top)?;
+                    top = stack.push(parent, StackValue::Bytes(&output.commitment));
                 }
                 Op::OutVersion => {
-                    let (idx_val, parent) = Self::pop_stack(op, stack)?;
-                    let idx = match idx_val {
-                        StackValue::U8(n) => n as usize,
-                        _ => return Err(ExecError::new(op, &stack)),
-                    };
-                    let output = self
-                        .get_outputs()
-                        .get(idx)
-                        .ok_or_else(|| ExecError::new(op, &stack))?;
-                    return self.exec(iter, parent.push(StackValue::U8(output.version.inner())));
+                    let (output, parent) = self.indexed_output(op, &stack, top)?;
+                    top = stack.push(parent, StackValue::U8(output.version.inner()));
                 }
                 Op::OutCount => {
-                    // Push the number of outputs in the current transaction as a single byte.
-                    let count = self.get_outputs().len();
-                    // If there are more outputs than fit in a single byte, wrap/truncate.
-                    // For typical transactions this will fit in a u8.
-                    return self.exec(iter, stack.push(StackValue::U8(count as u8)));
+                    // Push the number of outputs as a U32 so the full
+                    // supported range, including 256, is representable.
+                    let count = self.get_outputs().len() as u32;
+                    top = stack.push(top, StackValue::U32(count));
                 }
                 // Chain state
                 Op::Supply => {
@@ -439,7 +473,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .indexer
                         .get_last_block_metadata()
                         .map_or(0, |meta| meta.available_supply);
-                    return self.exec(iter, stack.push(supply.into()));
+                    top = stack.push(top, supply.into());
                 }
                 Op::SelfSupply => {
                     let supply = self
@@ -447,14 +481,14 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .get_block_from_output(&self.get_input().output_id)
                         .and_then(|hash| self.indexer.get_block_metadata(&hash))
                         .map_or(0, |meta| meta.available_supply);
-                    return self.exec(iter, stack.push(supply.into()));
+                    top = stack.push(top, supply.into());
                 }
                 Op::Height => {
                     let height = self
                         .indexer
                         .get_last_block_metadata()
                         .map_or(0, |meta| meta.height);
-                    return self.exec(iter, stack.push(height.into()));
+                    top = stack.push(top, height.into());
                 }
                 Op::SelfHeight => {
                     let height = self
@@ -462,72 +496,66 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .get_block_from_output(&self.get_input().output_id)
                         .and_then(|hash| self.indexer.get_block_metadata(&hash))
                         .map_or(0, |meta| meta.height);
-                    return self.exec(iter, stack.push(height.into()));
+                    top = stack.push(top, height.into());
                 }
 
                 Op::PushPk => {
-                    return self.exec(
-                        iter,
-                        stack.push(self.get_input().public_key.as_slice().into()),
-                    );
+                    top = stack.push(top, self.get_input().public_key.as_slice().into());
                 }
                 Op::PushSig => {
-                    return self.exec(
-                        iter,
-                        stack.push(self.get_input().signature.as_slice().into()),
-                    );
+                    top = stack.push(top, self.get_input().signature.as_slice().into());
                 }
                 Op::PushWitness => {
-                    return self.exec(iter, stack.push(self.get_input().witness.as_slice().into()));
+                    top = stack.push(top, self.get_input().witness.as_slice().into());
                 }
                 Op::SighashAll => {
                     let sighash = sighash(
                         self.transaction.inputs.iter().map(|input| &input.output_id),
                         &self.transaction.outputs,
                     );
-                    return self.exec(iter, stack.push(sighash.as_slice().into()));
+                    top = stack.push(top, store_bytes(Box::new(sighash)).into());
                 }
                 Op::SighashOut => {
                     let sighash = sighash([], &self.transaction.outputs);
-                    return self.exec(iter, stack.push(sighash.as_slice().into()));
+                    top = stack.push(top, store_bytes(Box::new(sighash)).into());
                 }
 
                 // Crypto & hashing
                 Op::CheckSig => {
                     // Pops pk, message, and sig (top is pk, next is the message, then sig)
-                    let (pk_val, parent1) = Self::pop_stack(op, stack)?;
+                    let (pk_val, parent1) = Self::pop_stack(op, &stack, top)?;
                     let pk = match pk_val {
                         StackValue::Bytes(pk) => pk,
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     };
 
-                    let (sighash_val, parent2) = Self::pop_stack(op, *parent1)?;
+                    let (sighash_val, parent2) = Self::pop_stack(op, &stack, parent1)?;
                     let sighash = match sighash_val {
                         StackValue::Bytes(sighash) => sighash,
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     };
 
-                    let (sig_val, parent3) = Self::pop_stack(op, *parent2)?;
+                    let (sig_val, parent3) = Self::pop_stack(op, &stack, parent2)?;
                     let sig = match sig_val {
                         StackValue::Bytes(sig) => sig,
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     };
 
                     let signature = ed25519_dalek::Signature::from_slice(sig)
-                        .map_err(|_| ExecError::new(op, &stack))?;
-                    let mut pubkey_bytes = [0u8; 32];
-                    pubkey_bytes.copy_from_slice(pk);
+                        .map_err(|_| ExecError::new(op, &stack, top))?;
+                    let pubkey_bytes: [u8; 32] =
+                        pk.try_into().map_err(|_| ExecError::new(op, &stack, top))?;
                     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pubkey_bytes)
-                        .map_err(|_| ExecError::new(op, &stack))?;
+                        .map_err(|_| ExecError::new(op, &stack, top))?;
 
                     let result = verifying_key.verify(sighash, &signature).is_ok();
-                    return self.exec(iter, parent3.push(result.into()));
+                    top = stack.push(parent3, result.into());
                 }
                 Op::CheckMultisig(m, n) => {
                     let m = m as usize;
                     let n = n as usize;
                     if m == 0 || n == 0 || m > n {
-                        return Err(ExecError::new(op, &stack));
+                        return Err(ExecError::new(op, &stack, top));
                     }
 
                     // The script is responsible for supplying every operand. The
@@ -536,58 +564,54 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     //     sighash, pk_1..pk_n, sig_1..sig_m
                     //
                     // Keys and signatures are ordered by the script.
-                    let mut current = stack;
+                    let mut current = top;
                     let mut signatures: Vec<&[u8]> = Vec::with_capacity(m);
                     for _ in 0..m {
-                        let (value, parent) = Self::pop_stack(op, current)?;
+                        let (value, parent) = Self::pop_stack(op, &stack, current)?;
                         let signature = match value {
                             StackValue::Bytes(bytes) if bytes.len() == 64 => bytes,
-                            _ => return Err(ExecError::new(op, &stack)),
+                            _ => return Err(ExecError::new(op, &stack, top)),
                         };
                         signatures.push(signature);
-                        current = *parent;
+                        current = parent;
                     }
                     signatures.reverse();
 
                     let mut keys: Vec<[u8; 32]> = Vec::with_capacity(n);
                     for _ in 0..n {
-                        let (value, parent) = Self::pop_stack(op, current)?;
+                        let (value, parent) = Self::pop_stack(op, &stack, current)?;
                         let key = match value {
                             StackValue::Bytes(bytes) if bytes.len() == 32 => {
                                 let mut key = [0u8; 32];
                                 key.copy_from_slice(bytes);
                                 key
                             }
-                            _ => return Err(ExecError::new(op, &stack)),
+                            _ => return Err(ExecError::new(op, &stack, top)),
                         };
                         keys.push(key);
-                        current = *parent;
+                        current = parent;
                     }
                     keys.reverse();
 
-                    let (sighash_val, parent) = Self::pop_stack(op, current)?;
+                    let (sighash_val, parent) = Self::pop_stack(op, &stack, current)?;
                     let sighash = match sighash_val {
                         StackValue::Bytes(bytes) if bytes.len() == 32 => {
                             let mut hash = [0u8; 32];
                             hash.copy_from_slice(bytes);
                             hash
                         }
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     };
 
                     // Distinct, strictly ascending keys keep one signer from
                     // satisfying more than one signature slot.
                     if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
-                        return Err(ExecError::new(op, &stack));
+                        return Err(ExecError::new(op, &stack, top));
                     }
 
                     // The stacked key list must match the key commitment of the
                     // output being spent.
-                    let commitment = *self
-                        .indexer
-                        .get_output(&self.get_input().output_id)
-                        .ok_or_else(|| ExecError::new(op, &stack))?
-                        .address();
+                    let commitment = *self.spent_output(op, &stack, top)?.address();
                     let mut hasher = blake2::Blake2s256::new();
                     for key in &keys {
                         hasher.update(key);
@@ -599,7 +623,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         let mut remaining = keys.iter();
                         'signatures: for signature in &signatures {
                             let signature = ed25519_dalek::Signature::from_slice(signature)
-                                .map_err(|_| ExecError::new(op, &stack))?;
+                                .map_err(|_| ExecError::new(op, &stack, top))?;
                             for key in remaining.by_ref() {
                                 if let Ok(verifying_key) =
                                     ed25519_dalek::VerifyingKey::from_bytes(key)
@@ -613,110 +637,112 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         }
                     }
 
-                    return self.exec(iter, parent.push(verified.into()));
+                    top = stack.push(parent, verified.into());
                 }
                 Op::HashB2 => {
-                    let (value, parent) = Self::pop_stack(op, stack)?;
-                    let hash = blake2::Blake2s256::digest(&value.to_bytes());
-                    return self.exec(iter, parent.push(StackValue::Bytes(&hash)));
+                    let (value, parent) = Self::pop_stack(op, &stack, top)?;
+                    let hash: [u8; 32] =
+                        value.with_bytes(|bytes| blake2::Blake2s256::digest(bytes).into());
+                    top = stack.push(parent, store_bytes(Box::new(hash)).into());
                 }
 
                 // Comparisons / arithmetic
                 Op::Equal => {
-                    let (a, parent1) = Self::pop_stack(op, stack)?;
-                    let (b, parent2) = Self::pop_stack(op, *parent1)?;
-                    let res = (a == b) as u8;
-                    return self.exec(iter, parent2.push(res.into()));
+                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
+                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
+                    // Integer values compare numerically across their widths,
+                    // so widening OP_OUT_COUNT from U8 to U32 does not break
+                    // Scripts that compare it with a byte-sized immediate.
+                    let numeric = match (a.try_into(), b.try_into()) {
+                        (Ok::<u64, _>(a), Ok::<u64, _>(b)) => Some(a == b),
+                        _ => None,
+                    };
+                    let res = numeric.unwrap_or(a == b) as u8;
+                    top = stack.push(parent2, res.into());
                 }
                 // Pops a,b pushes 1 if b>a (consistent with earlier spec)
                 Op::Greater => {
-                    let (a, parent1) = Self::pop_stack(op, stack)?;
-                    let (b, parent2) = Self::pop_stack(op, *parent1)?;
+                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
+                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
                     match (a.try_into(), b.try_into()) {
                         (Ok(a), Ok::<u64, _>(b)) => {
                             let res = (b > a) as u8;
-                            return self.exec(iter, parent2.push(res.into()));
+                            top = stack.push(parent2, res.into());
                         }
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     }
                 }
                 Op::Cat => {
-                    let (a, parent1) = Self::pop_stack(op, stack)?;
-                    let (b, parent2) = Self::pop_stack(op, *parent1)?;
-                    // Limit the size of the concatenated stream to DOS attacks
-                    if a.len() + b.len() > MAX_VALUE_SIZE {
-                        return Err(ExecError::new(op, &stack));
+                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
+                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
+                    let len = a.with_bytes(|bytes| bytes.len()) + b.with_bytes(|bytes| bytes.len());
+                    if len > MAX_VALUE_SIZE {
+                        return Err(ExecError::new(op, &stack, top));
                     }
-                    return self.exec(iter, parent2.push(StackValue::Stream(stack.iter().take(2))));
+                    let mut bytes = Vec::with_capacity(len);
+                    a.with_bytes(|value| bytes.extend_from_slice(value));
+                    b.with_bytes(|value| bytes.extend_from_slice(value));
+                    let source = top;
+                    top = stack.push(
+                        parent2,
+                        StackValue::Stream {
+                            bytes: store_bytes(bytes.into_boxed_slice()),
+                            source,
+                        },
+                    );
                 }
                 Op::Split(index) => {
-                    let (a, parent) = Self::pop_stack(op, stack)?;
-                    let index = index as usize;
-                    match a {
-                        StackValue::Bytes(bytes) => {
-                            if index > bytes.len() {
-                                return Err(ExecError::new(op, &stack));
-                            }
-                            let (left, right) = bytes.split_at(index);
-                            return self.exec(iter, parent.push(left.into()).push(right.into()));
-                        }
-                        StackValue::Stream { .. } => {
-                            let bytes = a.to_bytes();
-                            if index > bytes.len() {
-                                return Err(ExecError::new(op, &stack));
-                            }
-                            let (left, right) = bytes.split_at(index);
-                            return self.exec(iter, parent.push(left.into()).push(right.into()));
-                        }
-                        _ => Err(ExecError::new(op, &stack)),
-                    }
+                    let (value, parent) = Self::pop_stack(op, &stack, top)?;
+                    let bytes = match value {
+                        StackValue::Bytes(bytes) | StackValue::Stream { bytes, .. } => bytes,
+                        _ => return Err(ExecError::new(op, &stack, top)),
+                    };
+                    let (left, right) = bytes
+                        .split_at_checked(index as usize)
+                        .ok_or_else(|| ExecError::new(op, &stack, top))?;
+                    let left = stack.push(parent, left.into());
+                    top = stack.push(left, right.into());
                 }
                 Op::Add => {
                     // Pops a,b pushes b+a
-                    let (a, parent1) = Self::pop_stack(op, stack)?;
-                    let (b, parent2) = Self::pop_stack(op, *parent1)?;
+                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
+                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
                     let sum = match (a.try_into(), b.try_into()) {
                         (Ok(a), Ok::<u64, _>(b)) => b.wrapping_add(a),
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     };
-                    return self.exec(iter, parent2.push(sum.into()));
+                    top = stack.push(parent2, sum.into());
                 }
                 Op::Sub => {
                     // Pops a,b pushes b-a
-                    let (a, parent1) = Self::pop_stack(op, stack)?;
-                    let (b, parent2) = Self::pop_stack(op, *parent1)?;
+                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
+                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
                     let diff = match (a.try_into(), b.try_into()) {
                         (Ok(a), Ok::<u64, _>(b)) => b.wrapping_sub(a),
-                        _ => return Err(ExecError::new(op, &stack)),
+                        _ => return Err(ExecError::new(op, &stack, top)),
                     };
-                    return self.exec(iter, parent2.push(diff.into()));
+                    top = stack.push(parent2, diff.into());
                 }
 
-                // Flow control / verification
-                // `Op::Err` unconditionally fails. `OP_VERIFY` expands to a sequence
-                // ending in `OP_ERR`, so a failed verification reports code `OP_ERR`.
-                Op::Err => {
-                    return Err(ExecError::new(op, &stack));
-                }
-                Op::Return => Ok(stack.get().map(StackValue::to_owned).unwrap_or_default()),
+                // OP_VERIFY expands to OP_ERR on failed verification.
+                Op::Err => return Err(ExecError::new(op, &stack, top)),
+                Op::Return => break,
                 Op::If => {
-                    let (cond, parent) = Self::pop_stack(op, stack)?;
-                    if matches!(cond, StackValue::U32(0) | StackValue::U8(0)) {
-                        iter.find(|op| matches!(op, Op::EndIf));
-                        // Skip the if block and recurse with the parent stack.
-                        return self.exec(iter, stack);
-                    } else if matches!(cond, StackValue::Bytes(_)) {
-                        return Err(ExecError::new(op, &stack));
-                    } else {
-                        // Recurse with the parent stack.
-                        return self.exec(iter, *parent);
+                    let (cond, parent) = Self::pop_stack(op, &stack, top)?;
+                    match cond {
+                        StackValue::U32(0) | StackValue::U8(0) => {
+                            iter.by_ref().find(|&(op, _)| op == Op::EndIf);
+                        }
+                        StackValue::Bytes(_) => return Err(ExecError::new(op, &stack, top)),
+                        _ => top = parent,
                     }
                 }
-                Op::EndIf => return self.exec(iter, stack),
-            };
-        } else {
-            return Ok(stack.get().map(StackValue::to_owned).unwrap_or_default());
+                Op::EndIf => {}
+            }
         }
+        Ok(stack
+            .pop(top)
+            .map_or_else(OwnedStackValue::default, |(value, _)| value.to_owned()))
     }
 }
 
@@ -1149,9 +1175,9 @@ mod tests {
 
         let vm = create_vm(&indexer, 0, &transaction);
 
-        // OP_OUT_COUNT should push the number of outputs (2) as a byte.
+        // OP_OUT_COUNT should push the number of outputs (2) as a U32.
         let code = [OP_OUT_COUNT];
-        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(2)));
+        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U32(2)));
     }
 
     #[test]
@@ -1554,6 +1580,25 @@ mod tests {
         ];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::Bytes(vec![2, 1])));
     }
+
+    #[test]
+    fn test_op_cat_preserves_stream_comparisons() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        let duplicated = [OP_TRUE, OP_FALSE, OP_CAT, OP_DUP, OP_EQUAL];
+        assert_eq!(vm.run(&duplicated), Ok(OwnedStackValue::U8(1)));
+
+        let different_source = [
+            OP_TRUE, OP_FALSE, OP_CAT, OP_TRUE, OP_FALSE, OP_CAT, OP_EQUAL,
+        ];
+        assert_eq!(vm.run(&different_source), Ok(OwnedStackValue::U8(0)));
+
+        let plain_bytes = [OP_TRUE, OP_FALSE, OP_CAT, OP_PUSH_BYTES, 2, 0, 1, OP_EQUAL];
+        assert_eq!(vm.run(&plain_bytes), Ok(OwnedStackValue::U8(0)));
+    }
+
     #[test]
     fn test_op_cat_dos_attack() {
         let indexer = MockLedger::default();
@@ -1563,7 +1608,7 @@ mod tests {
         // Create a script that continuously pushes onto the stack and concatenates
         let mut code = vec![];
         code.push(OP_PUSH_SIG);
-        for _ in 0..32 {
+        for _ in 0..16 {
             code.push(OP_DUP);
             code.push(OP_CAT); // Concatenate with the previous stack value
         }
@@ -1673,7 +1718,81 @@ mod tests {
         // Unknown bytes fail the script rather than ending it successfully.
         assert!(vm.run(&[0x99]).is_err());
         assert!(vm.run(&[OP_TRUE, 0x99, OP_TRUE]).is_err());
-        // An unknown byte in an untaken branch is skipped, like any other op.
-        assert!(vm.run(&[OP_FALSE, OP_IF, 0x99, OP_ENDIF, OP_TRUE]).is_ok());
+        // A decoding failure in a skipped branch still fails the Script.
+        assert!(vm.run(&[OP_FALSE, OP_IF, 0x99, OP_ENDIF, OP_TRUE]).is_err());
+    }
+
+    #[test]
+    fn test_truncated_instruction_returns_a_decode_error() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        let error = vm.run(&[OP_PUSH_U32, 1]).unwrap_err();
+        assert_eq!(
+            error.decode_error(),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_U32
+            })
+        );
+    }
+
+    #[test]
+    fn test_truncated_instruction_after_return_is_rejected() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        // Decoding checks the whole Script before execution, so OP_RETURN
+        // cannot hide a malformed instruction later in the bytecode.
+        let error = vm.run(&[OP_RETURN, OP_PUSH_U32, 1]).unwrap_err();
+        assert_eq!(
+            error.decode_error(),
+            Some(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_U32
+            })
+        );
+    }
+
+    #[test]
+    fn test_expansion_budget_at_the_limit_is_accepted() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        // The nested clone expands to 1,020 pushes. The last push is distinct
+        // so the test also checks that the 1,048th operation executes.
+        let code = [
+            OP_CLONE,
+            4,
+            OP_CLONE,
+            255,
+            OP_TRUE,
+            OP_CLONE,
+            27,
+            OP_TRUE,
+            OP_PUSH_BYTE,
+            42,
+        ];
+        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(42)));
+    }
+
+    #[test]
+    fn test_expansion_budget_above_the_limit_returns_a_decode_error() {
+        let indexer = MockLedger::default();
+        let transaction = default_transaction();
+        let vm = create_vm(&indexer, 0, &transaction);
+
+        // The 1,048 expanded pushes count even after an early return.
+        let code = [
+            OP_RETURN, OP_CLONE, 4, OP_CLONE, 255, OP_TRUE, OP_CLONE, 28, OP_TRUE,
+        ];
+        let error = vm.run(&code).unwrap_err();
+        assert_eq!(
+            error.decode_error(),
+            Some(DecodeError::OperationLimitExceeded {
+                max: MAX_EXPANDED_OPS
+            })
+        );
     }
 }
