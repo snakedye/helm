@@ -34,6 +34,15 @@ struct PeerSyncState {
 type RpcResponder = tokio::sync::oneshot::Sender<Result<RpcResponse, RpcError>>;
 type RpcRequestMessage = (RpcRequest, RpcResponder);
 
+/// Formats a Block hash for rejection logs without hashing an oversized Block.
+fn block_hash_for_log(block: &Block) -> String {
+    if block.check_size().is_err() {
+        "oversized".into()
+    } else {
+        hex::encode(block.header().hash())
+    }
+}
+
 /// Persistence hook for the fork-quarantine marker.
 ///
 /// The node calls this when it refuses a block whose parent is a known
@@ -1010,6 +1019,10 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             return Err(RpcError::NodeRequiresReindex);
         }
 
+        block
+            .check_size()
+            .map_err(|err| RpcError::BadRequest(err.to_string()))?;
+
         let block_hash = block.header().hash();
         let mut indexer = self.indexer.write().map_err(|_| RpcError::LockError)?;
 
@@ -1223,8 +1236,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                             );
                         }
                         Err(err) => {
+                            let block_hash = block_hash_for_log(&block);
                             error!(
-                                block_hash = %hex::encode(block.header().hash()),
+                                %block_hash,
                                 peer_id = ?message.source,
                                 error = ?err,
                                 "gossip_block_rejected",
@@ -1483,8 +1497,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                                             }
                                             Ok(BlockAcceptance::Duplicate) => {}
                                             Err(err) => {
+                                                let block_hash = block_hash_for_log(block);
                                                 error!(
-                                                    block_hash = %hex::encode(block.header().hash()),
+                                                    %block_hash,
                                                     peer_id = %peer,
                                                     error = ?err,
                                                     "sync_block_apply_failed",
@@ -1883,13 +1898,10 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 )))
             }
             RpcRequest::BroadcastBlock { block } => {
-                let block_hash = hex::encode(block.header().hash());
-                debug!(
-                    %block_hash,
-                    "rpc_broadcast_block_received",
-                );
+                debug!("rpc_broadcast_block_received");
                 match self.accept_block(&block) {
                     Ok(BlockAcceptance::Accepted { tip_hash, height }) => {
+                        let block_hash = hex::encode(block.header().hash());
                         info!(
                             %block_hash,
                             tip_hash = %hex::encode(tip_hash),
@@ -1914,6 +1926,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     }
                     Ok(BlockAcceptance::Duplicate) => Ok(RpcResponse::Ok),
                     Err(err) => {
+                        let block_hash = block_hash_for_log(&block);
                         error!(
                             %block_hash,
                             error = ?err,
@@ -2236,6 +2249,44 @@ mod tests {
             merkle_root: [0; 32],
             cursor: None,
         }
+    }
+
+    fn block_with_vsize(target: usize) -> Block {
+        const ZERO_OUTPUT_VSIZE: usize = 36;
+        const POSITIVE_OUTPUT_VSIZE: usize = 73;
+        const BLOCK_OVERHEAD: usize = 33;
+
+        let transaction_bytes = target - BLOCK_OVERHEAD;
+        let positive = (0..=ZERO_OUTPUT_VSIZE)
+            .find(|&positive| {
+                transaction_bytes >= positive * POSITIVE_OUTPUT_VSIZE
+                    && (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE) % ZERO_OUTPUT_VSIZE
+                        == 0
+            })
+            .expect("target virtual size is representable");
+        let total_outputs =
+            positive + (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE) / ZERO_OUTPUT_VSIZE;
+        let mut block = Block::new(Version::ONE, [0xEE; 32]);
+        let mut remaining_positive = positive;
+        let mut remaining_zero = total_outputs - positive;
+        while remaining_positive + remaining_zero > 0 {
+            let count = (remaining_positive + remaining_zero).min(256);
+            let positive_count = remaining_positive.min(count);
+            remaining_positive -= positive_count;
+            let zero_count = count - positive_count;
+            remaining_zero -= zero_count;
+            let mut outputs = Vec::with_capacity(count);
+            outputs.extend(
+                (0..positive_count)
+                    .map(|_| Output::to_address(Version::ONE, 1, &[0; 32], &[0; 32])),
+            );
+            outputs.extend(
+                (0..zero_count).map(|_| Output::to_address(Version::ONE, 0, &[0; 32], &[0; 32])),
+            );
+            block.transactions.push(Transaction::new(vec![], outputs));
+        }
+        assert_eq!(block.vsize(), target);
+        block
     }
 
     fn planned(plan: &TransactionPlan) -> (usize, usize, u64, u64, u64) {
@@ -2667,6 +2718,35 @@ mod tests {
             node.accept_block(&block),
             Err(RpcError::BadRequest(_))
         ));
+        assert!(!node.needs_reindex());
+    }
+
+    #[test]
+    fn accept_block_checks_vsize_limit_before_hashing_and_parent_lookup() {
+        let genesis = metadata([10; 32], [0; 32], 0);
+        let mut indexer = MockIndexer::default();
+        indexer.metadata.insert(genesis.hash, genesis.clone());
+        indexer.tip = Some(genesis.hash);
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut node = HelmNode::new(config, indexer, StubMempool::default());
+
+        let at_limit = block_with_vsize(MAX_BLOCK_SIZE);
+        match node.accept_block(&at_limit) {
+            Err(RpcError::BadRequest(message)) => assert_eq!(message, "invalid block hash"),
+            other => panic!("expected the unknown parent rejection, got {other:?}"),
+        }
+
+        let above_limit = block_with_vsize(MAX_BLOCK_SIZE + 1);
+        match node.accept_block(&above_limit) {
+            Err(RpcError::BadRequest(message)) => assert!(
+                message.contains("exceeds maximum allowed block size"),
+                "unexpected error: {message}"
+            ),
+            other => panic!("expected oversized block rejection, got {other:?}"),
+        }
         assert!(!node.needs_reindex());
     }
 }

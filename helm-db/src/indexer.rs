@@ -662,7 +662,7 @@ mod tests {
         block1.transactions.push(tx1);
         indexer.add_block(&block1).expect("add block1");
 
-        // Build and add a second block that points to the first (so metadata iterator yields a next cursor)
+        // Build a second block that spends the same output twice.
         let out2 = Output::new_v0(99, &data, &data);
         let output_id = OutputId::new(tx_hash, 0);
         let sighash = sighash([&output_id; 2], [&out2]);
@@ -676,12 +676,34 @@ mod tests {
             outputs: vec![out2],
         };
         let mut block2 = Block::new(Version::ZERO, block1.header().hash());
-        block2.transactions.push(tx2);
-        let res = indexer.add_block(&block2);
+        block2.transactions.push(tx2.clone());
 
-        match res {
-            Err(BlockError::TransactionError(TransactionError::InvalidOutput(_))) => {}
-            other => panic!("expected invalid output error, got: {:?}", other),
+        match indexer.add_block(&block2) {
+            Err(BlockError::TransactionError(TransactionError::DoubleSpend(id))) => {
+                assert_eq!(id, output_id);
+            }
+            other => panic!("expected double spend error, got: {:?}", other),
+        }
+
+        // The indexer's defensive check still rejects the same block if
+        // validation is bypassed.
+        let write_tx = indexer.db.begin_write().unwrap();
+        {
+            let mut utxo_set = write_tx.open_table(UTXO_TABLE).unwrap();
+            let mut tx_table = write_tx.open_table(TRANSACTION_TABLE).unwrap();
+            let mut address_table = write_tx.open_multimap_table(ADDRESS_TABLE).unwrap();
+            let res = indexer.write_block_to_utxo_set(
+                &mut utxo_set,
+                &mut tx_table,
+                &mut address_table,
+                &block2,
+            );
+            match res {
+                Err(BlockError::TransactionError(TransactionError::InvalidOutput(id))) => {
+                    assert_eq!(id, output_id);
+                }
+                other => panic!("expected defensive invalid output error, got: {:?}", other),
+            }
         }
     }
 
