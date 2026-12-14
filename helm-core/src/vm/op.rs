@@ -5,8 +5,6 @@
 //! re-exports them at the module root. The `Op` enum and conversions remain
 //! defined here so callers can use `Op` alongside the opcode values.
 
-use super::DecodeError;
-
 /// Opcode constants are collected in this submodule so they are grouped and
 /// can be managed independently of the `Op` type.
 pub mod r#const {
@@ -209,9 +207,6 @@ pub enum Op<'a> {
     EndIf,
     /// Fails the script.
     Err,
-    /// A decoding failure produced by the scanner. This is never encoded in
-    /// Script bytecode.
-    DecodeError(DecodeError),
 
     // Sighash Operations
     /// Pushes the sighash for all inputs and outputs onto the stack.
@@ -344,7 +339,6 @@ impl From<Op<'_>> for u8 {
             Op::If => OP_IF,
             Op::EndIf => OP_ENDIF,
             Op::Err => OP_ERR,
-            Op::DecodeError(_) => OP_ERR,
             Op::SighashAll => OP_SIGHASH_ALL,
             Op::SighashOut => OP_SIGHASH_OUT,
             Op::PushWitness => OP_PUSH_WITNESS,
@@ -396,7 +390,6 @@ impl<'a> core::fmt::Display for Op<'a> {
             Op::If => write!(f, "If"),
             Op::EndIf => write!(f, "EndIf"),
             Op::Err => write!(f, "Err"),
-            Op::DecodeError(error) => write!(f, "DecodeError({error})"),
             Op::SighashAll => write!(f, "SighashAll"),
             Op::SighashOut => write!(f, "SighashOut"),
             Op::PushWitness => write!(f, "PushWitness"),

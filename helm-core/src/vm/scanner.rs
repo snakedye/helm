@@ -1,218 +1,155 @@
-/*! Scanner for VM bytecode
+//! Decode and expand an entire Script before execution.
 
-`Scanner` is an iterator over a byte slice (`&[u8]`) that yields fully-decoded
-`Op` instances from `op.rs`. It consumes any payload bytes that follow opcodes
-that require them (e.g. `OP_PUSH_BYTE`, `OP_PUSH_U32`).
-
-Macros stay lazy: `Expr::Iter` expands them only as the VM pulls operations, so
-a normal Script allocates no intermediate operation list. Malformed input
-produces an `Op::DecodeError` instead of ending the Script successfully.
-*/
-
-use crate::vm::{
-    DecodeError, MAX_MACRO_DEPTH,
-    macros::Expr,
-    op::{OP_ENDIF, OP_EQUAL, OP_ERR, OP_FALSE, OP_IF, OP_TRUE},
+use super::{
+    DecodeError, MAX_EXPANDED_OPS, MAX_MACRO_DEPTH,
+    op::{Op, r#const::*},
 };
 
-use super::op::{
-    OP_CHECKMULTISIG, OP_CHECKSIG, OP_CLONE, OP_ENDPRAGMA, OP_LOCK_VERSION, OP_OUT_AMT,
-    OP_OUT_COMM, OP_OUT_DATA, OP_OUT_VERSION, OP_PRAGMA, OP_PUSH_BYTE, OP_PUSH_BYTES, OP_PUSH_PK,
-    OP_PUSH_SIG, OP_PUSH_U32, OP_SELF_VERSION, OP_SPLIT, OP_SWAP, OP_VERIFY, OP_VERIFYSIG, Op,
-};
-
-#[derive(Clone, Copy, PartialEq)]
-/// An iterator that reads opcodes (and their payloads) from a byte slice.
-pub struct Scanner<'a> {
+struct Scanner<'a> {
     bytes: &'a [u8],
-    depth: usize,
+}
+
+pub(super) fn decode(code: &[u8]) -> Result<Vec<Op<'_>>, DecodeError> {
+    let mut ops = Vec::new();
+    Scanner { bytes: code }.scan_all(0, &mut ops, true)?;
+    Ok(ops)
 }
 
 impl<'a> Scanner<'a> {
-    /// Create a new scanner over the provided byte slice.
-    pub fn new(bytes: &'a [u8]) -> Self {
-        Self::with_depth(bytes, 0)
-    }
-
-    fn with_depth(bytes: &'a [u8], depth: usize) -> Self {
-        Scanner { bytes, depth }
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        let (b, rest) = self.bytes.split_first()?;
-        self.bytes = rest;
-        Some(*b)
-    }
-
-    fn read_exact(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.bytes.len() < n {
-            return None;
-        }
-        let (head, tail) = self.bytes.split_at(n);
+    fn read_exact(&mut self, len: usize, opcode: u8) -> Result<&'a [u8], DecodeError> {
+        let (head, tail) = self
+            .bytes
+            .split_at_checked(len)
+            .ok_or(DecodeError::TruncatedImmediate { opcode })?;
         self.bytes = tail;
-        Some(head)
+        Ok(head)
     }
 
-    fn read_u32_le(&mut self) -> Option<u32> {
-        let bytes: [u8; 4] = self.read_exact(4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(bytes))
+    fn read_byte(&mut self, opcode: u8) -> Result<u8, DecodeError> {
+        Ok(self.read_exact(1, opcode)?[0])
     }
 
-    /// Fail decoding: yield `Op::DecodeError` and drop the remaining bytes, so
-    /// that nothing after the offending instruction is ever executed.
-    fn fail(&mut self, error: DecodeError) -> Option<Expr<'a>> {
-        self.bytes = &[];
-        Some(Op::DecodeError(error).into())
-    }
-
-    fn truncated(&mut self, opcode: u8) -> Option<Expr<'a>> {
-        self.fail(DecodeError::TruncatedImmediate { opcode })
-    }
-
-    fn nested_depth(&self) -> Option<usize> {
-        let depth = self.depth.checked_add(1)?;
-        (depth <= MAX_MACRO_DEPTH).then_some(depth)
-    }
-
-    fn depth_error(&mut self) -> Option<Expr<'a>> {
-        self.fail(DecodeError::MacroDepthExceeded {
-            max: MAX_MACRO_DEPTH,
-        })
-    }
-
-    fn read_pragma_body(&mut self) -> Option<&'a [u8]> {
-        let end = self.bytes.iter().position(|b| *b == OP_ENDPRAGMA)?;
-        let (body, rest) = self.bytes.split_at(end);
-        self.bytes = rest.split_first()?.1;
-        Some(body)
-    }
-}
-
-impl<'a> std::fmt::Debug for Scanner<'a> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.into_iter()).finish()
-    }
-}
-
-impl<'a> Iterator for Scanner<'a> {
-    type Item = Expr<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // Read next byte (opcode)
-        let b = self.read_u8()?;
-
-        // Handle opcodes that carry payloads first, so we can consume payload
-        // bytes and return fully-formed `Op` variants.
-        match b {
-            OP_TRUE => Some(Op::PushByte(1).into()),
-            OP_FALSE => Some(Op::PushByte(0).into()),
-            OP_CLONE => {
-                let Some(count) = self.read_u8() else {
-                    return self.truncated(OP_CLONE);
-                };
-                let Some(depth) = self.nested_depth() else {
-                    return self.depth_error();
-                };
-                let saved = self.depth;
-                self.depth = depth;
-                let expression = self.next();
-                self.depth = saved;
-                let Some(expression) = expression else {
-                    return self.truncated(OP_CLONE);
-                };
-                // A malformed operand stays a decoding failure even when the
-                // clone count is zero.
-                if let Expr::Op(Some(Op::DecodeError(error))) = &expression {
-                    return self.fail(*error);
-                }
-                Some(Expr::iter(
-                    std::iter::repeat_n(expression, count as usize).flatten(),
-                ))
-            }
-
-            OP_PUSH_U32 => match self.read_u32_le() {
-                Some(v) => Some(Op::PushU32(v).into()),
-                None => self.truncated(OP_PUSH_U32),
-            },
-            OP_PUSH_BYTE => match self.read_u8() {
-                Some(v) => Some(Op::PushByte(v).into()),
-                None => self.truncated(OP_PUSH_BYTE),
-            },
-            OP_OUT_AMT => Some(Op::OutAmt.into()),
-            OP_OUT_DATA => Some(Op::OutData.into()),
-            OP_OUT_COMM => Some(Op::OutComm.into()),
-            OP_SPLIT => match self.read_u8() {
-                Some(v) => Some(Op::Split(v).into()),
-                None => self.truncated(OP_SPLIT),
-            },
-            OP_CHECKMULTISIG => match (self.read_u8(), self.read_u8()) {
-                (Some(m), Some(n)) => Some(Op::CheckMultisig(m, n).into()),
-                _ => self.truncated(OP_CHECKMULTISIG),
-            },
-            OP_PUSH_BYTES => match self.read_u8() {
-                Some(n) => match self.read_exact(n as usize) {
-                    Some(slice) => Some(Op::PushBytes(slice).into()),
-                    None => self.truncated(OP_PUSH_BYTES),
-                },
-                None => self.truncated(OP_PUSH_BYTES),
-            },
-            OP_VERIFYSIG => Some(Expr::iter(
-                Scanner::new(&[OP_PUSH_SIG, OP_SWAP, OP_PUSH_PK, OP_CHECKSIG, OP_VERIFY]).flatten(),
-            )),
-            OP_VERIFY => Some(Expr::iter(
-                Scanner::new(&[OP_FALSE, OP_EQUAL, OP_IF, OP_ERR, OP_ENDIF]).flatten(),
-            )),
-            OP_LOCK_VERSION => Some(Expr::iter(
-                Scanner::new(&[OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]).flatten(),
-            )),
-            OP_PRAGMA => {
-                let Some(depth) = self.nested_depth() else {
-                    return self.depth_error();
-                };
-                match self.read_pragma_body() {
-                    Some(body) => Some(Expr::iter(Scanner::with_depth(body, depth).flatten())),
-                    None => self.fail(DecodeError::UnterminatedMacro),
-                }
-            }
-            OP_ENDPRAGMA => self.fail(DecodeError::UnexpectedMacroEnd),
-            other => match Op::try_from(other) {
-                Ok(op) => Some(Expr::from(op)),
-                Err(_) => self.fail(DecodeError::UnknownOpcode(other)),
-            },
+    fn scan_all(
+        &mut self,
+        depth: usize,
+        ops: &mut Vec<Op<'a>>,
+        emit: bool,
+    ) -> Result<(), DecodeError> {
+        while let Some((&opcode, rest)) = self.bytes.split_first() {
+            self.bytes = rest;
+            self.scan_op(opcode, depth, ops, emit)?;
         }
+        Ok(())
+    }
+
+    fn scan_op(
+        &mut self,
+        opcode: u8,
+        depth: usize,
+        ops: &mut Vec<Op<'a>>,
+        emit: bool,
+    ) -> Result<(), DecodeError> {
+        let mut expand = |bytes| Scanner { bytes }.scan_all(depth, ops, emit);
+        let op = match opcode {
+            OP_TRUE => Op::PushByte(1),
+            OP_FALSE => Op::PushByte(0),
+            OP_PUSH_BYTE => Op::PushByte(self.read_byte(opcode)?),
+            OP_PUSH_U32 => {
+                let bytes = self.read_exact(4, opcode)?;
+                Op::PushU32(u32::from_le_bytes(bytes.try_into().unwrap()))
+            }
+            OP_PUSH_BYTES => {
+                let len = self.read_byte(opcode)? as usize;
+                Op::PushBytes(self.read_exact(len, opcode)?)
+            }
+            OP_SPLIT => Op::Split(self.read_byte(opcode)?),
+            OP_CHECKMULTISIG => {
+                let bytes = self.read_exact(2, opcode)?;
+                Op::CheckMultisig(bytes[0], bytes[1])
+            }
+            OP_CLONE => {
+                let count = self.read_byte(opcode)? as usize;
+                let depth = Self::nested_depth(depth)?;
+                let operand = self.read_byte(opcode)?;
+                let start = ops.len();
+                // Validate the operand even when it expands to zero operations.
+                self.scan_op(operand, depth, ops, emit && count != 0)?;
+                let end = ops.len();
+                if start == end {
+                    return Ok(());
+                }
+                Self::check_limit(start + (end - start) * count)?;
+                for _ in 1..count {
+                    ops.extend_from_within(start..end);
+                }
+                return Ok(());
+            }
+            OP_PRAGMA => {
+                let depth = Self::nested_depth(depth)?;
+                let end = self
+                    .bytes
+                    .iter()
+                    .position(|&byte| byte == OP_ENDPRAGMA)
+                    .ok_or(DecodeError::UnterminatedMacro)?;
+                let (body, rest) = self.bytes.split_at(end);
+                self.bytes = &rest[1..];
+                return Scanner { bytes: body }.scan_all(depth, ops, emit);
+            }
+            OP_ENDPRAGMA => return Err(DecodeError::UnexpectedMacroEnd),
+            OP_VERIFY => return expand(&[OP_FALSE, OP_EQUAL, OP_IF, OP_ERR, OP_ENDIF]),
+            OP_VERIFYSIG => {
+                return expand(&[OP_PUSH_SIG, OP_SWAP, OP_PUSH_PK, OP_CHECKSIG, OP_VERIFY]);
+            }
+            OP_LOCK_VERSION => {
+                return expand(&[OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]);
+            }
+            other => Op::try_from(other).map_err(|_| DecodeError::UnknownOpcode(other))?,
+        };
+        if emit {
+            Self::check_limit(ops.len() + 1)?;
+            ops.push(op);
+        }
+        Ok(())
+    }
+
+    fn check_limit(expanded_len: usize) -> Result<(), DecodeError> {
+        if expanded_len > MAX_EXPANDED_OPS {
+            return Err(DecodeError::OperationLimitExceeded {
+                max: MAX_EXPANDED_OPS,
+            });
+        }
+        Ok(())
+    }
+
+    fn nested_depth(depth: usize) -> Result<usize, DecodeError> {
+        if depth == MAX_MACRO_DEPTH {
+            return Err(DecodeError::MacroDepthExceeded {
+                max: MAX_MACRO_DEPTH,
+            });
+        }
+        Ok(depth + 1)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::op::r#const::*;
     use super::*;
-    use crate::vm::{MAX_EXPANDED_OPS, check_sig_script, p2pkh, p2wsh};
+    use crate::vm::{check_sig_script, p2pkh, p2wsh};
 
     fn scan(bytes: &[u8]) -> Vec<Op<'_>> {
-        Scanner::new(bytes).flatten().collect()
-    }
-
-    fn decode_error<'a>(error: DecodeError) -> Vec<Op<'a>> {
-        vec![Op::DecodeError(error)]
+        decode(bytes).unwrap()
     }
 
     #[test]
     fn scan_push_u32() {
         let bytes = [OP_PUSH_U32, 0x78, 0x56, 0x34, 0x12]; // 0x12345678 little-endian
-        let mut s = Scanner::new(&bytes);
-        let got = s.next().unwrap();
-        assert_eq!(Op::PushU32(0x12345678), got.try_into().unwrap());
-        assert!(s.next().is_none());
+        assert_eq!(scan(&bytes), vec![Op::PushU32(0x12345678)]);
     }
 
     #[test]
     fn scan_push_byte() {
         let bytes = [OP_PUSH_BYTE, 0x42]; // Push the byte 0x42
-        let mut s = Scanner::new(&bytes);
-        let got = s.next().unwrap();
-        assert_eq!(Op::PushByte(0x42), got.try_into().unwrap());
-        assert!(s.next().is_none());
+        assert_eq!(scan(&bytes), vec![Op::PushByte(0x42)]);
     }
 
     #[test]
@@ -246,7 +183,7 @@ mod tests {
             0xCC,
         ];
 
-        let collected: Vec<Op> = Scanner::new(&bytes).flatten().collect();
+        let collected = scan(&bytes);
         assert_eq!(
             collected,
             vec![
@@ -303,26 +240,19 @@ mod tests {
     #[test]
     fn eof_in_payload_returns_error() {
         let bytes = [OP_PUSH_U32, 1, 2]; // incomplete 4-byte payload
-        let mut s = Scanner::new(&bytes);
-        let mut expression = s
-            .next()
-            .expect("truncated immediate should decode to an error");
-        let collected: Vec<Op> = expression.by_ref().collect();
         assert_eq!(
-            collected,
-            decode_error(DecodeError::TruncatedImmediate {
+            decode(&bytes),
+            Err(DecodeError::TruncatedImmediate {
                 opcode: OP_PUSH_U32
             })
         );
-        // after an error, iterator should continue from end (no more bytes)
-        assert!(s.next().is_none());
     }
 
     #[test]
     fn truncated_push_byte_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_PUSH_BYTE]),
-            decode_error(DecodeError::TruncatedImmediate {
+            decode(&[OP_PUSH_BYTE]),
+            Err(DecodeError::TruncatedImmediate {
                 opcode: OP_PUSH_BYTE
             })
         );
@@ -331,16 +261,16 @@ mod tests {
     #[test]
     fn truncated_split_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_SPLIT]),
-            decode_error(DecodeError::TruncatedImmediate { opcode: OP_SPLIT })
+            decode(&[OP_SPLIT]),
+            Err(DecodeError::TruncatedImmediate { opcode: OP_SPLIT })
         );
     }
 
     #[test]
     fn truncated_push_bytes_length_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_PUSH_BYTES]),
-            decode_error(DecodeError::TruncatedImmediate {
+            decode(&[OP_PUSH_BYTES]),
+            Err(DecodeError::TruncatedImmediate {
                 opcode: OP_PUSH_BYTES
             })
         );
@@ -349,8 +279,8 @@ mod tests {
     #[test]
     fn truncated_push_bytes_payload_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_PUSH_BYTES, 3, 0xAA]),
-            decode_error(DecodeError::TruncatedImmediate {
+            decode(&[OP_PUSH_BYTES, 3, 0xAA]),
+            Err(DecodeError::TruncatedImmediate {
                 opcode: OP_PUSH_BYTES
             })
         );
@@ -359,44 +289,40 @@ mod tests {
     #[test]
     fn truncated_clone_count_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_CLONE]),
-            decode_error(DecodeError::TruncatedImmediate { opcode: OP_CLONE })
+            decode(&[OP_CLONE]),
+            Err(DecodeError::TruncatedImmediate { opcode: OP_CLONE })
         );
     }
 
     #[test]
     fn truncated_clone_operand_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_CLONE, 2]),
-            decode_error(DecodeError::TruncatedImmediate { opcode: OP_CLONE })
+            decode(&[OP_CLONE, 2]),
+            Err(DecodeError::TruncatedImmediate { opcode: OP_CLONE })
         );
     }
 
     #[test]
     fn unexpected_endpragma_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_ENDPRAGMA]),
-            decode_error(DecodeError::UnexpectedMacroEnd)
+            decode(&[OP_ENDPRAGMA]),
+            Err(DecodeError::UnexpectedMacroEnd)
         );
     }
 
     #[test]
     fn unknown_opcode_fails_scan() {
-        // An unknown byte fails the script and drops everything after it.
         assert_eq!(
-            scan(&[OP_TRUE, 0x99u8, OP_TRUE]),
-            vec![
-                Op::PushByte(1),
-                Op::DecodeError(DecodeError::UnknownOpcode(0x99))
-            ]
+            decode(&[OP_TRUE, 0x99, OP_TRUE]),
+            Err(DecodeError::UnknownOpcode(0x99))
         );
     }
 
     #[test]
     fn unknown_opcode_in_macro_fails_scan() {
         assert_eq!(
-            scan(&[OP_CLONE, 2, 0x99u8]),
-            decode_error(DecodeError::UnknownOpcode(0x99))
+            decode(&[OP_CLONE, 2, 0x99u8]),
+            Err(DecodeError::UnknownOpcode(0x99))
         );
     }
 
@@ -505,10 +431,27 @@ mod tests {
     }
 
     #[test]
+    fn zero_repetition_still_decodes_the_pragma_operand() {
+        assert_eq!(
+            decode(&[OP_CLONE, 0, OP_PRAGMA, OP_PUSH_U32, 1, OP_ENDPRAGMA]),
+            Err(DecodeError::TruncatedImmediate {
+                opcode: OP_PUSH_U32
+            })
+        );
+    }
+
+    #[test]
+    fn deeply_cloned_empty_expansion_finishes() {
+        let mut bytes = [OP_CLONE, 255].repeat(MAX_MACRO_DEPTH - 1);
+        bytes.extend_from_slice(&[OP_CLONE, 0, OP_TRUE, OP_TRUE]);
+        assert_eq!(scan(&bytes), vec![Op::PushByte(1)]);
+    }
+
+    #[test]
     fn scan_pragma_without_end_returns_error() {
         assert_eq!(
-            scan(&[OP_PRAGMA, OP_TRUE]),
-            decode_error(DecodeError::UnterminatedMacro)
+            decode(&[OP_PRAGMA, OP_TRUE]),
+            Err(DecodeError::UnterminatedMacro)
         );
     }
 
@@ -523,8 +466,8 @@ mod tests {
     #[test]
     fn truncated_checkmultisig_missing_n_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_CHECKMULTISIG, 2]),
-            decode_error(DecodeError::TruncatedImmediate {
+            decode(&[OP_CHECKMULTISIG, 2]),
+            Err(DecodeError::TruncatedImmediate {
                 opcode: OP_CHECKMULTISIG
             })
         );
@@ -533,8 +476,8 @@ mod tests {
     #[test]
     fn truncated_checkmultisig_missing_m_and_n_is_a_decode_error() {
         assert_eq!(
-            scan(&[OP_CHECKMULTISIG]),
-            decode_error(DecodeError::TruncatedImmediate {
+            decode(&[OP_CHECKMULTISIG]),
+            Err(DecodeError::TruncatedImmediate {
                 opcode: OP_CHECKMULTISIG
             })
         );
@@ -556,8 +499,8 @@ mod tests {
             bytes.splice(0..0, [OP_CLONE, 1]);
         }
         assert_eq!(
-            scan(&bytes),
-            decode_error(DecodeError::MacroDepthExceeded {
+            decode(&bytes),
+            Err(DecodeError::MacroDepthExceeded {
                 max: MAX_MACRO_DEPTH
             })
         );
