@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "run_id": "smoke-1797349901408-1711205-2",
+  "scenario": "smoke",
+  "seed": 9,
+  "repetition_index": 2,
+  "repetition_count": 3,
+  "status": "completed",
+  "started_at": "2026-12-15T15:51:41.415834871Z",
+  "finished_at": "2026-12-15T15:51:42.196657928Z",
+  "network_id": "1dc7e959721e15baab59554736bcb39341512a958c1256af31647210ee0c0296",
+  "genesis_hash": "a8d58ddd62444c14a036b3a1d33d97b4f7e82f6abb808835905ccbf51aa36afc",
+  "git_revision": "c3f761513604d0effb1bb440e13e96b1acec8be3-dirty",
+  "event_counts": {
+    "block_accepted": 3,
+    "block_submitted": 3,
+    "miner_funded": 1,
+    "node_connected": 2,
+    "node_ready": 2,
+    "supply_snapshot": 5,
+    "tip_changed": 4,
+    "tx_confirmed": 1,
+    "tx_submitted": 1
+  },
+  "blocks_submitted": 3,
+  "blocks_accepted": 3,
+  "blocks_retained": 0,
+  "blocks_rejected": 0,
+  "tip_changes": 4,
+  "tx_submitted": 1,
+  "tx_confirmed": 1,
+  "max_height": 3,
+  "final_tip_hash": "68cc0e70aad5f0b63591e0ce0eac1d73989bad3b80e0e751baa0fab06946d7e3",
+  "final_cumulative_work": "48",
+  "final_locked_supply": "947578",
+  "final_outside_pool": "52422",
+  "final_historical_available_supply": "52422",
+  "latency_ms": {
+    "count": 14,
+    "min": 0.978458,
+    "max": 104.955225,
+    "mean": 30.2735195,
+    "median": 2.4567579999999998,
+    "p95": 104.561622
+  },
+  "qualitative": [
+    "completed: 3 block(s) submitted, 0 retained, 0 rejected, 4 Tip change(s), 1 confirmed tx(s)"
+  ]
+}

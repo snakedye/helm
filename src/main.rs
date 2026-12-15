@@ -40,8 +40,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .block_file_path()
         .ok_or("experimental_network_requires_block_store: HELM_BLOCK_FILE is required")?
         .to_owned();
-    let public_key = config.public_key();
-
     // Create a ledger
     // Index every output, not just the node's own wallet. Address queries are
     // how wallets find their UTXOs; restricting the index to the node's key
@@ -54,9 +52,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Every node uses the full block store; attach it before admission so
     // every stored Metadata cursor references a persisted Block body.
     let mut indexer = indexer.with_fs(FileStore::new(block_file_path)?);
-
-    // Store the public key in the recovery table
-    indexer.store("public_key", public_key)?;
 
     // Rebuild canonical tables and the undo journal from stored retained
     // Blocks before serving requests, repairing any interrupted switch.

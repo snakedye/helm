@@ -79,10 +79,6 @@ pub struct BlockMetadata {
 
     /// The position of the block in the ledger.
     pub cursor: Option<Cursor>,
-
-    /// Legacy compatibility metric: sum of Mint Pool decreases on legacy
-    /// profiles; on experimental profiles `min(historical_available_supply, u64::MAX)`.
-    pub available_supply: u64,
 }
 
 /// The position of the block in the ledger.
@@ -302,7 +298,6 @@ mod tests {
                     net_replenishment: 0,
                     fees: 0,
                     ordinary_mining_inputs: 0,
-                    available_supply: 0,
                     outside_pool: 0,
                     cursor: None,
                     lead_output,
@@ -364,7 +359,6 @@ mod tests {
             hash: block_hash,
             prev_block_hash: [0; 32],
             height: 0,
-            available_supply: 0,
             outside_pool: 0,
             merkle_root: [0; 32],
             cumulative_work: CumulativeWork::ZERO,

@@ -95,7 +95,6 @@ pub fn verify_candidate_block<L: Indexer>(
                 net_replenishment: 0,
                 fees: 0,
                 ordinary_mining_inputs: 0,
-                available_supply: 0,
                 lead_output: OutputId::new(tx_hash, 0),
                 merkle_root: block.merkle_root(),
                 cursor: None,
@@ -276,7 +275,6 @@ pub fn verify_candidate_block<L: Indexer>(
         .historical_available_supply
         .checked_add(net_issuance as u128)
         .ok_or(BlockError::ConservationError)?;
-    let available_supply = u64::try_from(historical_available_supply).unwrap_or(u64::MAX);
     let outside_pool = profile
         .initial_supply
         .checked_sub(lead_output.amount())
@@ -304,7 +302,6 @@ pub fn verify_candidate_block<L: Indexer>(
             lead_output: OutputId::new(tx0.hash(), 0),
             merkle_root: header.merkle_root,
             cursor: None,
-            available_supply,
         },
         fees,
         ordinary_mining_inputs,
@@ -579,7 +576,6 @@ mod tests {
             hash: genesis_hash,
             prev_block_hash: [0; 32],
             height: 0,
-            available_supply: 0,
             cumulative_work: CumulativeWork::ZERO,
             work_credit: CumulativeWork::ZERO,
             solved_difficulty: 0,

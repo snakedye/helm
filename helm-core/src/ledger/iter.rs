@@ -103,7 +103,6 @@ mod tests {
             hash,
             prev_block_hash,
             height,
-            available_supply: 0,
             outside_pool: 0,
             lead_output: OutputId::new([0; 32], 0),
             cumulative_work: crate::CumulativeWork::ZERO,

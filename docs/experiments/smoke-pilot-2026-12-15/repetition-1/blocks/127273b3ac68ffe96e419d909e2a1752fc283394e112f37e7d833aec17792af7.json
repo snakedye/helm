@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "prev_block_hash": "02a30a1eb03cb8140513d802644b472d2ae86ebd0981bae201962b6614d30d62",
+  "transactions": [
+    {
+      "inputs": [
+        {
+          "output_id": {
+            "tx_hash": "2d2eb39f428ac50bf4742a4b67aca3a6ab7fac0701f84d62cd632d05b047194c",
+            "index": 0
+          },
+          "public_key": "2dfccf69cf82c2dbafb87d2e2836aabbd29f0d5229bd6800d0c36ec83390bd14",
+          "witness": "",
+          "signature": "b27b670ddcf9a1dec85edbd063c5d07c052c14cc5b52c40d645947b1efcf8254244ebb85e154bda8dc12cabe26f30d7d65e8b967379959cfccda0c4a348ffa0c"
+        }
+      ],
+      "outputs": [
+        {
+          "version": 0,
+          "amount": 965052,
+          "data": "0f00000000000000000000000000000000000000000000000000000000000000",
+          "commitment": "0000000000000013000000000000000000000000000000000000000000000000"
+        },
+        {
+          "version": 1,
+          "amount": 18474,
+          "data": "0000000000000000000000000000000000000000000000000000000000000000",
+          "commitment": "5cda04cda4f2e89b825f01466d9fec968b847032b19b5f42081332cc2284c24f"
+        }
+      ]
+    },
+    {
+      "inputs": [
+        {
+          "output_id": {
+            "tx_hash": "2d2eb39f428ac50bf4742a4b67aca3a6ab7fac0701f84d62cd632d05b047194c",
+            "index": 1
+          },
+          "public_key": "e6d3f4e8fcb2aeec580150e0f863c15fe91136502aa121c6ee324979d66cdd92",
+          "witness": "",
+          "signature": "21da0699f4f627ccc95dcf2011545ad8ddbe5a669ab0855be452c3d2b04a3345bb23dbf4667052a96ae0aed6619e6a46745cbc6b72c9f460c5d8344d9bacf401"
+        }
+      ],
+      "outputs": [
+        {
+          "version": 1,
+          "amount": 16474,
+          "data": "5555555555555555555555555555555555555555555555555555555555555555",
+          "commitment": "950396e04cd0b81da78e23a9f54095706478bdb4d160fc06e371eb0ad4744cfc"
+        }
+      ]
+    }
+  ]
+}

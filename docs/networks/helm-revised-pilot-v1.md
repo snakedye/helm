@@ -115,7 +115,7 @@ descendant credits exactly `2^d`, where `d` is the Difficulty of the Mask it
 solved, and adds that credit to its parent branch's cumulative work.
 
 Revised storage records exact `CumulativeWork` in the v2 metadata table
-(`block_index_v2`) and stores the profile identity (`schema_version`,
+(`block_index_v2`) and stores the profile identity (`schema_version` 3,
 `network_id`, and `profile_name`) in the recovery table. Startup creates that
 identity on fresh paths and resumes only matching revised storage. Legacy v1
 storage, storage with a mismatched profile identity, and storage with an
@@ -156,8 +156,8 @@ The revised profile tracks three distinct quantities:
 candidate parent during candidate Block validation; the canonical Tip for
 standalone/Mempool validation). `OP_SELF_HEIGHT` and `OP_SELF_SUPPLY` read the
 Block that created the spent Output on the same branch. Supply opcodes always
-use this branch-relative semantics; there is no fallback to historical
-`available_supply`.
+use this branch-relative semantics; there is no fallback to a historical
+supply counter.
 
 Recycling example (initial supply 1,000,000):
 
@@ -229,7 +229,35 @@ curl -s http://127.0.0.1:3000/info
 `/info` reports `profile`, `network_id`, `genesis_hash`, `initial_supply`,
 `cumulative_work`, `tip_solved_difficulty`, `tip_announced_difficulty`,
 `locked_supply`, `outside_pool`, and `historical_available_supply` with exact
-decimal strings for monetary/work values.
+decimal strings for monetary/work values. Genesis uses solved Difficulty 0,
+announced Difficulty 4 (`mask_difficulty(initial_mask)`), and cumulative work
+`"0"`.
+
+Wallet, explorer, and experiment clients can query canonical snapshots:
+
+```bash
+curl -s http://127.0.0.1:3000/supply
+curl -s http://127.0.0.1:3000/transactions/<tx_hash>/settlement
+curl -s http://127.0.0.1:3000/blocks/latest
+curl -s http://127.0.0.1:3000/blocks/<block_hash>/body
+curl -s -X POST -H 'content-type: application/json' \
+  --data @block.json http://127.0.0.1:3000/blocks
+```
+
+Settlement reports canonical confirmations (Tip inclusion = 1, off-canonical =
+0), `included_height`, and exact `credited_work` from the containing Block
+through the Tip (Genesis credit is zero). `POST /blocks` returns
+`accepted`/`duplicate` with canonical Tip status; unknown parents return
+`404 block_not_found`. The `helm-cli` exposes the same values through `info`,
+`supply`, `settlement <tx_hash>`, `block latest`, and `block <hash>`.
+
+Peers synchronize competing branches by advertised exact Cumulative Work:
+a peer announcement only selects what to fetch, and acceptance recomputes work
+from the stored Blocks and inherited Masks. Missing parents are fetched by
+hash and buffered out-of-order Blocks are applied once their ancestry is known;
+equal-work delivery keeps the local Tip. Set `HELM_MDNS=false` and
+`HELM_PEER_DISCOVERY=explicit` with a run-unique `HELM_NETWORK_NAME` for
+isolated local experiments; mDNS discovery is otherwise used by default.
 
 Legacy profile selection and legacy v1 storage are rejected; use fresh paths
 for the revised network.

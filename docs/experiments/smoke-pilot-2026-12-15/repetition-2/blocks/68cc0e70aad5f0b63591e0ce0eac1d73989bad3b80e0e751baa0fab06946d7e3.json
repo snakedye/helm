@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "prev_block_hash": "74d55c23069c1b56d7225e8d0b0499258cad9fbc559b807e97b7c4c1785b8666",
+  "transactions": [
+    {
+      "inputs": [
+        {
+          "output_id": {
+            "tx_hash": "8850a9892ad70e40f4de16c2ca7f4e027c8905d9667d63b28718c6ef1c289d47",
+            "index": 0
+          },
+          "public_key": "54f6914d2ea36d9631c5d88211ebe4cfa5566d30d14c4ebe85ea03a1ddc6cb15",
+          "witness": "",
+          "signature": "671bee7c05e17df8d1adf7b52729180f07c40860466c7e6ddec736da18c30a8b909dde144f9f3f969209ac962d89ae46c183ea4d0db6c2abca05770536f70b0b"
+        }
+      ],
+      "outputs": [
+        {
+          "version": 0,
+          "amount": 947578,
+          "data": "0f00000000000000000000000000000000000000000000000000000000000000",
+          "commitment": "0000000000000028000000000000000000000000000000000000000000000000"
+        },
+        {
+          "version": 1,
+          "amount": 17474,
+          "data": "0000000000000000000000000000000000000000000000000000000000000000",
+          "commitment": "1b64642002d9782cb72e2b6c6fece7c16d66ebafb77e329c7ebb86a2dfb8e1b4"
+        }
+      ]
+    }
+  ]
+}

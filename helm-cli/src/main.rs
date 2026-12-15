@@ -48,6 +48,21 @@ enum Command {
 
     /// Fetch and display network information from the node.
     Info,
+
+    /// Fetch the canonical supply and Mint Pool snapshot from the node.
+    Supply,
+
+    /// Fetch the canonical settlement view of a transaction.
+    Settlement {
+        /// Transaction hash (hex-encoded, optional 0x prefix).
+        tx_hash: String,
+    },
+
+    /// Fetch a block summary: `latest` or a block hash.
+    Block {
+        /// `latest` or a hex-encoded block hash.
+        hash: String,
+    },
 }
 
 // ============================================================================
@@ -224,24 +239,168 @@ fn cmd_broadcast(peer: &str, tx_json: &str) {
     print_end_section();
 }
 
+fn get_json(client: &reqwest::blocking::Client, url: String, action: &str) -> serde_json::Value {
+    let resp = client
+        .get(url)
+        .send()
+        .unwrap_or_else(|error| panic!("Failed to {action}: {error}"));
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        panic!("Failed to {action}: {text}");
+    }
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("Failed to parse {action} response: {error}: {text}"))
+}
+
+fn display_value(value: &serde_json::Value, key: &str) -> String {
+    match value.get(key) {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Number(number)) => number.to_string(),
+        Some(serde_json::Value::Bool(flag)) => flag.to_string(),
+        Some(serde_json::Value::Null) => "none".into(),
+        Some(other) => other.to_string(),
+        None => "missing".into(),
+    }
+}
+
 fn cmd_info(peer: &str) {
     let base = base_url(peer);
     let client = build_client();
-
-    // --- Fetch network info ---
-    let resp = client
-        .get(format!("{base}/info"))
-        .send()
-        .expect("Failed to fetch network info");
-
-    if !resp.status().is_success() {
-        panic!("Failed to fetch network info: {}", resp.status());
-    }
-
-    let info: serde_json::Value = resp.json().expect("Failed to parse network info response");
+    let info = get_json(&client, format!("{base}/info"), "fetch network info");
 
     print_section("Network Information");
-    println!("{}", serde_json::to_string_pretty(&info).unwrap());
+    print_entry("Status", &display_value(&info, "status"));
+    print_entry("Syncing", &display_value(&info, "syncing"));
+    print_entry("Tip Hash", &display_value(&info, "tip_hash"));
+    print_entry("Tip Height", &display_value(&info, "tip_height"));
+    print_entry("Profile", &display_value(&info, "profile"));
+    print_entry("Network ID", &display_value(&info, "network_id"));
+    print_entry("Genesis Hash", &display_value(&info, "genesis_hash"));
+    print_entry("Initial Supply", &display_value(&info, "initial_supply"));
+    print_entry("Cumulative Work", &display_value(&info, "cumulative_work"));
+    print_entry(
+        "Tip Solved Difficulty",
+        &display_value(&info, "tip_solved_difficulty"),
+    );
+    print_entry(
+        "Tip Announced Difficulty",
+        &display_value(&info, "tip_announced_difficulty"),
+    );
+    print_entry("Locked Supply", &display_value(&info, "locked_supply"));
+    print_entry("Outside Pool", &display_value(&info, "outside_pool"));
+    print_entry(
+        "Historical Available Supply",
+        &display_value(&info, "historical_available_supply"),
+    );
+    print_entry("Public Key", &display_value(&info, "public_key"));
+    print_entry("Peers", &display_value(&info, "peers"));
+    print_end_section();
+}
+
+fn cmd_supply(peer: &str) {
+    let base = base_url(peer);
+    let client = build_client();
+    let supply = get_json(&client, format!("{base}/supply"), "fetch supply");
+
+    print_section("Supply Information");
+    print_entry("Tip Hash", &display_value(&supply, "tip_hash"));
+    print_entry("Network ID", &display_value(&supply, "network_id"));
+    print_entry("Profile", &display_value(&supply, "profile"));
+    print_entry(
+        "Cumulative Work",
+        &display_value(&supply, "cumulative_work"),
+    );
+    print_entry("Initial Supply", &display_value(&supply, "initial_supply"));
+    print_entry("Locked Supply", &display_value(&supply, "locked_supply"));
+    print_entry("Outside Pool", &display_value(&supply, "outside_pool"));
+    print_entry(
+        "Historical Available Supply",
+        &display_value(&supply, "historical_available_supply"),
+    );
+    print_entry(
+        "Tip Solved Difficulty",
+        &display_value(&supply, "tip_solved_difficulty"),
+    );
+    print_entry(
+        "Tip Announced Difficulty",
+        &display_value(&supply, "tip_announced_difficulty"),
+    );
+    print_end_section();
+}
+
+fn cmd_settlement(peer: &str, tx_hash: &str) {
+    let base = base_url(peer);
+    let client = build_client();
+    let hash = tx_hash.trim_start_matches("0x");
+    let settlement = get_json(
+        &client,
+        format!("{base}/transactions/{hash}/settlement"),
+        "fetch transaction settlement",
+    );
+
+    print_section("Transaction Settlement");
+    print_entry("Tx Hash", &display_value(&settlement, "tx_hash"));
+    print_entry("Canonical", &display_value(&settlement, "canonical"));
+    print_entry("Block Hash", &display_value(&settlement, "block_hash"));
+    print_entry(
+        "Confirmations",
+        &display_value(&settlement, "confirmations"),
+    );
+    print_entry(
+        "Credited Work",
+        &display_value(&settlement, "credited_work"),
+    );
+    print_entry(
+        "Included Height",
+        &display_value(&settlement, "included_height"),
+    );
+    print_end_section();
+}
+
+fn cmd_block(peer: &str, hash: &str) {
+    let base = base_url(peer);
+    let client = build_client();
+    let path = if hash == "latest" {
+        format!("{base}/blocks/latest")
+    } else {
+        format!("{base}/blocks/{}", hash.trim_start_matches("0x"))
+    };
+    let block = get_json(&client, path, "fetch block");
+
+    print_section("Block Information");
+    print_entry("Version", &display_value(&block, "version"));
+    print_entry("Hash", &display_value(&block, "hash"));
+    print_entry("Prev Block Hash", &display_value(&block, "prev_block_hash"));
+    print_entry("Height", &display_value(&block, "height"));
+    print_entry("Cumulative Work", &display_value(&block, "cumulative_work"));
+    print_entry("Work Credit", &display_value(&block, "work_credit"));
+    print_entry(
+        "Solved Difficulty",
+        &display_value(&block, "solved_difficulty"),
+    );
+    print_entry(
+        "Announced Difficulty",
+        &display_value(&block, "announced_difficulty"),
+    );
+    print_entry("Locked Supply", &display_value(&block, "locked_supply"));
+    print_entry("Outside Pool", &display_value(&block, "outside_pool"));
+    print_entry(
+        "Historical Available Supply",
+        &display_value(&block, "historical_available_supply"),
+    );
+    print_entry("Net Issuance", &display_value(&block, "net_issuance"));
+    print_entry(
+        "Net Replenishment",
+        &display_value(&block, "net_replenishment"),
+    );
+    print_entry("Fees", &display_value(&block, "fees"));
+    print_entry(
+        "Ordinary Mining Inputs",
+        &display_value(&block, "ordinary_mining_inputs"),
+    );
+    print_entry("Lead Tx Hash", &display_value(&block, "lead_tx_hash"));
+    print_entry("Merkle Root", &display_value(&block, "merkle_root"));
     print_end_section();
 }
 
@@ -260,5 +419,8 @@ fn main() {
         } => cmd_send_to(&cli.peer, &secret_key, address.as_ref(), amount),
         Command::Broadcast { tx } => cmd_broadcast(&cli.peer, &tx),
         Command::Info => cmd_info(&cli.peer),
+        Command::Supply => cmd_supply(&cli.peer),
+        Command::Settlement { tx_hash } => cmd_settlement(&cli.peer, &tx_hash),
+        Command::Block { hash } => cmd_block(&cli.peer, &hash),
     }
 }

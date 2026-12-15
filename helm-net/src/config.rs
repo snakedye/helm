@@ -684,9 +684,41 @@ fn parse_profile_selection(value: &str) -> Result<NetworkProfile, ConfigError> {
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn from_env_parses_explicit_discovery_and_disables_mdns() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let values = [
+            ("HELM_NETWORK_NAME", "helm-mdns-test".to_string()),
+            ("HELM_BLOCK_FILE", "/tmp/helm-mdns-blocks.dat".to_string()),
+            ("HELM_SECRET_KEY", hex::encode([9u8; 32])),
+            ("HELM_MDNS", "false".to_string()),
+            ("HELM_PEER_DISCOVERY", "explicit".to_string()),
+        ];
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe {
+            env::remove_var("HELM_NETWORK_PROFILE");
+            for (key, value) in &values {
+                env::set_var(key, value);
+            }
+        }
+        let config = Config::from_env().unwrap();
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe {
+            for (key, _) in &values {
+                env::remove_var(key);
+            }
+        }
+        assert!(!config.mdns_enabled);
+        assert!(config.peer_discovery_explicit);
+        assert_eq!(config.network_profile(), &NetworkProfile::pilot());
+    }
+
     #[test]
     fn from_env_parses_revised_mining_configuration() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());

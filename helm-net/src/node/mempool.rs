@@ -335,7 +335,6 @@ mod tests {
                 hash: [9; 32],
                 prev_block_hash: [0; 32],
                 height: 1,
-                available_supply: 0,
                 outside_pool: 0,
                 lead_output: OutputId::new([9; 32], 0),
                 cumulative_work: CumulativeWork::from(1u64),

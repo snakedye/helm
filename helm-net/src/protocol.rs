@@ -345,7 +345,8 @@ pub enum NodeStatus {
     Ok,
 }
 
-/// An overview of the current state and health of the node.
+/// An overview of the current state and health of the node on the revised
+/// network profile.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(ToSchema))]
 pub struct NodeInfo {
@@ -362,38 +363,27 @@ pub struct NodeInfo {
     pub tip_hash: Hash,
     /// The height of the current tip block.
     pub tip_height: u64,
-    /// The currently available supply of coins.
-    pub available_supply: u64,
-    /// Experimental profile name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// Experimental profile network identity (hex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_id: Option<String>,
-    /// Experimental profile pinned Genesis header hash (hex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub genesis_hash: Option<String>,
-    /// Experimental initial supply as a decimal string.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_supply: Option<String>,
-    /// Exact Cumulative Work advertised on experimental profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cumulative_work: Option<String>,
-    /// Difficulty solved by the Tip Block on experimental profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tip_solved_difficulty: Option<u16>,
-    /// Difficulty announced for the next Block on experimental profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tip_announced_difficulty: Option<u16>,
-    /// Locked Supply decimal string on experimental profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locked_supply: Option<String>,
-    /// Value outside the Mint Pool decimal string on experimental profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outside_pool: Option<String>,
-    /// Historical Available Supply decimal string on experimental profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub historical_available_supply: Option<String>,
+    /// Revised profile name.
+    pub profile: String,
+    /// Revised profile network identity (hex).
+    pub network_id: String,
+    /// Revised profile pinned Genesis header hash (hex).
+    pub genesis_hash: String,
+    /// Initial supply as a decimal string.
+    pub initial_supply: String,
+    /// Exact Cumulative Work at the Tip as a decimal string.
+    pub cumulative_work: String,
+    /// Difficulty solved by the Tip Block (Genesis convention: 0).
+    pub tip_solved_difficulty: u16,
+    /// Difficulty announced for the next Block (Genesis convention: initial
+    /// Mask Difficulty).
+    pub tip_announced_difficulty: u16,
+    /// Locked Supply as a decimal string.
+    pub locked_supply: String,
+    /// Value outside the Mint Pool as a decimal string.
+    pub outside_pool: String,
+    /// Historical Available Supply as a decimal string.
+    pub historical_available_supply: String,
     #[serde(
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
@@ -403,17 +393,12 @@ pub struct NodeInfo {
     pub public_key: PublicKey,
     /// The list of connected peers.
     pub peers: Vec<String>,
-    #[serde(
-        serialize_with = "serialize_to_hex",
-        deserialize_with = "deserialize_arr"
-    )]
-    #[cfg_attr(feature = "schema", schema(value_type = String))]
-    /// The cummulative difficulty of the blockchain in the amount of bits used.
-    pub cummulative_difficulty: [u8; 32],
 }
 
-/// The block summary is a lightweight representation of a block.
+/// The block summary is a lightweight representation of a block on the revised
+/// network profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
 pub struct BlockSummary {
     /// The block's version
     pub version: u8,
@@ -422,6 +407,7 @@ pub struct BlockSummary {
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// The unique identifier of this block
     pub hash: Hash,
 
@@ -429,19 +415,51 @@ pub struct BlockSummary {
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// Pointer to the parent for traversing the tree
     pub prev_block_hash: Hash,
 
     /// The vertical position in the chain (Genesis = 0)
     pub height: u32,
 
-    /// The MAS Metric: Sum of all rewards from Genesis to this block.
-    pub available_supply: u64,
+    /// Exact Cumulative Work at this Block as a decimal string.
+    pub cumulative_work: String,
+
+    /// Exact work credit of this Block as a decimal string.
+    pub work_credit: String,
+
+    /// Difficulty solved by this Block.
+    pub solved_difficulty: u16,
+
+    /// Successor Difficulty announced by this Block.
+    pub announced_difficulty: u16,
+
+    /// Locked Supply as a decimal string.
+    pub locked_supply: String,
+
+    /// Value outside the Mint Pool as a decimal string.
+    pub outside_pool: String,
+
+    /// Historical Available Supply as a decimal string.
+    pub historical_available_supply: String,
+
+    /// Net issuance in this Block as a decimal string.
+    pub net_issuance: String,
+
+    /// Net replenishment in this Block as a decimal string.
+    pub net_replenishment: String,
+
+    /// Validated non-mining Fees as a decimal string.
+    pub fees: String,
+
+    /// Ordinary Mining Transaction Input total as a decimal string.
+    pub ordinary_mining_inputs: String,
 
     #[serde(
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// The hash of the mining transaction.
     pub lead_tx_hash: Hash,
 
@@ -449,6 +467,7 @@ pub struct BlockSummary {
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
     )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
     /// The merkle root of the transaction tree.
     pub merkle_root: Hash,
 }
@@ -462,10 +481,100 @@ impl<T: AsRef<BlockMetadata>> From<T> for BlockSummary {
             prev_block_hash: metadata.prev_block_hash,
             lead_tx_hash: metadata.lead_output.tx_hash,
             height: metadata.height,
-            available_supply: metadata.available_supply,
+            cumulative_work: metadata.cumulative_work.to_string(),
+            work_credit: metadata.work_credit.to_string(),
+            solved_difficulty: metadata.solved_difficulty,
+            announced_difficulty: metadata.announced_difficulty,
+            locked_supply: metadata.locked_supply.to_string(),
+            outside_pool: metadata.outside_pool.to_string(),
+            historical_available_supply: metadata.historical_available_supply.to_string(),
+            net_issuance: metadata.net_issuance.to_string(),
+            net_replenishment: metadata.net_replenishment.to_string(),
+            fees: metadata.fees.to_string(),
+            ordinary_mining_inputs: metadata.ordinary_mining_inputs.to_string(),
             merkle_root: metadata.merkle_root,
         }
     }
+}
+
+/// Canonical settlement view of a Transaction on the revised network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
+pub struct TransactionSettlement {
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_hash_hex"
+    )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
+    pub tx_hash: TransactionHash,
+    /// Whether the Transaction is included on the canonical chain.
+    pub canonical: bool,
+    #[serde(
+        serialize_with = "serialize_opt_hex",
+        deserialize_with = "deserialize_opt_hex"
+    )]
+    #[cfg_attr(feature = "schema", schema(value_type = Option<String>))]
+    pub block_hash: Option<Hash>,
+    /// Canonical confirmations from the containing Block through the Tip.
+    pub confirmations: u64,
+    /// Exact sum of canonical `work_credit` from the containing Block through
+    /// the Tip as a decimal string.
+    pub credited_work: String,
+    /// Height of the containing Block, if known.
+    pub included_height: Option<u32>,
+}
+
+/// Canonical Mint Pool and supply snapshot at the Tip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
+pub struct SupplyInfo {
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_hash_hex"
+    )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
+    pub tip_hash: Hash,
+    pub network_id: String,
+    pub profile: String,
+    pub cumulative_work: String,
+    pub initial_supply: String,
+    pub locked_supply: String,
+    pub outside_pool: String,
+    pub historical_available_supply: String,
+    pub tip_solved_difficulty: u16,
+    pub tip_announced_difficulty: u16,
+}
+
+/// Outcome of submitting a candidate Block through shared admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BlockSubmissionStatus {
+    Accepted,
+    Duplicate,
+}
+
+/// Response returned by `POST /blocks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(ToSchema))]
+pub struct BlockSubmission {
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_hash_hex"
+    )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
+    pub block_hash: Hash,
+    pub status: BlockSubmissionStatus,
+    #[serde(
+        serialize_with = "serialize_to_hex",
+        deserialize_with = "deserialize_hash_hex"
+    )]
+    #[cfg_attr(feature = "schema", schema(value_type = String))]
+    pub tip_hash: Hash,
+    /// Current Tip height after the submission.
+    pub height: u32,
+    /// Whether the submitted Block is now on the canonical chain.
+    pub canonical: bool,
 }
 
 /// A mempool transaction together with the fee it pays.
@@ -553,15 +662,18 @@ pub enum SyncRequest {
         from: Option<Hash>,
         to: Option<Hash>,
     },
+
+    /// Fetch a single full Block by hash (used for missing-parent recovery).
+    GetBlockByHash { network_id: Hash, hash: Hash },
 }
 
 impl SyncRequest {
     /// Profile tag carried by every request.
     pub fn network_id(&self) -> Hash {
         match self {
-            Self::GetBlocks { network_id, .. } | Self::GetBlockHeaders { network_id, .. } => {
-                *network_id
-            }
+            Self::GetBlocks { network_id, .. }
+            | Self::GetBlockHeaders { network_id, .. }
+            | Self::GetBlockByHash { network_id, .. } => *network_id,
         }
     }
 }
@@ -580,13 +692,21 @@ pub enum SyncResponse {
         network_id: Hash,
         headers: Vec<BlockHeader>,
     },
+
+    /// A single Block body (or `None` if unavailable).
+    Block {
+        network_id: Hash,
+        block: Option<Block>,
+    },
 }
 
 impl SyncResponse {
     /// Profile tag carried by every response.
     pub fn network_id(&self) -> Hash {
         match self {
-            Self::Blocks { network_id, .. } | Self::BlockHeaders { network_id, .. } => *network_id,
+            Self::Blocks { network_id, .. }
+            | Self::BlockHeaders { network_id, .. }
+            | Self::Block { network_id, .. } => *network_id,
         }
     }
 }
@@ -624,6 +744,15 @@ pub enum RpcRequest {
 
     /// Fetch a block header by its hash.
     GetBlockByHash { hash: Hash },
+
+    /// Fetch a full Block body by its hash from the block store.
+    GetBlockBody { hash: Hash },
+
+    /// Fetch the canonical settlement view of a transaction.
+    GetTransactionSettlement { tx_hash: TransactionHash },
+
+    /// Fetch the canonical supply and Mint Pool snapshot at the Tip.
+    GetSupply,
 
     /// Fetch the latest block summary.
     GetLatestBlock,
@@ -696,6 +825,18 @@ pub enum RpcResponse {
     /// The summary of a block.
     BlockSummary(BlockSummary),
 
+    /// The full body of a block from the block store.
+    BlockBody(Block),
+
+    /// Canonical settlement view of a transaction.
+    TransactionSettlement(TransactionSettlement),
+
+    /// Canonical supply snapshot at the Tip.
+    Supply(SupplyInfo),
+
+    /// Outcome of a candidate Block submission.
+    BlockSubmitted(BlockSubmission),
+
     /// The latest block summary.
     LatestBlock(BlockSummary),
 
@@ -760,6 +901,8 @@ pub enum RpcError {
     BlockBodyUnavailable,
     /// A canonicality walk exceeded the confirmation cap.
     StatusWalkTooLong,
+    /// A candidate Block references a parent that is not yet stored locally.
+    MissingParent(Hash),
 }
 
 impl std::fmt::Display for RpcError {
@@ -806,6 +949,9 @@ impl std::fmt::Display for RpcError {
             RpcError::FullStoreRequired => write!(f, "a full block store is required"),
             RpcError::BlockBodyUnavailable => write!(f, "block body unavailable"),
             RpcError::StatusWalkTooLong => write!(f, "canonicality walk exceeded the cap"),
+            RpcError::MissingParent(parent) => {
+                write!(f, "missing parent block: {}", const_hex::encode(parent))
+            }
         }
     }
 }
@@ -893,6 +1039,164 @@ mod tests {
                 assert_eq!(cumulative_work.to_string(), expected);
             }
             other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn revised_node_info_uses_exact_strings_and_no_legacy_aliases() {
+        let info = NodeInfo {
+            status: NodeStatus::Ok,
+            syncing: false,
+            tip_hash: [1; 32],
+            tip_height: 0,
+            profile: "helm-revised-pilot-v1".into(),
+            network_id: "ab".repeat(32),
+            genesis_hash: "cd".repeat(32),
+            initial_supply: "1000000".into(),
+            cumulative_work: "0".into(),
+            tip_solved_difficulty: 0,
+            tip_announced_difficulty: 4,
+            locked_supply: "1000000".into(),
+            outside_pool: "0".into(),
+            historical_available_supply: "340282366920938463463374607431768211455".into(),
+            public_key: [2; 32],
+            peers: Vec::new(),
+        };
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["profile"], "helm-revised-pilot-v1");
+        assert_eq!(value["tip_announced_difficulty"], 4);
+        assert_eq!(
+            value["historical_available_supply"],
+            "340282366920938463463374607431768211455"
+        );
+        assert!(value.get("available_supply").is_none());
+        assert!(value.get("cummulative_difficulty").is_none());
+        let decoded: NodeInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.network_id, info.network_id);
+        assert_eq!(
+            decoded.historical_available_supply,
+            info.historical_available_supply
+        );
+    }
+
+    #[test]
+    fn block_summary_and_settlement_serialize_exact_fields() {
+        let metadata = BlockMetadata {
+            version: Version::ONE,
+            hash: [3; 32],
+            prev_block_hash: [0; 32],
+            height: 0,
+            cumulative_work: CumulativeWork::ZERO,
+            work_credit: CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 4,
+            locked_supply: 1_000_000,
+            outside_pool: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
+            lead_output: OutputId::new([4; 32], 0),
+            merkle_root: [5; 32],
+            cursor: None,
+        };
+        let summary: BlockSummary = std::borrow::Cow::Borrowed(&metadata).into();
+        let value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(value["cumulative_work"], "0");
+        assert_eq!(value["locked_supply"], "1000000");
+        assert_eq!(value["fees"], "0");
+        assert!(value.get("available_supply").is_none());
+        let decoded: BlockSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.hash, [3; 32]);
+        assert_eq!(decoded.ordinary_mining_inputs, "0");
+
+        let pending = TransactionSettlement {
+            tx_hash: [6; 32],
+            canonical: false,
+            block_hash: None,
+            confirmations: 0,
+            credited_work: "0".into(),
+            included_height: None,
+        };
+        let value = serde_json::to_value(&pending).unwrap();
+        assert_eq!(value["tx_hash"], const_hex::encode([6; 32]));
+        assert!(value["block_hash"].is_null());
+        assert_eq!(value["credited_work"], "0");
+        let decoded: TransactionSettlement = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, pending);
+    }
+
+    #[test]
+    fn supply_and_submission_round_trip() {
+        let supply = SupplyInfo {
+            tip_hash: [7; 32],
+            network_id: "ab".repeat(32),
+            profile: "helm-revised-pilot-v1".into(),
+            cumulative_work:
+                "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+                    .into(),
+            initial_supply: "1000000".into(),
+            locked_supply: "950000".into(),
+            outside_pool: "50000".into(),
+            historical_available_supply: "70000".into(),
+            tip_solved_difficulty: 16,
+            tip_announced_difficulty: 18,
+        };
+        let value = serde_json::to_value(&supply).unwrap();
+        assert_eq!(value["tip_hash"], const_hex::encode([7; 32]));
+        assert_eq!(value["tip_solved_difficulty"], 16);
+        assert_eq!(
+            value["cumulative_work"],
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+        );
+        let decoded: SupplyInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, supply);
+
+        let submission = BlockSubmission {
+            block_hash: [8; 32],
+            status: BlockSubmissionStatus::Accepted,
+            tip_hash: [8; 32],
+            height: 1,
+            canonical: true,
+        };
+        let value = serde_json::to_value(&submission).unwrap();
+        assert_eq!(value["status"], "accepted");
+        assert_eq!(value["canonical"], true);
+        let decoded: BlockSubmission = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, submission);
+    }
+
+    #[test]
+    fn sync_block_messages_carry_profile_tag_roundtrip() {
+        let request = SyncRequest::GetBlockByHash {
+            network_id: [4; 32],
+            hash: [5; 32],
+        };
+        assert_eq!(request.network_id(), [4; 32]);
+        let encoded = postcard::to_allocvec(&request).unwrap();
+        let decoded: SyncRequest = postcard::from_bytes(&encoded).unwrap();
+        match decoded {
+            SyncRequest::GetBlockByHash { network_id, hash } => {
+                assert_eq!(network_id, [4; 32]);
+                assert_eq!(hash, [5; 32]);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let response = SyncResponse::Block {
+            network_id: [4; 32],
+            block: None,
+        };
+        assert_eq!(response.network_id(), [4; 32]);
+        let encoded = postcard::to_allocvec(&response).unwrap();
+        let decoded: SyncResponse = postcard::from_bytes(&encoded).unwrap();
+        match decoded {
+            SyncResponse::Block { network_id, block } => {
+                assert_eq!(network_id, [4; 32]);
+                assert!(block.is_none());
+            }
+            other => panic!("unexpected response: {other:?}"),
         }
     }
 

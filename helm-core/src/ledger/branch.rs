@@ -345,7 +345,6 @@ mod tests {
             lead_output: OutputId::new(genesis.transactions[0].hash(), 0),
             merkle_root: genesis.merkle_root(),
             cursor: None,
-            available_supply: 0,
         }
     }
 

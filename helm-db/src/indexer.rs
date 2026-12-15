@@ -27,7 +27,7 @@ const LEGACY_PUBLIC_KEY_KEY: &str = "public_key";
 const LEGACY_METADATA_TABLE_NAME: &str = "block_index";
 
 /// Current experimental storage schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const RECOVERY_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("recovery_table");
 const METADATA_TABLE_V2: TableDefinition<Hash, BlockMetadataValueV2> =
@@ -1337,7 +1337,6 @@ mod tests {
             assert_eq!(metadata.locked_supply, profile.initial_supply);
             assert_eq!(metadata.outside_pool, 0);
             assert_eq!(metadata.historical_available_supply, 0);
-            assert_eq!(metadata.available_supply, 0);
 
             let tx_hash = genesis.transactions[0].hash();
             let lead_id = OutputId::new(tx_hash, 0);

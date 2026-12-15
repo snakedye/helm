@@ -14,7 +14,8 @@
 
 use const_hex as hex;
 use helm_core::{
-    Hash, Input, Output, PublicKey, SecretKey, Transaction, Version, commitment, keypair,
+    Hash, Input, NetworkProfile, Output, PublicKey, SecretKey, Transaction, Version, commitment,
+    keypair,
     ledger::{OutputEntry, Query},
     sighash,
 };
@@ -368,6 +369,56 @@ fn cli_info_reports_the_node_key() {
         "info should report the node's public key:\n{out}"
     );
     assert_eq!(node.info()["tip_height"], 0);
+}
+
+#[test]
+#[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
+fn cli_reports_revised_supply_settlement_and_block() {
+    let _guard = exclusive_node();
+    let miner = Wallet::new(1);
+    let node = Node::start_with_difficulty(&miner, "64");
+    let profile = NetworkProfile::pilot();
+    let genesis = profile.genesis_block();
+    let genesis_hash = hex::encode(profile.genesis_hash);
+    let genesis_tx_hash = hex::encode(genesis.transactions[0].hash());
+
+    let info = node.cli(&["info"]);
+    assert_eq!(field(&info, "Profile"), profile.name);
+    assert_eq!(field(&info, "Network ID"), hex::encode(profile.network_id));
+    assert_eq!(field(&info, "Genesis Hash"), genesis_hash);
+    assert_eq!(field(&info, "Initial Supply"), "1000000");
+    assert_eq!(field(&info, "Cumulative Work"), "0");
+    assert_eq!(field(&info, "Tip Solved Difficulty"), "0");
+    assert_eq!(field(&info, "Tip Announced Difficulty"), "4");
+    assert_eq!(field(&info, "Locked Supply"), "1000000");
+    assert_eq!(field(&info, "Outside Pool"), "0");
+    assert_eq!(field(&info, "Historical Available Supply"), "0");
+    assert!(info.contains(&miner.public_hex()));
+
+    let supply = node.cli(&["supply"]);
+    assert_eq!(field(&supply, "Tip Hash"), genesis_hash);
+    assert_eq!(field(&supply, "Profile"), profile.name);
+    assert_eq!(field(&supply, "Locked Supply"), "1000000");
+    assert_eq!(field(&supply, "Historical Available Supply"), "0");
+
+    let latest = node.cli(&["block", "latest"]);
+    assert_eq!(field(&latest, "Hash"), genesis_hash);
+    assert_eq!(field(&latest, "Cumulative Work"), "0");
+    assert_eq!(field(&latest, "Solved Difficulty"), "0");
+    assert_eq!(field(&latest, "Announced Difficulty"), "4");
+    assert_eq!(field(&latest, "Locked Supply"), "1000000");
+
+    let by_hash = node.cli(&["block", &genesis_hash]);
+    assert_eq!(field(&by_hash, "Hash"), genesis_hash);
+    assert_eq!(field(&by_hash, "Version"), "1");
+
+    let settlement = node.cli(&["settlement", &genesis_tx_hash]);
+    assert_eq!(field(&settlement, "Tx Hash"), genesis_tx_hash);
+    assert_eq!(field(&settlement, "Canonical"), "true");
+    assert_eq!(field(&settlement, "Block Hash"), genesis_hash);
+    assert_eq!(field(&settlement, "Confirmations"), "1");
+    assert_eq!(field(&settlement, "Credited Work"), "0");
+    assert_eq!(field(&settlement, "Included Height"), "0");
 }
 
 #[test]

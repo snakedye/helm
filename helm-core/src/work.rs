@@ -79,6 +79,27 @@ impl CumulativeWork {
         Ok(())
     }
 
+    /// Exact arbitrary-precision addition.
+    pub fn checked_add(&self, other: &Self) -> Result<Self, WorkError> {
+        let mut out = self.0.clone();
+        if other.0.len() > out.len() {
+            out.resize(other.0.len(), 0);
+        }
+        let mut carry = 0_u128;
+        for (index, limb) in out.iter_mut().enumerate() {
+            let rhs = other.0.get(index).copied().unwrap_or(0) as u128;
+            let sum = (*limb as u128) + rhs + carry;
+            *limb = sum as u64;
+            carry = sum >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        let mut result = Self(out);
+        result.normalize();
+        Ok(result)
+    }
+
     /// Exact subtraction, failing on underflow.
     pub fn checked_sub(&self, other: &Self) -> Result<Self, WorkError> {
         if self < other {
@@ -290,6 +311,18 @@ mod tests {
         );
         assert_eq!(CumulativeWork::from(0), CumulativeWork::ZERO);
         assert!(CumulativeWork::from(1) > CumulativeWork::ZERO);
+    }
+
+    #[test]
+    fn checked_add_preserves_exact_totals_beyond_old_width() {
+        let mut a = CumulativeWork::ZERO;
+        a.add_pow2(256).unwrap();
+        let mut b = CumulativeWork::from(u64::MAX);
+        b.add_pow2(256).unwrap();
+        let sum = a.checked_add(&b).unwrap();
+        assert_eq!(sum.checked_sub(&b).unwrap(), a);
+        assert_eq!(CumulativeWork::ZERO.checked_add(&a).unwrap(), a);
+        assert_eq!(a.checked_add(&CumulativeWork::ZERO).unwrap(), a);
     }
 
     #[test]

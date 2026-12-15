@@ -10,11 +10,13 @@
 
 use const_hex as hex;
 use helm_core::{
-    Hash, Input, Output, SecretKey, Transaction, Version, commitment, keypair, sighash,
+    Block, Hash, Input, NetworkProfile, Output, OutputId, SecretKey, Transaction, Version,
+    commitment, keypair, matches_mask, miner::mining_solution, sighash,
 };
 use helm_net::protocol::{
-    AddressSummary, DeriveAddressResponse, FeeEstimate, NodeInfo, NodeStatus, SighashResponse,
-    TransactionDetails, TransactionPlan, TransactionStatus,
+    AddressSummary, BlockSubmission, BlockSubmissionStatus, BlockSummary, DeriveAddressResponse,
+    FeeEstimate, NodeInfo, NodeStatus, SighashResponse, SupplyInfo, TransactionDetails,
+    TransactionPlan, TransactionSettlement, TransactionStatus,
 };
 use std::{
     fs::File,
@@ -147,6 +149,44 @@ fn address(secret: &SecretKey) -> Hash {
     )
 }
 
+fn signed_block(
+    parent_hash: Hash,
+    parent_mask: Hash,
+    lead_id: OutputId,
+    lead_sk: &SecretKey,
+    next_supply: u64,
+    next_mask: Hash,
+    payout: Output,
+) -> Block {
+    let miner_pk = keypair(lead_sk).verifying_key().to_bytes();
+    let outputs = vec![Output::new_v0(next_supply, &next_mask, &[0; 32]), payout];
+    let digest = sighash([&lead_id], outputs.iter());
+    let input = Input::builder()
+        .with_output_id(lead_id)
+        .sign(lead_sk, digest)
+        .build()
+        .unwrap();
+    let mut block = Block::new(Version::ONE, parent_hash);
+    block.transactions = vec![Transaction::new(vec![input], outputs)];
+    let root = block.mining_root();
+    let nonce = (0u64..2_000_000)
+        .find_map(|attempt| {
+            let mut nonce = [0u8; 32];
+            nonce[..8].copy_from_slice(&attempt.to_be_bytes());
+            let solution = mining_solution(&parent_hash, &miner_pk, &root, &nonce);
+            matches_mask(&parent_mask, &solution).then_some(nonce)
+        })
+        .expect("test nonce");
+    block.transactions[0].outputs[0] = Output::new_v0(next_supply, &next_mask, &nonce);
+    let digest = sighash([&lead_id], block.transactions[0].outputs.iter());
+    block.transactions[0].inputs[0] = Input::builder()
+        .with_output_id(lead_id)
+        .sign(lead_sk, digest)
+        .build()
+        .unwrap();
+    block
+}
+
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_info_version_openapi_and_error_shape() {
@@ -171,7 +211,31 @@ fn api_info_version_openapi_and_error_shape() {
     let info_schema = &openapi["components"]["schemas"]["NodeInfo"];
     assert!(info_schema["properties"]["status"].is_object());
     assert!(info_schema["properties"]["needs_reindex"].is_null());
-    assert!(info_schema["properties"]["available_supply"].is_object());
+    assert!(info_schema["properties"]["available_supply"].is_null());
+    assert!(info_schema["properties"]["cummulative_difficulty"].is_null());
+    assert!(info_schema["properties"]["historical_available_supply"].is_object());
+    for path in [
+        "/supply",
+        "/transactions/{hash}/settlement",
+        "/blocks",
+        "/blocks/{hash}/body",
+    ] {
+        assert!(
+            openapi["paths"][path].is_object(),
+            "missing OpenAPI path {path}"
+        );
+    }
+    for schema in [
+        "BlockSummary",
+        "TransactionSettlement",
+        "SupplyInfo",
+        "BlockSubmission",
+    ] {
+        assert!(
+            openapi["components"]["schemas"][schema].is_object(),
+            "missing OpenAPI schema {schema}"
+        );
+    }
     let status_schema = &openapi["components"]["schemas"]["NodeStatus"];
     assert_eq!(status_schema["enum"][0], "ok");
     assert_eq!(status_schema["enum"].as_array().map(Vec::len), Some(1));
@@ -396,6 +460,262 @@ fn api_timeout_returns_json() {
     assert_eq!(response.status(), reqwest::StatusCode::REQUEST_TIMEOUT);
     let error: serde_json::Value = response.json().expect("timeout json");
     assert_eq!(error["code"], "request_timeout");
+}
+
+#[test]
+#[ignore = "end-to-end: spawns a helm node"]
+fn api_revised_supply_settlement_block_and_submission() {
+    let node = Node::start("64", &[]);
+    let profile = NetworkProfile::pilot();
+    let genesis = profile.genesis_block();
+    let genesis_hash = profile.genesis_hash;
+    let genesis_tx_hash = genesis.transactions[0].hash();
+
+    let info: serde_json::Value = node.get("/info").json().expect("info json");
+    assert_eq!(info["profile"], profile.name);
+    assert_eq!(info["network_id"], hex::encode(profile.network_id));
+    assert_eq!(info["genesis_hash"], hex::encode(profile.genesis_hash));
+    assert_eq!(info["initial_supply"], "1000000");
+    assert_eq!(info["cumulative_work"], "0");
+    assert_eq!(info["tip_solved_difficulty"], 0);
+    assert_eq!(info["tip_announced_difficulty"], 4);
+    assert_eq!(info["locked_supply"], "1000000");
+    assert_eq!(info["outside_pool"], "0");
+    assert_eq!(info["historical_available_supply"], "0");
+    assert!(info.get("available_supply").is_none());
+    assert!(info.get("cummulative_difficulty").is_none());
+    let typed_info: NodeInfo = serde_json::from_value(info).expect("typed NodeInfo");
+    assert_eq!(typed_info.tip_hash, genesis_hash);
+
+    let supply: SupplyInfo = node.get("/supply").json().expect("supply json");
+    assert_eq!(supply.tip_hash, genesis_hash);
+    assert_eq!(supply.profile, profile.name);
+    assert_eq!(supply.network_id, hex::encode(profile.network_id));
+    assert_eq!(supply.initial_supply, "1000000");
+    assert_eq!(supply.locked_supply, "1000000");
+    assert_eq!(supply.outside_pool, "0");
+    assert_eq!(supply.historical_available_supply, "0");
+    assert_eq!(supply.tip_solved_difficulty, 0);
+    assert_eq!(supply.tip_announced_difficulty, 4);
+
+    let latest: serde_json::Value = node.get("/blocks/latest").json().expect("latest json");
+    assert!(latest.get("available_supply").is_none());
+    assert_eq!(latest["cumulative_work"], "0");
+    assert_eq!(latest["work_credit"], "0");
+    assert_eq!(latest["solved_difficulty"], 0);
+    assert_eq!(latest["announced_difficulty"], 4);
+    let summary: BlockSummary = serde_json::from_value(latest).expect("typed BlockSummary");
+    assert_eq!(summary.hash, genesis_hash);
+    assert_eq!(summary.locked_supply, "1000000");
+
+    let body: Block = node
+        .get(&format!("/blocks/{}/body", hex::encode(genesis_hash)))
+        .json()
+        .expect("block body json");
+    assert_eq!(body, genesis);
+    let missing_body = node.get(&format!("/blocks/{}/body", "cd".repeat(32)));
+    assert_eq!(missing_body.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let settlement: TransactionSettlement = node
+        .get(&format!(
+            "/transactions/{}/settlement",
+            hex::encode(genesis_tx_hash)
+        ))
+        .json()
+        .expect("settlement json");
+    assert!(settlement.canonical);
+    assert_eq!(settlement.block_hash, Some(genesis_hash));
+    assert_eq!(settlement.confirmations, 1);
+    assert_eq!(settlement.credited_work, "0");
+    assert_eq!(settlement.included_height, Some(0));
+
+    let unknown = node.get(&format!("/transactions/{}/settlement", "ab".repeat(32)));
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: serde_json::Value = unknown.json().expect("settlement error json");
+    assert_eq!(body["code"], "transaction_not_found");
+
+    let duplicate = node.post_json("/blocks", &genesis);
+    assert_eq!(duplicate.status(), reqwest::StatusCode::OK);
+    let submission: BlockSubmission = duplicate.json().expect("submission json");
+    assert_eq!(submission.block_hash, genesis_hash);
+    assert_eq!(submission.status, BlockSubmissionStatus::Duplicate);
+    assert_eq!(submission.tip_hash, genesis_hash);
+    assert_eq!(submission.height, 0);
+    assert!(submission.canonical);
+
+    let mut unsupported = genesis.clone();
+    unsupported.version = Version::TWO;
+    let rejected = node.post_json("/blocks", &unsupported);
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = rejected.json().expect("block rejection json");
+    assert_eq!(body["code"], "invalid_request");
+}
+
+#[test]
+#[ignore = "end-to-end: spawns a helm node"]
+fn api_branch_switch_updates_settlement_supply_and_orphans() {
+    let node = Node::start("64", &[]);
+    let profile = NetworkProfile::pilot();
+    let genesis = profile.genesis_block();
+    let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
+    let x_sk = [61u8; 32];
+    let x_pk = keypair(&x_sk).verifying_key().to_bytes();
+    let x1 = signed_block(
+        profile.genesis_hash,
+        profile.initial_mask,
+        genesis_lead,
+        &x_sk,
+        999_000,
+        profile.initial_mask,
+        Output::new_v1(1_000, &x_pk, &[0x11; 32]),
+    );
+    let x1_hash = x1.header().hash();
+    let x1_tx_hash = hex::encode(x1.transactions[0].hash());
+
+    let response = node.post_json("/blocks", &x1);
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let submitted: BlockSubmission = response.json().expect("submission json");
+    assert_eq!(submitted.status, BlockSubmissionStatus::Accepted);
+    assert!(submitted.canonical);
+    assert_eq!(submitted.tip_hash, x1_hash);
+    assert_eq!(submitted.height, 1);
+
+    let info: NodeInfo = node.get("/info").json().expect("info json");
+    assert_eq!(info.tip_height, 1);
+    assert_eq!(info.cumulative_work, "16");
+    assert_eq!(info.tip_solved_difficulty, 4);
+    assert_eq!(info.tip_announced_difficulty, 4);
+    assert_eq!(info.locked_supply, "999000");
+    assert_eq!(info.outside_pool, "1000");
+    assert_eq!(info.historical_available_supply, "1000");
+
+    let settlement: TransactionSettlement = node
+        .get(&format!("/transactions/{x1_tx_hash}/settlement"))
+        .json()
+        .expect("x1 settlement json");
+    assert!(settlement.canonical);
+    assert_eq!(settlement.block_hash, Some(x1_hash));
+    assert_eq!(settlement.confirmations, 1);
+    assert_eq!(settlement.credited_work, "16");
+    assert_eq!(settlement.included_height, Some(1));
+
+    let pending = Transaction::new(
+        vec![],
+        vec![Output::to_address(
+            Version::ONE,
+            0,
+            &address(&[9u8; 32]),
+            &[0x55; 32],
+        )],
+    );
+    assert_eq!(
+        node.post_json("/transactions", &pending).status(),
+        reqwest::StatusCode::CREATED
+    );
+    let pending_hash = hex::encode(pending.hash());
+    let pending_settlement: TransactionSettlement = node
+        .get(&format!("/transactions/{pending_hash}/settlement"))
+        .json()
+        .expect("pending settlement json");
+    assert!(!pending_settlement.canonical);
+    assert_eq!(pending_settlement.block_hash, None);
+    assert_eq!(pending_settlement.confirmations, 0);
+    assert_eq!(pending_settlement.credited_work, "0");
+    assert_eq!(pending_settlement.included_height, None);
+
+    // Build a competing equal-work branch and extend it to become heavier.
+    let y_sk = [62u8; 32];
+    let y_pk = keypair(&y_sk).verifying_key().to_bytes();
+    let y1 = signed_block(
+        profile.genesis_hash,
+        profile.initial_mask,
+        genesis_lead,
+        &y_sk,
+        998_000,
+        profile.initial_mask,
+        Output::new_v1(2_000, &y_pk, &[0x22; 32]),
+    );
+    let y1_hash = y1.header().hash();
+    let retained: BlockSubmission = node
+        .post_json("/blocks", &y1)
+        .json()
+        .expect("retained submission json");
+    assert_eq!(retained.status, BlockSubmissionStatus::Accepted);
+    assert!(!retained.canonical);
+    assert_eq!(retained.tip_hash, x1_hash);
+    assert_eq!(retained.height, 1);
+
+    let y1_lead = OutputId::new(y1.transactions[0].hash(), 0);
+    let y2 = signed_block(
+        y1_hash,
+        profile.initial_mask,
+        y1_lead,
+        &y_sk,
+        997_000,
+        profile.initial_mask,
+        Output::new_v1(1_000, &y_pk, &[0x33; 32]),
+    );
+    let y2_hash = y2.header().hash();
+    let switched: BlockSubmission = node
+        .post_json("/blocks", &y2)
+        .json()
+        .expect("switch submission json");
+    assert_eq!(switched.status, BlockSubmissionStatus::Accepted);
+    assert!(switched.canonical);
+    assert_eq!(switched.tip_hash, y2_hash);
+    assert_eq!(switched.height, 2);
+
+    let info: NodeInfo = node.get("/info").json().expect("switched info json");
+    assert_eq!(info.tip_hash, y2_hash);
+    assert_eq!(info.tip_height, 2);
+    assert_eq!(info.cumulative_work, "32");
+    assert_eq!(info.locked_supply, "997000");
+    assert_eq!(info.outside_pool, "3000");
+    assert_eq!(info.historical_available_supply, "3000");
+    let supply: SupplyInfo = node.get("/supply").json().expect("switched supply json");
+    assert_eq!(supply.tip_hash, y2_hash);
+    assert_eq!(supply.cumulative_work, "32");
+    assert_eq!(supply.locked_supply, "997000");
+    assert_eq!(supply.outside_pool, "3000");
+    assert_eq!(supply.historical_available_supply, "3000");
+
+    let latest: BlockSummary = node
+        .get("/blocks/latest")
+        .json()
+        .expect("switched latest block json");
+    assert_eq!(latest.hash, y2_hash);
+    assert_eq!(latest.height, 2);
+    assert_eq!(latest.cumulative_work, "32");
+    assert_eq!(latest.work_credit, "16");
+
+    let orphaned: TransactionSettlement = node
+        .get(&format!("/transactions/{x1_tx_hash}/settlement"))
+        .json()
+        .expect("orphaned settlement json");
+    assert!(!orphaned.canonical);
+    assert_eq!(orphaned.block_hash, Some(x1_hash));
+    assert_eq!(orphaned.confirmations, 0);
+    assert_eq!(orphaned.credited_work, "0");
+    assert_eq!(orphaned.included_height, Some(1));
+
+    let y1_tx_hash = hex::encode(y1.transactions[0].hash());
+    let canonical_y1: TransactionSettlement = node
+        .get(&format!("/transactions/{y1_tx_hash}/settlement"))
+        .json()
+        .expect("canonical y1 settlement json");
+    assert!(canonical_y1.canonical);
+    assert_eq!(canonical_y1.block_hash, Some(y1_hash));
+    assert_eq!(canonical_y1.confirmations, 2);
+    assert_eq!(canonical_y1.credited_work, "32");
+    assert_eq!(canonical_y1.included_height, Some(1));
+
+    let pending_after: TransactionSettlement = node
+        .get(&format!("/transactions/{pending_hash}/settlement"))
+        .json()
+        .expect("pending after switch settlement json");
+    assert!(!pending_after.canonical);
+    assert_eq!(pending_after.block_hash, None);
+    assert_eq!(pending_after.credited_work, "0");
 }
 
 #[test]

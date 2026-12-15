@@ -107,7 +107,8 @@ Stage 1 adds:
 - Transaction status, lookup, unspent outputs, validation, planning, and sighash.
 - Address balance, UTXOs, and V1/V2/V3 reads, plus address derivation.
 - Fee estimation and mempool statistics.
-- Latest block and block-by-hash reads.
+- Latest block and block-by-hash reads, full block bodies, candidate block
+  submission, canonical settlement, and exact Mint Pool supply snapshots.
 - JSON error envelopes, request IDs, CORS, per-IP rate limiting, body limits,
   and timeouts.
 - A mempool spend index with fee-rate conflict priority and mining selection by
@@ -131,10 +132,15 @@ cargo test -p helm --test api -- --ignored
 
 ## Notes
 - The node reads configuration from [.env](./.env.template) or environment variables.
-- Use `helm-cli` to inspect peers, construct and broadcast transactions:
+- Use `helm-cli` to inspect exact node, supply, settlement, and block values, or to construct and broadcast transactions:
 ```sh
 cargo run -p helm-cli -- --help
+cargo run -p helm-cli -- http://127.0.0.1:3000 supply
+cargo run -p helm-cli -- http://127.0.0.1:3000 settlement <tx_hash>
+cargo run -p helm-cli -- http://127.0.0.1:3000 block latest
 ```
+- Run repeatable multi-node experiments with `helm-experiment`; see
+  [docs/experiments/README.md](./docs/experiments/README.md).
 
 ## Resources
 - [Bitcoin Whitepaper](https://bitcoin.org/bitcoin.pdf)

@@ -743,7 +743,6 @@ mod tests {
                 hash: [0; 32],
                 prev_block_hash: [0; 32],
                 height: 0,
-                available_supply: 0,
                 outside_pool: 0,
                 lead_output,
                 cumulative_work: crate::CumulativeWork::ZERO,
@@ -770,7 +769,6 @@ mod tests {
                 hash: [0; 32],
                 prev_block_hash: [0; 32],
                 height: 1,
-                available_supply: 0,
                 outside_pool: 0,
                 lead_output: OutputId::new([0xFF; 32], 0), // won't match any real input
                 cumulative_work: crate::CumulativeWork::ZERO,

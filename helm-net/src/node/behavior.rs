@@ -1,11 +1,14 @@
 use crate::protocol::{SyncRequest, SyncResponse};
-use libp2p::{gossipsub, mdns, request_response, swarm::NetworkBehaviour};
+use libp2p::{
+    gossipsub, mdns, request_response,
+    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
+};
 
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "EuppBehaviourEvent")]
 pub struct EuppBehaviour {
     pub gossipsub: gossipsub::Behaviour,
-    pub mdns: mdns::tokio::Behaviour,
+    pub mdns: Toggle<mdns::tokio::Behaviour>,
     pub sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
 }
 
