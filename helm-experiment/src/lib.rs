@@ -7,9 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod dispute;
 pub mod harness;
 pub mod manifest;
 pub mod pacing;
+pub mod sponsorship;
 
 /// Harness error with a human-readable context message.
 #[derive(Debug)]
@@ -122,6 +124,24 @@ struct RunArgs {
     #[arg(long)]
     drop_at_ms: Option<u64>,
 
+    /// Fee amount for a workload Transaction created after each payout Block.
+    #[arg(long, default_value_t = 0)]
+    fee_demand: u64,
+
+    /// Amount reserved from each payout and contributed as an ordinary Input
+    /// to the next Block's Mint Pool.
+    #[arg(long, default_value_t = 0)]
+    contribution: u64,
+
+    /// Dispute-window scenario: do not publish the newer channel state, so the
+    /// old state expires and settles (watchtower miss).
+    #[arg(long, default_value_t = false)]
+    dispute_miss: bool,
+
+    /// Sponsorship scenario plan: all|baseline|exact|pool|alternative|coordinated|bounds.
+    #[arg(long, default_value = "all")]
+    sponsor_mode: String,
+
     /// Output directory for manifests, observations, summaries, logs, and blocks.
     #[arg(long)]
     out: PathBuf,
@@ -143,6 +163,10 @@ pub struct RunConfig {
     pub miners: Vec<manifest::MinerConfig>,
     pub delays_ms: Vec<u64>,
     pub drop_at_ms: Option<u64>,
+    pub fee_demand: u64,
+    pub contribution: u64,
+    pub dispute_miss: bool,
+    pub sponsor_mode: String,
     pub out: PathBuf,
 }
 
@@ -361,6 +385,19 @@ fn build_config(args: RunArgs) -> Result<RunConfig, HarnessError> {
         miners,
         delays_ms,
         drop_at_ms: args.drop_at_ms,
+        fee_demand: args.fee_demand,
+        contribution: args.contribution,
+        dispute_miss: args.dispute_miss,
+        sponsor_mode: match args.sponsor_mode.as_str() {
+            "all" | "baseline" | "exact" | "pool" | "alternative" | "coordinated" | "bounds" => {
+                args.sponsor_mode.clone()
+            }
+            other => {
+                return Err(HarnessError::msg(format!(
+                    "invalid --sponsor-mode `{other}` (expected all, baseline, exact, pool, alternative, coordinated, or bounds)"
+                )));
+            }
+        },
         out: args.out,
     })
 }
@@ -428,6 +465,23 @@ mod tests {
         assert_eq!(config.miners[0].weight_bps, 6000);
         assert_eq!(config.miners[0].fee_threshold, Some(1000));
         assert!((config.miners[0].cost_rate - 0.25).abs() < 1e-12);
+        assert_eq!(config.fee_demand, 0);
+        assert_eq!(config.contribution, 0);
+        let mut workload = base_args();
+        workload.extend([
+            "--fee-demand".into(),
+            "1000".into(),
+            "--contribution".into(),
+            "500".into(),
+        ]);
+        let workload = parse_run_args(&workload).unwrap();
+        assert_eq!(workload.fee_demand, 1000);
+        assert_eq!(workload.contribution, 500);
+        assert!(!workload.dispute_miss);
+        assert_eq!(workload.sponsor_mode, "all");
+        let mut invalid_mode = base_args();
+        invalid_mode.extend(["--sponsor-mode".into(), "unknown".into()]);
+        assert!(parse_run_args(&invalid_mode).is_err());
         assert_eq!(
             config.profile.network_id,
             NetworkProfile::pilot().network_id

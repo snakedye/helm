@@ -32,9 +32,19 @@ the `helm` binary built from the same revision.
 Options:
 
 - `--scenario smoke|miner-monetary|fork-recovery|dispute-window|sponsorship`.
-  `smoke` is fully implemented here. The other four names create isolated runs,
-  manifests, observations, and summaries as controller skeletons; their
-  comparison controllers and fixtures are implemented by #96–#99.
+  `smoke` and `miner-monetary` are implemented; `miner-monetary` uses the
+  utility strategy `R(d') - cost_rate * 2^d'`, seeded logical pacing, real
+  signed Blocks, mempool Fee inclusion, optional `--fee-demand` workload
+  Transactions, and optional `--contribution` ordinary Mint Pool inputs.
+  `fork-recovery` is also implemented: it records the 90% rate drop, inherited
+  Difficulty, first post-drop Block and lower-Difficulty recovery (or explicit
+  `no_recovery`), branch switches, validation latency, and winning-branch
+  convergence. `dispute-window` uses the D3 fixture to publish update/settlement
+  transactions through node Mempool/admission and records expiry, watchtower
+  response/miss, and Fee conditions. `sponsorship` funds Version 2
+  exact-Mask/pool-balance offers, records claimed/rejected/unclaimed outcomes,
+  and compares unsponsored, independent, equal-Difficulty, coordinated,
+  conflicting, and bounds-invalid plans.
 - `--profile helm-revised-pilot-v1|file:<profile.json>` selects a distinct
   revised experimental profile; the resolved canonical profile JSON and derived
   `network_id`/`genesis_hash` are recorded in every manifest. `legacy` and
@@ -53,12 +63,23 @@ Options:
   `node<index>=<ms>` and `node=<index>=<ms>` forms are also accepted.
   Omitted nodes use `0`.
 - `--drop-at-ms <logical-ms>` records the fork-recovery 90% hash-rate drop time.
+- `--fee-demand <u64>` (default 0) broadcasts a fee-paying workload Transaction
+  after each canonical miner payout; miners with `fee_threshold` include only
+  Transactions at or above that fee. `0` disables workload Fee demand.
+- `--contribution <u64>` (default 0) reserves that amount from each payout and
+  spends it as an ordinary Mining Transaction Input in the next canonical
+  Block, replenishing the Mint Pool. `0` disables contributions.
+- `--dispute-miss` (default false) omits the newer channel state in
+  `dispute-window`, so the old state expires and settles (watchtower miss).
+- `--sponsor-mode all|baseline|exact|pool|alternative|coordinated|bounds`
+  selects the `sponsorship` offer plan (default `all`).
 - `--out <run-dir>` must be fresh or empty.
 
 Per-repetition commands for the remaining comparisons use the same structure:
 
 ```bash
-# miner-monetary (#96)
+# miner-monetary (#96) -- published run and full command matrix:
+# docs/experiments/miner-monetary-2026-12-15/README.md
 ./target/debug/helm-experiment run --scenario miner-monetary \
   --profile helm-revised-pilot-v1 --node-bin ./target/debug/helm \
   --nodes 2 --duration-secs 60 --seed 21 --repetitions 3 \
@@ -163,8 +184,9 @@ the run directory), `canonical`, and when known `height`, `cumulative_work`,
 Other events include `node_ready`, `node_connected`, `miner_funded`,
 `tx_submitted`, `tx_confirmed`, `supply_snapshot` (height, Tip hash, exact
 cumulative work, solved/announced Difficulty, monetary values as strings),
-`scenario_skeleton`, and `error`. HTTP `duration_ms` fields are recorded where
-applicable for latency statistics.
+scenario-specific offer/fork/dispute/settlement events, `final_snapshot`,
+`winning_branch_agreement`, `block_propagated`, and `error`. HTTP `duration_ms`
+fields are recorded where applicable for latency statistics.
 
 ## Pacing model and environmental assumptions
 
@@ -199,6 +221,27 @@ applicable for latency statistics.
    expected to vary across local runs.
 4. Inspect raw evidence: `observations.jsonl` events plus the referenced
    `blocks/<hash>.json` bodies. `summary.json` is derived from the raw JSONL.
+
+## Published comparisons
+
+- [`miner-monetary-2026-12-15/`](miner-monetary-2026-12-15/README.md): #96
+  comparison 1 (miner size/weight, cost, starting Mask, delay, Fee demand) and
+  comparison 2 (Reward Curve cap/slope, 50% draws, Fee demand, ordinary
+  contributions, mixed Fee recycling), with two seeded repetitions per case,
+  raw manifests/observations/summaries/blocks, commands, uncertainty, and the
+  fixed-hash-share model failure discussion.
+- [`fork-recovery-2026-12-15/`](fork-recovery-2026-12-15/README.md): #97
+  baseline vs 90% hash-rate drop at Difficulty ceilings 8, 12, and 16, with
+  recovery/no-recovery outcomes, branch-switch and propagation/validation
+  observations, uncertainty, and raw evidence.
+- [`dispute-window-2026-12-15/`](dispute-window-2026-12-15/README.md): #98
+  D3 fixture baseline, low-Difficulty burst, higher Fee demand, and
+  watchtower miss, with expiry/response measurements, Fee-replacement and
+  same-block constraints, and raw evidence.
+- [`sponsorship-2026-12-15/`](sponsorship-2026-12-15/README.md): #99
+  unsponsored baseline, exact-Mask, equal-Difficulty alternative,
+  pool-balance, coordinated compatible/conflicting, bounds-invalid, and
+  combined all-offer plans with raw offer/decision/claim observations.
 
 ## Published smoke run
 

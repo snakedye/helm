@@ -3,6 +3,7 @@
 //! Cadence uses a logical millisecond clock and seeded exponential intervals,
 //! independent of wall-clock scheduling noise.
 
+use helm_core::{Hash, NetworkProfile};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 /// Hash-rate drop factor for the fork-recovery scenario (90% drop).
@@ -31,10 +32,61 @@ pub fn interval_ms(rate_per_sec: f64, difficulty: u16, uniform: f64) -> u64 {
     let mean_ms = 1_000.0 * 2_f64.powi(difficulty as i32) / rate_per_sec;
     let delta = -((1.0 - u).ln()) * mean_ms;
     if delta.is_finite() && delta >= 0.0 {
-        delta.round().min(u64::MAX as f64) as u64
+        (delta.round() as u64).max(1)
     } else {
         u64::MAX
     }
+}
+
+/// Choose the next Mask Difficulty from the miner utility model:
+/// maximize `R(d') - cost_rate * 2^d'` for allowed `d'`, lowest on ties.
+pub fn choose_next_difficulty(
+    profile: &NetworkProfile,
+    solved_difficulty: u16,
+    cost_rate: f64,
+) -> u16 {
+    let upper = profile
+        .max_difficulty
+        .min(solved_difficulty.saturating_add(profile.max_increase));
+    let mut best_difficulty = 0u16;
+    let mut best_utility = f64::NEG_INFINITY;
+    for difficulty in 0..=upper {
+        let reward = profile.reward(difficulty) as f64;
+        let cost = cost_rate * 2f64.powi(difficulty as i32);
+        let utility = reward - cost;
+        if utility > best_utility {
+            best_utility = utility;
+            best_difficulty = difficulty;
+        }
+    }
+    best_difficulty
+}
+
+/// Build a deterministic Mask with `difficulty` set bits, taking bit positions
+/// from `base_mask` first (so distinct starting Masks yield distinct patterns).
+pub fn mask_for_difficulty(base_mask: &Hash, difficulty: u16) -> Hash {
+    let mut selected = Vec::with_capacity(difficulty as usize);
+    for bit in 0..256usize {
+        if selected.len() >= difficulty as usize {
+            break;
+        }
+        if base_mask[bit / 8] & (1 << (7 - (bit % 8))) != 0 {
+            selected.push(bit);
+        }
+    }
+    for bit in 0..256usize {
+        if selected.len() >= difficulty as usize {
+            break;
+        }
+        if !selected.contains(&bit) {
+            selected.push(bit);
+        }
+    }
+    let mut mask = [0u8; 32];
+    for bit in selected {
+        mask[bit / 8] |= 1 << (7 - (bit % 8));
+    }
+    mask
 }
 
 /// Per-miner deterministic logical scheduler.
@@ -88,6 +140,12 @@ impl MinerClock {
     pub fn current_at_ms(&self) -> u64 {
         self.next_at_ms
     }
+
+    /// Reschedule the next attempt from `now_ms` for a branch at Difficulty `d`.
+    pub fn reset_from(&mut self, now_ms: u64, difficulty: u16) -> u64 {
+        self.next_at_ms = now_ms;
+        self.schedule_next(difficulty)
+    }
 }
 
 /// Hash attempts a real bounded Nonce search may try for Difficulty `d`.
@@ -130,6 +188,47 @@ mod tests {
         assert_eq!(seq_a, seq_b);
         assert_ne!(seq_a, seq_c);
         assert!(seq_a.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn utility_strategy_prefers_reward_then_lowest_cost_and_mask_patterns() {
+        let profile = NetworkProfile::pilot();
+        // Zero cost pushes to the allowed upper bound.
+        assert_eq!(choose_next_difficulty(&profile, 4, 0.0), 6);
+        // Very high cost falls to Difficulty zero.
+        assert_eq!(choose_next_difficulty(&profile, 8, 100_000.0), 0);
+        // Intermediate cost selects a lower Difficulty than the upper bound.
+        let mid = choose_next_difficulty(&profile, 8, 50.0);
+        assert!(mid > 0 && mid < 10);
+        // R(0)=0 and any positive cost makes every positive Difficulty negative.
+        assert_eq!(choose_next_difficulty(&profile, 2, 10_000.0), 0);
+
+        let base = {
+            let mut mask = [0u8; 32];
+            mask[0] = 0x0f;
+            mask
+        };
+        let generated = mask_for_difficulty(&base, 6);
+        assert_eq!(helm_core::mask_difficulty(&generated), 6);
+        assert_eq!(mask_for_difficulty(&base, 0), [0u8; 32]);
+        let alt_base = {
+            let mut mask = [0u8; 32];
+            mask[1] = 0x0f;
+            mask
+        };
+        assert_ne!(
+            mask_for_difficulty(&base, 4),
+            mask_for_difficulty(&alt_base, 4)
+        );
+    }
+
+    #[test]
+    fn reset_schedule_advances_from_logical_clock() {
+        let mut clock = MinerClock::new(3, 0, "m0", 100.0);
+        let first = clock.reset_from(0, 1);
+        assert!(first >= 1);
+        let second = clock.reset_from(500, 1);
+        assert!(second > 500);
     }
 
     #[test]

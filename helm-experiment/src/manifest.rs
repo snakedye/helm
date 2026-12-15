@@ -206,6 +206,7 @@ pub struct Summary {
     pub final_outside_pool: Option<String>,
     pub final_historical_available_supply: Option<String>,
     pub latency_ms: Option<Stats>,
+    pub scenario_metrics: serde_json::Value,
     pub qualitative: Vec<String>,
 }
 
@@ -271,9 +272,21 @@ pub fn summarize(run_dir: &Path, manifest: &Manifest) -> Result<Summary, Harness
         final_outside_pool: None,
         final_historical_available_supply: None,
         latency_ms: None,
+        scenario_metrics: serde_json::json!({}),
         qualitative: Vec::new(),
     };
     let mut latencies = Vec::new();
+    let mut payout_acc: BTreeMap<String, (u64, f64, f64, f64)> = BTreeMap::new();
+    let mut difficulty_trajectory = Vec::new();
+    let mut supply_trajectory = Vec::new();
+    let mut offer_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut branch_switches = 0u64;
+    let mut fork_recovery = serde_json::Map::new();
+    let mut agreement_checks = 0u64;
+    let mut agreements = 0u64;
+    let mut dispute_window = serde_json::Map::new();
+    let mut propagation_ms = Vec::new();
+    let mut last_elapsed_ms = 0u64;
     for (line_no, line) in reader.lines().enumerate() {
         let line =
             line.map_err(|err| HarnessError::msg(format!("read observations line: {err}")))?;
@@ -291,6 +304,9 @@ pub fn summarize(run_dir: &Path, manifest: &Manifest) -> Result<Summary, Harness
             .and_then(|value| value.as_str())
             .unwrap_or("unknown")
             .to_string();
+        if let Some(elapsed) = record.get("elapsed_ms").and_then(|v| v.as_u64()) {
+            last_elapsed_ms = last_elapsed_ms.max(elapsed);
+        }
         *summary.event_counts.entry(event.clone()).or_insert(0) += 1;
         let payload = record
             .get("payload")
@@ -319,6 +335,13 @@ pub fn summarize(run_dir: &Path, manifest: &Manifest) -> Result<Summary, Harness
                 if let Some(work) = string_field(&payload, "cumulative_work") {
                     summary.final_cumulative_work = Some(work);
                 }
+                difficulty_trajectory.push(serde_json::json!({
+                    "elapsed_ms": record.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                    "height": number_field(&payload, "height"),
+                    "block_hash": string_field(&payload, "block_hash"),
+                    "solved_difficulty": number_field(&payload, "solved_difficulty"),
+                    "announced_difficulty": number_field(&payload, "announced_difficulty"),
+                }));
             }
             "supply_snapshot" => {
                 if let Some(height) = number_field(&payload, "height") {
@@ -339,13 +362,235 @@ pub fn summarize(run_dir: &Path, manifest: &Manifest) -> Result<Summary, Harness
                 if let Some(historical) = string_field(&payload, "historical_available_supply") {
                     summary.final_historical_available_supply = Some(historical);
                 }
+                supply_trajectory.push(serde_json::json!({
+                    "elapsed_ms": record.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                    "height": number_field(&payload, "height"),
+                    "tip_hash": string_field(&payload, "tip_hash"),
+                    "locked_supply": string_field(&payload, "locked_supply"),
+                    "outside_pool": string_field(&payload, "outside_pool"),
+                    "historical_available_supply": string_field(&payload, "historical_available_supply"),
+                }));
             }
-            "tx_submitted" => summary.tx_submitted += 1,
+            "final_snapshot" => {
+                if let Some(height) = number_field(&payload, "height") {
+                    summary.max_height = summary.max_height.max(height as u64);
+                }
+                if let Some(hash) = string_field(&payload, "tip_hash") {
+                    summary.final_tip_hash = Some(hash);
+                }
+                if let Some(work) = string_field(&payload, "cumulative_work") {
+                    summary.final_cumulative_work = Some(work);
+                }
+                if let Some(locked) = string_field(&payload, "locked_supply") {
+                    summary.final_locked_supply = Some(locked);
+                }
+                if let Some(outside) = string_field(&payload, "outside_pool") {
+                    summary.final_outside_pool = Some(outside);
+                }
+                if let Some(historical) = string_field(&payload, "historical_available_supply") {
+                    summary.final_historical_available_supply = Some(historical);
+                }
+            }
+            "block_propagated" => {
+                if let Some(delay) = number_field(&payload, "delay_ms") {
+                    propagation_ms.push(delay);
+                }
+            }
+            "miner_payout" => {
+                let miner = string_field(&payload, "miner").unwrap_or_else(|| "unknown".into());
+                let amount = number_field(&payload, "amount").unwrap_or(0.0);
+                let entry = payout_acc.entry(miner).or_insert((0, 0.0, 0.0, 0.0));
+                entry.0 += 1;
+                entry.1 += amount;
+                entry.2 += amount * amount;
+                entry.3 = entry.3.max(amount);
+            }
+            "branch_switch" => branch_switches += 1,
+            "hash_rate_drop" => {
+                fork_recovery.insert(
+                    "drop_at_ms".into(),
+                    payload
+                        .get("drop_at_ms")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "inherited_difficulty".into(),
+                    payload
+                        .get("inherited_difficulty")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            "post_drop_first_block" => {
+                fork_recovery.insert(
+                    "first_post_drop_ms".into(),
+                    payload
+                        .get("wait_ms")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "first_post_drop_block".into(),
+                    payload
+                        .get("block_hash")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "first_post_drop_solved_difficulty".into(),
+                    payload
+                        .get("solved_difficulty")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "first_post_drop_announced_difficulty".into(),
+                    payload
+                        .get("announced_difficulty")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            "recovery_lower_difficulty" => {
+                fork_recovery.insert(
+                    "recovered_lower_difficulty".into(),
+                    serde_json::Value::Bool(true),
+                );
+                fork_recovery.insert(
+                    "recovery_lower_ms".into(),
+                    payload
+                        .get("wait_ms")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "recovery_solved_difficulty".into(),
+                    payload
+                        .get("solved_difficulty")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "recovery_block".into(),
+                    payload
+                        .get("block_hash")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            "no_recovery" => {
+                fork_recovery.insert(
+                    "recovered_lower_difficulty".into(),
+                    serde_json::Value::Bool(false),
+                );
+                fork_recovery.insert("no_recovery".into(), serde_json::Value::Bool(true));
+                fork_recovery.insert(
+                    "no_recovery_reason".into(),
+                    serde_json::Value::String("no lower-Difficulty Block before duration".into()),
+                );
+                fork_recovery.insert(
+                    "blocks_since_drop".into(),
+                    payload
+                        .get("blocks_since_drop")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                fork_recovery.insert(
+                    "first_post_drop_recorded".into(),
+                    payload
+                        .get("first_post_drop_recorded")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            "winning_branch_agreement" => {
+                agreement_checks += 1;
+                if payload.get("agreed") == Some(&serde_json::Value::Bool(true)) {
+                    agreements += 1;
+                }
+            }
+            event
+                if matches!(
+                    event,
+                    "dispute_started"
+                        | "newer_state_included"
+                        | "dispute_expiry"
+                        | "newer_state_expiry"
+                        | "watchtower_miss"
+                        | "settlement_rejected_early"
+                        | "settlement_included"
+                        | "channel_funded"
+                        | "channel_tx_submitted"
+                        | "watchtower_update_submitted"
+                        | "settlement_submitted"
+                ) =>
+            {
+                if matches!(
+                    event,
+                    "channel_tx_submitted" | "watchtower_update_submitted" | "settlement_submitted"
+                ) {
+                    summary.tx_submitted += 1;
+                }
+                if event == "settlement_included" {
+                    summary.tx_confirmed += 1;
+                }
+                dispute_window.insert(event.to_string(), payload.clone());
+            }
+            event if event.starts_with("offer_") || event.starts_with("dispute_") => {
+                *offer_counts.entry(event.to_string()).or_insert(0) += 1;
+            }
+            "tx_submitted" | "fee_tx_submitted" => summary.tx_submitted += 1,
             "tx_confirmed" => summary.tx_confirmed += 1,
             _ => {}
         }
     }
     summary.latency_ms = stats(latencies);
+    let payouts: serde_json::Map<String, serde_json::Value> = payout_acc
+        .into_iter()
+        .map(|(miner, (count, total, sum_sq, max))| {
+            let mean = total / count as f64;
+            let variance = if count > 1 {
+                ((sum_sq / count as f64) - mean * mean).max(0.0) * count as f64 / (count - 1) as f64
+            } else {
+                0.0
+            };
+            (
+                miner,
+                serde_json::json!({
+                    "count": count,
+                    "total": total,
+                    "mean": mean,
+                    "variance": variance,
+                    "max": max,
+                }),
+            )
+        })
+        .collect();
+    let canonical_work_per_sec = summary
+        .final_cumulative_work
+        .as_ref()
+        .and_then(|work| work.parse::<f64>().ok())
+        .map(|work| work / manifest.duration_secs.max(1) as f64);
+    let propagation_stats = stats(propagation_ms.clone());
+    summary.scenario_metrics = serde_json::json!({
+        "miner_payouts": payouts,
+        "difficulty_trajectory": difficulty_trajectory,
+        "supply_trajectory": supply_trajectory,
+        "event_counts": summary.event_counts,
+        "offer_or_dispute_events": offer_counts,
+        "branch_switches": branch_switches,
+        "fork_recovery": if fork_recovery.is_empty() { serde_json::Value::Null } else { serde_json::Value::Object(fork_recovery) },
+        "winning_branch_agreement": {
+            "checked": agreement_checks,
+            "agreed": agreements,
+            "all_agreed": agreement_checks > 0 && agreement_checks == agreements,
+        },
+        "dispute_window": if dispute_window.is_empty() { serde_json::Value::Null } else { serde_json::Value::Object(dispute_window) },
+        "canonical_work_per_sec": canonical_work_per_sec,
+        "logical_elapsed_ms": last_elapsed_ms,
+        "propagation_ms": propagation_stats,
+    });
     summary.qualitative.push(format!(
         "{}: {} block(s) submitted, {} retained, {} rejected, {} Tip change(s), {} confirmed tx(s)",
         manifest.status.as_str(),
@@ -415,6 +660,15 @@ fn render_summary_markdown(summary: &Summary, manifest: &Manifest) -> String {
     out.push_str("## Event counts\n\n| Event | Count |\n|---|---:|\n");
     for (event, count) in &summary.event_counts {
         out.push_str(&format!("| `{event}` | {count} |\n"));
+    }
+    if summary
+        .scenario_metrics
+        .as_object()
+        .is_some_and(|map| !map.is_empty())
+    {
+        out.push_str("\n## Scenario metrics\n\n```json\n");
+        out.push_str(&serde_json::to_string_pretty(&summary.scenario_metrics).unwrap_or_default());
+        out.push_str("\n```\n");
     }
     out.push_str("\n## Qualitative outcomes\n\n");
     for line in &summary.qualitative {
