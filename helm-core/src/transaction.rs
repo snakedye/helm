@@ -581,13 +581,23 @@ fn amount_u64(total: u128) -> Result<u64, TransactionError> {
     u64::try_from(total).map_err(|_| TransactionError::AmountOverflow)
 }
 
-pub(crate) fn ensure_unique_spends(
-    output_ids: impl IntoIterator<Item = OutputId>,
+pub(crate) fn ensure_unique_spends<'a>(
+    output_ids: impl IntoIterator<Item = &'a OutputId>,
 ) -> Result<(), TransactionError> {
-    let mut spent = HashSet::new();
-    for output_id in output_ids {
+    let mut ids = output_ids.into_iter();
+    let Some(first) = ids.next() else {
+        return Ok(());
+    };
+    let Some(second) = ids.next() else {
+        return Ok(());
+    };
+    // Borrow the IDs for the duration of this check. The common single
+    // Input case needs no set at all.
+    let mut spent = HashSet::with_capacity(2 + ids.size_hint().0);
+    spent.insert(first);
+    for output_id in std::iter::once(second).chain(ids) {
         if !spent.insert(output_id) {
-            return Err(TransactionError::DoubleSpend(output_id));
+            return Err(TransactionError::DoubleSpend(*output_id));
         }
     }
     Ok(())
@@ -601,6 +611,10 @@ impl Transaction {
 
     /// Calculates the hash of the transaction.
     pub fn hash(&self) -> TransactionHash {
+        self.hash_with_nonce_blinding(false)
+    }
+
+    fn hash_with_nonce_blinding(&self, blind_nonce: bool) -> TransactionHash {
         let mut hasher = Blake2s256::new();
         // Fixed-width counts keep the Transaction Hash identical across
         // 32-bit and 64-bit targets.
@@ -612,11 +626,15 @@ impl Transaction {
             hasher.update(input.public_key);
         }
         hasher.update((self.outputs.len() as u64).to_be_bytes());
-        for output in &self.outputs {
+        for (index, output) in self.outputs.iter().enumerate() {
             hasher.update([output.version.inner()]);
             hasher.update(output.amount.to_be_bytes());
             hasher.update(output.data);
-            hasher.update(output.commitment);
+            hasher.update(if blind_nonce && index == 0 {
+                [0; 32]
+            } else {
+                output.commitment
+            });
         }
 
         hasher.finalize().into()
@@ -627,11 +645,14 @@ impl Transaction {
     /// This is leaf 0 of a block's mining tree. Blinding only
     /// `outputs[0].commitment` keeps the nonce search from changing the root.
     pub fn mining_template_hash(&self) -> TransactionHash {
-        let mut template = self.clone();
-        if let Some(lead_output) = template.outputs.first_mut() {
-            lead_output.commitment = [0; 32];
-        }
-        template.hash()
+        self.hash_with_nonce_blinding(true)
+    }
+
+    pub(crate) fn sighash_all(&self) -> Hash {
+        sighash(
+            self.inputs.iter().map(|input| &input.output_id),
+            &self.outputs,
+        )
     }
 
     /// Verifies the transaction against the canonical view in Ordinary mode.

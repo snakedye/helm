@@ -4,7 +4,7 @@
 use crate::{
     Block, BlockError, CumulativeWork, Hash, NetworkProfile, Transaction, TransactionError,
     Version,
-    block::BlockHeader,
+    block::roots_with_first,
     ledger::{BlockMetadata, Indexer},
     mask_difficulty,
     transaction::{MAX_ALLOWED, MAX_WITNESS_SIZE, Output, OutputId, ensure_unique_spends},
@@ -68,20 +68,22 @@ pub fn verify_candidate_block<L: Indexer>(
         if block != &profile.genesis_block() {
             return Err(BlockError::GenesisMismatch);
         }
-        if require_pinned_genesis && block.header().hash() != profile.genesis_hash {
+        // The pinned Genesis contains exactly one Transaction.
+        let tx_hash = block.transactions[0].hash();
+        let hash = block.header_with_root(tx_hash).hash();
+        if require_pinned_genesis && hash != profile.genesis_hash {
             return Err(BlockError::GenesisMismatch);
         }
         if parent_view.get_last_block_metadata().is_some() {
             return Err(BlockError::SecondGenesis);
         }
-        let tx_hash = block.transactions[0].hash();
         let announced_difficulty = u16::try_from(mask_difficulty(&profile.initial_mask))
             .map_err(|_| BlockError::WorkOverflow)?;
         return Ok(ValidatedBlock {
-            hash: block.header().hash(),
+            hash,
             metadata: BlockMetadata {
                 version: block.version,
-                hash: block.header().hash(),
+                hash,
                 prev_block_hash: block.prev_block_hash,
                 height: 0,
                 cumulative_work: CumulativeWork::ZERO,
@@ -96,7 +98,7 @@ pub fn verify_candidate_block<L: Indexer>(
                 fees: 0,
                 ordinary_mining_inputs: 0,
                 lead_output: OutputId::new(tx_hash, 0),
-                merkle_root: block.merkle_root(),
+                merkle_root: tx_hash,
                 cursor: None,
             },
             fees: 0,
@@ -115,7 +117,7 @@ pub fn verify_candidate_block<L: Indexer>(
         block
             .transactions
             .iter()
-            .flat_map(|tx| tx.inputs.iter().map(|input| input.output_id())),
+            .flat_map(|tx| tx.inputs.iter().map(|input| &input.output_id)),
     )?;
 
     let tx0 = &block.transactions[0];
@@ -182,27 +184,9 @@ pub fn verify_candidate_block<L: Indexer>(
             .ok_or(TransactionError::AmountOverflow)?;
     }
 
-    validate_transaction(tx0, parent_view, profile, TxValidationMode::MiningCandidate)
-        .map_err(map_mining_transaction_error)?;
-
-    let mut ordinary_mining_inputs = 0_u128;
-    for input in tx0.inputs.iter().skip(1) {
-        let output = parent_view
-            .get_output(&input.output_id())
-            .ok_or(TransactionError::MissingOutput(input.output_id()))?;
-        ordinary_mining_inputs = ordinary_mining_inputs
-            .checked_add(output.amount() as u128)
-            .ok_or(TransactionError::AmountOverflow)?;
-    }
-    let ordinary_mining_outputs =
-        tx0.outputs
-            .iter()
-            .skip(1)
-            .try_fold(0_u128, |total, output| {
-                total
-                    .checked_add(output.amount() as u128)
-                    .ok_or(TransactionError::AmountOverflow)
-            })?;
+    let (ordinary_mining_inputs, ordinary_mining_outputs) =
+        validate_transaction(tx0, parent_view, profile, TxValidationMode::MiningCandidate)
+            .map_err(map_mining_transaction_error)?;
 
     let difficulty = mask_difficulty(
         prev_lead_utxo
@@ -249,7 +233,9 @@ pub fn verify_candidate_block<L: Indexer>(
         .mask()
         .ok_or(BlockError::InvalidLutxoVersion)?;
     let nonce = lead_output.nonce().ok_or(BlockError::InvalidLutxoVersion)?;
-    let mining_root = block.mining_root();
+    let tx_hash = tx0.hash();
+    let [merkle_root, mining_root] =
+        roots_with_first(&block.transactions, [tx_hash, tx0.mining_template_hash()]);
     let solution = crate::miner::mining_solution(
         &block.prev_block_hash,
         &lead_input.public_key,
@@ -279,7 +265,7 @@ pub fn verify_candidate_block<L: Indexer>(
         .initial_supply
         .checked_sub(lead_output.amount())
         .ok_or(BlockError::ConservationError)?;
-    let header: BlockHeader = block.header();
+    let header = block.header_with_root(merkle_root);
     let hash = header.hash();
     Ok(ValidatedBlock {
         hash,
@@ -302,7 +288,7 @@ pub fn verify_candidate_block<L: Indexer>(
             net_replenishment,
             fees,
             ordinary_mining_inputs,
-            lead_output: OutputId::new(tx0.hash(), 0),
+            lead_output: OutputId::new(tx_hash, 0),
             merkle_root: header.merkle_root,
             cursor: None,
         },
@@ -321,7 +307,9 @@ fn map_mining_transaction_error(err: TransactionError) -> BlockError {
     }
 }
 
-fn validate_transaction<L: Indexer>(
+/// Return the checked ordinary Input and Output totals. For the Mining
+/// Transaction these exclude the LUTXO on both sides of the transition.
+pub(crate) fn validate_transaction<L: Indexer>(
     tx: &Transaction,
     view: &L,
     profile: &NetworkProfile,
@@ -336,7 +324,7 @@ fn validate_transaction<L: Indexer>(
     if tx.inputs.is_empty() && tx.outputs.is_empty() {
         return Err(TransactionError::MissingInputs);
     }
-    ensure_unique_spends(tx.inputs.iter().map(|input| input.output_id()))?;
+    ensure_unique_spends(tx.inputs.iter().map(|input| &input.output_id))?;
 
     match mode {
         TxValidationMode::Ordinary => validate_ordinary(tx, view, profile),
@@ -357,6 +345,7 @@ fn validate_ordinary<L: Indexer>(
         return Err(TransactionError::ReservedVersionZero);
     }
 
+    let mut vm = Vm::with_supply_semantics(view, 0, tx, profile.supply_semantics);
     let mut total_input = 0_u128;
     for (index, input) in tx.inputs.iter().enumerate() {
         let utxo = view
@@ -368,9 +357,9 @@ fn validate_ordinary<L: Indexer>(
         total_input = total_input
             .checked_add(utxo.amount() as u128)
             .ok_or(TransactionError::AmountOverflow)?;
-        validate_ordinary_condition(view, index, tx, &utxo, profile)?;
+        validate_ordinary_condition(&mut vm, index, input, &utxo)?;
     }
-    let total_output = sum_outputs(tx)?;
+    let total_output = sum_outputs(&tx.outputs)?;
     if total_output > total_input {
         return Err(TransactionError::InvalidBalance {
             total_input: u64::try_from(total_input)
@@ -413,11 +402,11 @@ fn validate_mining_candidate<L: Indexer>(
         return Err(TransactionError::LutxoPlacement);
     }
 
-    let covenant_vm = Vm::with_supply_semantics(view, 0, tx, profile.supply_semantics);
-    covenant_vm
-        .run(lutxo_covenant())
+    let mut vm = Vm::with_supply_semantics(view, 0, tx, profile.supply_semantics);
+    vm.verify_input(0, &utxo0, lutxo_covenant())
         .map_err(|_| TransactionError::UnauthorizedLutxo)?;
 
+    let mut ordinary_inputs = 0_u128;
     for (index, input) in tx.inputs.iter().enumerate().skip(1) {
         let utxo = view
             .get_output(&input.output_id())
@@ -425,45 +414,44 @@ fn validate_mining_candidate<L: Indexer>(
         if utxo.version() == Version::ZERO {
             return Err(TransactionError::LutxoPlacement);
         }
-        validate_ordinary_condition(view, index, tx, &utxo, profile)?;
+        ordinary_inputs = ordinary_inputs
+            .checked_add(utxo.amount() as u128)
+            .ok_or(TransactionError::AmountOverflow)?;
+        validate_ordinary_condition(&mut vm, index, input, &utxo)?;
     }
-    Ok((0, 0))
+    Ok((ordinary_inputs, sum_outputs(&tx.outputs[1..])?))
 }
 
 fn validate_ordinary_condition<L: Indexer>(
-    view: &L,
+    vm: &mut Vm<'_, L>,
     input_index: usize,
-    tx: &Transaction,
+    input: &crate::Input,
     utxo: &Output,
-    profile: &NetworkProfile,
 ) -> Result<(), TransactionError> {
-    let vm = Vm::with_supply_semantics(view, input_index, tx, profile.supply_semantics);
     let result = match utxo.version() {
         Version::ZERO => return Err(TransactionError::ReservedVersionZero),
-        Version::ONE => vm.run(p2pkh()),
-        Version::TWO => vm.run(utxo.data().as_slice()),
+        Version::ONE => vm.verify_input(input_index, utxo, p2pkh()),
+        Version::TWO => vm.verify_input(input_index, utxo, utxo.data()),
         Version::THREE => {
-            let input = &tx.inputs[input_index];
             if input.witness.is_empty() {
                 return Err(TransactionError::EmptyWitness);
             }
             if input.witness.len() > MAX_WITNESS_SIZE {
                 return Err(TransactionError::InvalidWitnessSize);
             }
-            vm.run(p2wsh()).and_then(|_| vm.run(&input.witness))
+            vm.verify_input(input_index, utxo, p2wsh())
+                .and_then(|_| vm.verify_input(input_index, utxo, &input.witness))
         }
         version => return Err(TransactionError::InvalidVersion(version.inner())),
     };
-    result
-        .map(|_| ())
-        .map_err(|error| TransactionError::Execution {
-            output_id: tx.inputs[input_index].output_id(),
-            error,
-        })
+    result.map_err(|error| TransactionError::Execution {
+        output_id: input.output_id(),
+        error,
+    })
 }
 
-fn sum_outputs(tx: &Transaction) -> Result<u128, TransactionError> {
-    tx.outputs.iter().try_fold(0_u128, |total, output| {
+fn sum_outputs(outputs: &[Output]) -> Result<u128, TransactionError> {
+    outputs.iter().try_fold(0_u128, |total, output| {
         total
             .checked_add(output.amount() as u128)
             .ok_or(TransactionError::AmountOverflow)

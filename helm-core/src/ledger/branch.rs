@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
 use crate::{
@@ -39,13 +40,16 @@ impl std::error::Error for BranchViewError {}
 /// set, and creating-Block map. Constructing or validating with it never
 /// mutates active Ledger state.
 #[derive(Clone, Debug)]
-pub struct ReplayView {
-    profile: NetworkProfile,
+pub struct ReplayView(Arc<ReplayState>);
+
+// Only the replay builder mutates this state. Mining templates can retain
+// the completed snapshot without copying the branch history or UTXO Set.
+#[derive(Debug)]
+struct ReplayState {
     parent_hash: Hash,
     metadata_by_hash: HashMap<Hash, BlockMetadata>,
     utxos: HashMap<OutputId, Output>,
     creators: HashMap<OutputId, Hash>,
-    metadata: Option<BlockMetadata>,
 }
 
 impl ReplayView {
@@ -69,8 +73,7 @@ impl ReplayView {
             }
             let block = ledger
                 .get_block(&cursor)
-                .ok_or(BranchViewError::MissingHistory)?
-                .into_owned();
+                .ok_or(BranchViewError::MissingHistory)?;
             let prev = block.prev_block_hash;
             chain.push(block);
             if prev == [0; 32] {
@@ -78,8 +81,11 @@ impl ReplayView {
             }
             cursor = prev;
         }
-        chain.reverse();
-        let first = chain.first().ok_or(BranchViewError::MissingHistory)?;
+        drop(visited);
+        let first = chain
+            .last()
+            .ok_or(BranchViewError::MissingHistory)?
+            .as_ref();
         if first.version != crate::Version::ONE {
             return Err(BranchViewError::InvalidBlock(
                 BlockError::UnsupportedBlockVersion(first.version.inner()),
@@ -92,29 +98,28 @@ impl ReplayView {
             return Err(BranchViewError::GenesisMismatch);
         }
 
-        let mut view = Self {
-            profile: profile.clone(),
+        let mut view = Self(Arc::new(ReplayState {
             parent_hash: [0; 32],
-            metadata_by_hash: HashMap::new(),
+            metadata_by_hash: HashMap::with_capacity(chain.len()),
             utxos: HashMap::new(),
             creators: HashMap::new(),
-            metadata: None,
-        };
+        }));
 
-        for block in chain {
+        for block in chain.into_iter().rev() {
             let is_genesis = block.prev_block_hash == [0; 32];
-            let validated = verify_candidate_block(&block, &view.profile, &view, is_genesis)
+            let validated = verify_candidate_block(&block, profile, &view, is_genesis)
                 .map_err(BranchViewError::InvalidBlock)?;
-            let block_hash = validated.hash;
-            let metadata = validated.metadata;
-            view.apply_block(&block, block_hash)
+            let state = Arc::get_mut(&mut view.0).expect("view is private during replay");
+            state
+                .apply_block(&block, &validated.metadata)
                 .map_err(BranchViewError::InvalidBlock)?;
-            view.metadata = Some(metadata.clone());
-            view.metadata_by_hash.insert(block_hash, metadata);
-            view.parent_hash = block_hash;
+            state
+                .metadata_by_hash
+                .insert(validated.hash, validated.metadata);
+            state.parent_hash = validated.hash;
         }
 
-        if view.metadata.as_ref().map(|meta| meta.hash) != Some(*parent_hash) {
+        if view.parent_hash() != *parent_hash {
             return Err(BranchViewError::MissingHistory);
         }
         Ok(view)
@@ -122,17 +127,20 @@ impl ReplayView {
 
     /// Hash of the parent Block at the tip of this replayed branch view.
     pub fn parent_hash(&self) -> Hash {
-        self.parent_hash
+        self.0.parent_hash
     }
 
     /// Metadata of the parent Block at the tip of this replayed branch view.
     pub fn metadata(&self) -> &BlockMetadata {
-        self.metadata
-            .as_ref()
+        self.0
+            .metadata_by_hash
+            .get(&self.0.parent_hash)
             .expect("a replayed view always has parent metadata")
     }
+}
 
-    fn apply_block(&mut self, block: &Block, block_hash: Hash) -> Result<(), BlockError> {
+impl ReplayState {
+    fn apply_block(&mut self, block: &Block, metadata: &BlockMetadata) -> Result<(), BlockError> {
         for transaction in &block.transactions {
             for input in &transaction.inputs {
                 let output_id = input.output_id();
@@ -141,12 +149,16 @@ impl ReplayView {
                 }
             }
         }
-        for transaction in &block.transactions {
-            let tx_hash = transaction.hash();
+        for (tx_index, transaction) in block.transactions.iter().enumerate() {
+            let tx_hash = if tx_index == 0 {
+                metadata.lead_output.tx_hash
+            } else {
+                transaction.hash()
+            };
             for (index, output) in transaction.outputs.iter().enumerate() {
                 let output_id = OutputId::new(tx_hash, index as u8);
                 self.utxos.insert(output_id, *output);
-                self.creators.insert(output_id, block_hash);
+                self.creators.insert(output_id, metadata.hash);
             }
         }
         Ok(())
@@ -161,15 +173,15 @@ impl Indexer for ReplayView {
     }
 
     fn get_block_metadata(&'_ self, hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
-        self.metadata_by_hash.get(hash).map(Cow::Borrowed)
+        self.0.metadata_by_hash.get(hash).map(Cow::Borrowed)
     }
 
     fn get_tip(&'_ self) -> Option<Hash> {
-        self.metadata.as_ref().map(|_| self.parent_hash)
+        (!self.0.metadata_by_hash.is_empty()).then_some(self.0.parent_hash)
     }
 
     fn get_output(&self, output_id: &OutputId) -> Option<Output> {
-        self.utxos.get(output_id).copied()
+        self.0.utxos.get(output_id).copied()
     }
 
     fn query_outputs(&self, _query: &Query) -> Vec<OutputEntry> {
@@ -177,11 +189,11 @@ impl Indexer for ReplayView {
     }
 
     fn get_block_from_output(&self, output_id: &OutputId) -> Option<Hash> {
-        self.creators.get(output_id).copied()
+        self.0.creators.get(output_id).copied()
     }
 
     fn get_last_block_metadata(&'_ self) -> Option<Cow<'_, BlockMetadata>> {
-        self.metadata.as_ref().map(Cow::Borrowed)
+        self.get_block_metadata(&self.0.parent_hash)
     }
 }
 
@@ -400,6 +412,8 @@ mod tests {
         ledger.insert_block(block2, block2_meta);
         let tip_before = ledger.tip;
         let view = ReplayView::from_ledger(&ledger, &profile, &block1_hash).unwrap();
+        let snapshot = view.clone();
+        assert!(std::ptr::eq(snapshot.metadata(), view.metadata()));
         assert_eq!(view.parent_hash(), block1_hash);
         assert_eq!(view.metadata().height, 1);
         assert_eq!(view.metadata().locked_supply, 999_000);

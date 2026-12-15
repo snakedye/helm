@@ -10,7 +10,9 @@ struct Scanner<'a> {
 }
 
 pub(super) fn decode(code: &[u8]) -> Result<Vec<Op<'_>>, DecodeError> {
-    let mut ops = Vec::new();
+    // A Script Output holds 32 bytes. Keep the initial reservation bounded
+    // for Witness Scripts with long immediates or malformed input.
+    let mut ops = Vec::with_capacity(code.len().min(32));
     Scanner { bytes: code }.scan_all(0, &mut ops, true)?;
     Ok(ops)
 }
@@ -79,6 +81,7 @@ impl<'a> Scanner<'a> {
                     return Ok(());
                 }
                 Self::check_limit(start + (end - start) * count)?;
+                ops.reserve((end - start) * (count - 1));
                 for _ in 1..count {
                     ops.extend_from_within(start..end);
                 }

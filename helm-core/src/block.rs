@@ -196,10 +196,14 @@ impl Block {
 
     /// Returns the header of the block.
     pub fn header(&self) -> BlockHeader {
+        self.header_with_root(self.merkle_root())
+    }
+
+    pub(crate) fn header_with_root(&self, merkle_root: Hash) -> BlockHeader {
         BlockHeader {
             version: self.version,
             prev_block_hash: self.prev_block_hash,
-            merkle_root: self.merkle_root(),
+            merkle_root,
         }
     }
 
@@ -213,37 +217,23 @@ impl Block {
         }
     }
 
-    fn transaction_hashes(&self) -> Vec<TransactionHash> {
-        self.transactions.iter().map(Transaction::hash).collect()
-    }
-
     /// Returns the merkle root of the transactions in the block.
     pub(crate) fn merkle_root(&self) -> TransactionHash {
-        merkle_root(&self.transaction_hashes(), &mut Vec::new()).1
+        merkle_root(&self.transactions, &mut Vec::new()).1
     }
 
     /// Returns the nonce-blinded merkle root committed to by the proof of work.
     pub fn mining_root(&self) -> TransactionHash {
-        let hashes = self
-            .transactions
-            .iter()
-            .enumerate()
-            .map(|(index, transaction)| {
-                if index == 0 {
-                    transaction.mining_template_hash()
-                } else {
-                    transaction.hash()
-                }
-            })
-            .collect::<Vec<_>>();
-        merkle_root(&hashes, &mut Vec::new()).1
+        let Some(first) = self.transactions.first() else {
+            return [0; 32];
+        };
+        roots_with_first(&self.transactions, [first.mining_template_hash()])[0]
     }
 
     /// Returns the merkle proof for a given transaction hash.
     pub fn merkle_proof(&self, tx_hash: &TransactionHash) -> Option<Vec<Leaf>> {
-        let hashes = self.transaction_hashes();
         let mut proof = vec![Leaf::new(*tx_hash)];
-        merkle_root(&hashes, &mut proof);
+        merkle_root(&self.transactions, &mut proof);
         if proof.len() > 1 { Some(proof) } else { None }
     }
 }
@@ -274,37 +264,47 @@ impl Leaf {
     }
 }
 
-/// Computes a Merkle root from leaf hashes and generates a proof for a specific leaf.
-pub(crate) fn merkle_root(
-    hashes: &[TransactionHash],
-    proof: &mut Vec<Leaf>,
-) -> (bool, TransactionHash) {
-    match hashes.len() {
-        0 => (false, [0; 32]),
-        1 => {
-            let hash = hashes[0];
-            (
-                proof
-                    .first()
-                    .map(|leaf| hash.eq(&leaf.hash))
-                    .unwrap_or_default(),
-                hash,
-            )
+fn hash_pair(left: Hash, right: Hash) -> Hash {
+    Blake2s256::new()
+        .chain_update(left)
+        .chain_update(right)
+        .finalize()
+        .into()
+}
+
+/// Compute roots that differ only at leaf zero. All right subtrees are
+/// identical for the Merkle Root and Mining Root, even for odd leaf counts.
+pub(crate) fn roots_with_first<const N: usize>(
+    transactions: &[Transaction],
+    first: [Hash; N],
+) -> [Hash; N] {
+    if transactions.len() <= 1 {
+        return first;
+    }
+    let (left, right) = transactions.split_at(transactions.len() / 2);
+    let left_roots = roots_with_first(left, first);
+    let right_root = merkle_root(right, &mut Vec::new()).1;
+    left_roots.map(|root| hash_pair(root, right_root))
+}
+
+/// Hash leaves as we visit them, keeping only the current path in memory.
+fn merkle_root(transactions: &[Transaction], proof: &mut Vec<Leaf>) -> (bool, TransactionHash) {
+    match transactions {
+        [] => (false, [0; 32]),
+        [tx] => {
+            let hash = tx.hash();
+            (proof.first().is_some_and(|leaf| leaf.hash == hash), hash)
         }
         _ => {
-            let mut hasher = Blake2s256::new();
-            let (a, b) = hashes.split_at(hashes.len().div_euclid(2));
-            let ((found_a, merkle_root_a), (found_b, merkle_root_b)) =
-                (merkle_root(a, proof), merkle_root(b, proof));
-            hasher.update(merkle_root_a);
-            hasher.update(merkle_root_b);
+            let (a, b) = transactions.split_at(transactions.len() / 2);
+            let (found_a, root_a) = merkle_root(a, proof);
+            let (found_b, root_b) = merkle_root(b, proof);
             if found_a {
-                proof.push(Leaf::new_with_dir(merkle_root_b, Direction::Right));
+                proof.push(Leaf::new_with_dir(root_b, Direction::Right));
             } else if found_b {
-                proof.push(Leaf::new_with_dir(merkle_root_a, Direction::Left));
+                proof.push(Leaf::new_with_dir(root_a, Direction::Left));
             }
-            let hash = hasher.finalize().into();
-            (found_a || found_b, hash)
+            (found_a || found_b, hash_pair(root_a, root_b))
         }
     }
 }
@@ -361,13 +361,43 @@ mod tests {
             .collect();
         let tx_hash_n = transactions[2].hash();
         let mut proof = vec![Leaf::new(tx_hash_n)];
-        let hashes = transactions
-            .iter()
-            .map(Transaction::hash)
-            .collect::<Vec<_>>();
-        let (found, merkle_root) = merkle_root(&hashes, &mut proof);
+        let (found, merkle_root) = merkle_root(&transactions, &mut proof);
         assert!(found, "Transaction not found in the merkle tree");
         verify_proof(&merkle_root, &proof).unwrap();
+    }
+
+    #[test]
+    fn shared_roots_match_separate_trees_for_odd_and_even_leaf_counts() {
+        let mut block = Block::new(Version::ONE, [1; 32]);
+        assert_eq!(block.mining_root(), [0; 32]);
+        let mut first = lead_tx(&[9; 32]);
+        first.inputs[0].witness = vec![1, 2, 3];
+        let mut blinded = first.clone();
+        blinded.outputs[0].commitment = [0; 32];
+        assert_eq!(first.mining_template_hash(), blinded.hash());
+        block.transactions.push(first);
+
+        for count in 1..=33 {
+            let txs = &block.transactions;
+            let [root, mining] =
+                roots_with_first(txs, [txs[0].hash(), txs[0].mining_template_hash()]);
+            assert_eq!(root, block.header().merkle_root);
+            assert_eq!(mining, block.mining_root());
+            let mut reference = block.clone();
+            reference.transactions[0] = blinded.clone();
+            assert_eq!(mining, reference.header().merkle_root);
+            if count > 1 {
+                let proof = block.merkle_proof(&txs[count - 1].hash()).unwrap();
+                block
+                    .header()
+                    .verify_transaction_with_proof(&proof)
+                    .unwrap();
+            }
+            block.transactions.push(Transaction::new(
+                vec![],
+                vec![Output::new_v1(count as u64, &[5; 32], &[0; 32])],
+            ));
+        }
     }
 
     #[test]

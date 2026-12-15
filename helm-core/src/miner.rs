@@ -5,11 +5,11 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use crate::{
     Hash, NetworkProfile, PublicKey, ReplayView, SecretKey, Transaction, Version,
-    block::{Block, merkle_root},
+    block::Block,
     ledger::Indexer,
     mask_difficulty,
-    transaction::{Input, Output, OutputId, TransactionHash, ensure_unique_spends, sighash},
-    validation::{TxValidationMode, verify_transaction_for_mode},
+    transaction::{Input, Output, ensure_unique_spends},
+    validation::{TxValidationMode, validate_transaction, verify_transaction_for_mode},
     vm,
     vm::NonceScriptClass,
 };
@@ -141,15 +141,9 @@ fn miner_signed_condition_supported(utxo: &Output, input: &Input) -> Result<bool
     }
 }
 
-fn sign_input(input: &mut Input, key: &SecretKey, digest: Hash) {
-    let signing_key = SigningKey::from_bytes(key);
+fn sign_input(input: &mut Input, signing_key: &SigningKey, digest: Hash) {
     input.public_key = signing_key.verifying_key().to_bytes();
     input.set_signature(signing_key.sign(&digest).to_bytes());
-}
-
-fn sighash_for_tx(tx: &Transaction) -> Hash {
-    let ids: Vec<OutputId> = tx.inputs.iter().map(Input::output_id).collect();
-    sighash(ids.iter(), tx.outputs.iter())
 }
 
 struct RequestKeyGuard(Vec<SecretKey>);
@@ -203,17 +197,18 @@ pub fn prepare_mining_template(
     ensure_unique_spends(
         ordinary_inputs
             .iter()
-            .map(Input::output_id)
+            .map(|input| &input.output_id)
             .chain(
                 extra_transactions
                     .iter()
-                    .flat_map(|tx| tx.inputs.iter().map(Input::output_id)),
+                    .flat_map(|tx| tx.inputs.iter().map(|input| &input.output_id)),
             )
-            .chain(std::iter::once(parent_meta.lead_output)),
+            .chain(std::iter::once(&parent_meta.lead_output)),
     )
     .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
 
-    let miner_pk = key_pk(secret_key);
+    let signing_key = SigningKey::from_bytes(secret_key);
+    let miner_pk = signing_key.verifying_key().to_bytes();
     let mut draft_tx = Transaction::new(
         Vec::with_capacity(1 + ordinary_inputs.len()),
         Vec::with_capacity(1 + payout_outputs.len()),
@@ -258,35 +253,25 @@ pub fn prepare_mining_template(
     draft_tx.outputs.append(&mut payout_outputs);
 
     // Sign the Nonce-zero draft over Sighash All for template validation.
-    let draft_digest = sighash_for_tx(&draft_tx);
-    sign_input(&mut draft_tx.inputs[0], secret_key, draft_digest);
+    let draft_digest = draft_tx.sighash_all();
+    sign_input(&mut draft_tx.inputs[0], &signing_key, draft_digest);
     for (index, key) in &miner_owned_inputs {
-        sign_input(&mut draft_tx.inputs[*index], key, draft_digest);
+        sign_input(
+            &mut draft_tx.inputs[*index],
+            &SigningKey::from_bytes(key),
+            draft_digest,
+        );
     }
 
-    verify_transaction_for_mode(&draft_tx, view, profile, TxValidationMode::MiningCandidate)
-        .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
+    let (ordinary_inputs_total, ordinary_outputs) =
+        validate_transaction(&draft_tx, view, profile, TxValidationMode::MiningCandidate)
+            .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
 
     let mut fees = 0_u128;
     for transaction in &extra_transactions {
-        verify_transaction_for_mode(transaction, view, profile, TxValidationMode::Ordinary)
-            .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
-        let total_input = transaction.inputs.iter().try_fold(0_u128, |total, input| {
-            let output = view.get_output(&input.output_id()).ok_or_else(|| {
-                TemplateError::InvalidTransaction("extra transaction input is missing".into())
-            })?;
-            total
-                .checked_add(output.amount() as u128)
-                .ok_or_else(|| TemplateError::InvalidTransaction("input total overflow".into()))
-        })?;
-        let total_output = transaction
-            .outputs
-            .iter()
-            .try_fold(0_u128, |total, output| {
-                total.checked_add(output.amount() as u128).ok_or_else(|| {
-                    TemplateError::InvalidTransaction("output total overflow".into())
-                })
-            })?;
+        let (total_input, total_output) =
+            validate_transaction(transaction, view, profile, TxValidationMode::Ordinary)
+                .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
         let fee = total_input.checked_sub(total_output).ok_or_else(|| {
             TemplateError::InvalidTransaction("extra transaction fee underflow".into())
         })?;
@@ -295,23 +280,6 @@ pub fn prepare_mining_template(
             .ok_or_else(|| TemplateError::InvalidTransaction("fee total overflow".into()))?;
     }
 
-    let ordinary_inputs_total = draft_tx.inputs[1..]
-        .iter()
-        .try_fold(0_u128, |total, input| {
-            let output = view.get_output(&input.output_id()).ok_or_else(|| {
-                TemplateError::InvalidTransaction("ordinary input output is missing".into())
-            })?;
-            total
-                .checked_add(output.amount() as u128)
-                .ok_or_else(|| TemplateError::InvalidTransaction("input total overflow".into()))
-        })?;
-    let ordinary_outputs = draft_tx.outputs[1..]
-        .iter()
-        .try_fold(0_u128, |total, output| {
-            total
-                .checked_add(output.amount() as u128)
-                .ok_or_else(|| TemplateError::InvalidTransaction("output total overflow".into()))
-        })?;
     let conservation_left = (next_pool_amount as u128)
         .checked_add(ordinary_outputs)
         .ok_or(TemplateError::Conservation)?;
@@ -329,17 +297,15 @@ pub fn prepare_mining_template(
     }
 
     let mut draft_block = Block::new(Version::ONE, parent_hash);
+    draft_block
+        .transactions
+        .reserve_exact(1 + extra_transactions.len());
     draft_block.transactions.push(draft_tx);
     draft_block.transactions.extend(extra_transactions);
     draft_block
         .check_size()
         .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
     let mining_root = draft_block.mining_root();
-    let template_hash = draft_block.transactions[0].mining_template_hash();
-    let leaf_hashes: Vec<TransactionHash> = std::iter::once(template_hash)
-        .chain(draft_block.transactions[1..].iter().map(Transaction::hash))
-        .collect();
-    debug_assert_eq!(mining_root, merkle_root(&leaf_hashes, &mut Vec::new()).1);
 
     Ok(PreparedMiningTemplate {
         profile: profile.clone(),
@@ -360,15 +326,17 @@ pub fn find_template_nonce(
     prepared: &PreparedMiningTemplate,
     range: impl IntoIterator<Item = u64>,
 ) -> Option<[u8; 32]> {
+    // Adding the Mining Root compresses the fixed first 64-byte block.
+    // Only the last block (Mining Root || Nonce) changes between attempts.
+    let prefix = mining_prefix(
+        &prepared.parent_hash,
+        &prepared.miner_pk,
+        &prepared.mining_root,
+    );
     for attempt in range {
         let mut nonce = [0u8; 32];
         nonce[..8].copy_from_slice(&attempt.to_be_bytes());
-        let solution = mining_solution(
-            &prepared.parent_hash,
-            &prepared.miner_pk,
-            &prepared.mining_root,
-            &nonce,
-        );
+        let solution = prefix.clone().chain_update(nonce).finalize().into();
         if crate::matches_mask(&prepared.parent_mask, &solution) {
             return Some(nonce);
         }
@@ -395,18 +363,21 @@ pub fn finalize_template_block(
         return Err(TemplateError::NonceNotSolution);
     }
 
-    let mut mining_tx = prepared.draft_transactions[0].clone();
+    let mining_tx = &mut prepared.draft_transactions[0];
     mining_tx.outputs[0].commitment = nonce;
-    let final_digest = sighash_for_tx(&mining_tx);
+    let final_digest = mining_tx.sighash_all();
     sign_input(
         &mut mining_tx.inputs[0],
-        &prepared.miner_secret_key,
+        &SigningKey::from_bytes(&prepared.miner_secret_key),
         final_digest,
     );
     for (index, key) in &prepared.miner_owned_inputs {
-        sign_input(&mut mining_tx.inputs[*index], key, final_digest);
+        sign_input(
+            &mut mining_tx.inputs[*index],
+            &SigningKey::from_bytes(key),
+            final_digest,
+        );
     }
-    prepared.draft_transactions[0] = mining_tx;
 
     if let Err(err) = verify_transaction_for_mode(
         &prepared.draft_transactions[0],
@@ -419,18 +390,11 @@ pub fn finalize_template_block(
         }
         return Err(TemplateError::InvalidTransaction(err.to_string()));
     }
-    for transaction in &prepared.draft_transactions[1..] {
-        verify_transaction_for_mode(
-            transaction,
-            &prepared.parent_view,
-            &prepared.profile,
-            TxValidationMode::Ordinary,
-        )
-        .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
-    }
 
+    // Only the Mining Transaction changed. The private template already
+    // validated the remaining Transactions against this same parent snapshot.
     let mut block = Block::new(Version::ONE, prepared.parent_hash);
-    block.transactions = prepared.draft_transactions.clone();
+    block.transactions = std::mem::take(&mut prepared.draft_transactions);
     Ok(block)
 }
 
@@ -441,12 +405,18 @@ pub fn mining_solution(
     mining_root: &Hash,
     nonce: &[u8],
 ) -> Hash {
+    mining_prefix(prev_block_hash, pubkey, mining_root)
+        .chain_update(nonce)
+        .finalize()
+        .into()
+}
+
+fn mining_prefix(prev_block_hash: &Hash, pubkey: &PublicKey, mining_root: &Hash) -> Blake2s256 {
     let mut h = Blake2s256::new();
     h.update(prev_block_hash);
     h.update(pubkey);
     h.update(mining_root);
-    h.update(nonce);
-    h.finalize().into()
+    h
 }
 
 #[cfg(test)]
@@ -455,6 +425,7 @@ mod tests {
     use crate::{
         Block, BlockError, NetworkProfile, Output, OutputId,
         ledger::{BlockMetadata, Indexer, Ledger, OutputEntry, Query},
+        sighash,
         validation::verify_candidate_block,
         vm::op::r#const::*,
     };
@@ -622,12 +593,35 @@ mod tests {
     }
 
     #[test]
-    fn nonce_encoding_is_fixed_width() {
-        let mut nonce = [0u8; 32];
-        let attempt = u64::MAX - 1;
-        nonce[..8].copy_from_slice(&attempt.to_be_bytes());
-        assert_eq!(&nonce[..8], &attempt.to_be_bytes());
-        assert_eq!(&nonce[8..], &[0u8; 24]);
+    fn nonce_search_matches_full_hash_in_iteration_order() {
+        let (profile, view) = pilot_genesis_view();
+        let request = MiningTemplateRequest {
+            parent_hash: view.parent_hash(),
+            next_mask: [0; 32],
+            next_pool_amount: profile.initial_supply,
+            ordinary_inputs: vec![],
+            extra_signing_keys: vec![],
+            payout_outputs: vec![],
+            extra_transactions: vec![],
+        };
+        let prepared = prepare_mining_template(&view, &profile, &[7; 32], request).unwrap();
+        let attempts = (u64::MAX - 1024..=u64::MAX).rev();
+        let expected = attempts.clone().find_map(|attempt| {
+            let mut nonce = [0; 32];
+            nonce[..8].copy_from_slice(&attempt.to_be_bytes());
+            let bytes = [
+                prepared.parent_hash,
+                prepared.miner_pk,
+                prepared.mining_root,
+                nonce,
+            ]
+            .concat();
+            let hash = Blake2s256::digest(bytes).into();
+            crate::matches_mask(&prepared.parent_mask, &hash).then_some(nonce)
+        });
+        assert!(expected.is_some());
+        assert_eq!(find_template_nonce(&prepared, attempts), expected);
+        assert_eq!(find_template_nonce(&prepared, []), None);
     }
 
     #[test]
@@ -993,6 +987,7 @@ mod tests {
         assert_eq!(validated.metadata.fees, 100);
         assert_eq!(validated.metadata.locked_supply, 949_007);
         assert_eq!(block.transactions.len(), 2);
+        assert_eq!(block.transactions[1], fee_tx);
 
         // Reusing the same input twice in an extra Transaction is rejected
         // before any search.
