@@ -1,5 +1,5 @@
-//! Experimental profile validation: explicit candidate context, LUTXO
-//! placement and fixed covenant, ordinary transaction checks before Fee credit.
+//! Revised protocol validation: explicit candidate context, LUTXO placement
+//! and fixed covenant, ordinary transaction checks before Fee credit.
 
 use crate::{
     Block, BlockError, CumulativeWork, Hash, NetworkProfile, Transaction, TransactionError,
@@ -43,8 +43,8 @@ pub fn verify_transaction_for_mode<L: Indexer>(
     validate_transaction(tx, view, profile, mode).map(|_| ())
 }
 
-/// Verify a candidate Block against its parent branch view under an
-/// experimental profile.
+/// Verify a candidate Block against its parent branch view under the selected
+/// revised Network Profile.
 ///
 /// `parent_view` must be the branch view at `block.prev_block_hash`.
 /// `require_pinned_genesis = true` is used for startup/Genesis validation:
@@ -56,9 +56,8 @@ pub fn verify_candidate_block<L: Indexer>(
     parent_view: &L,
     require_pinned_genesis: bool,
 ) -> Result<ValidatedBlock, BlockError> {
-    match block.version {
-        Version::ZERO | Version::ONE => {}
-        version => return Err(BlockError::UnsupportedBlockVersion(version.inner())),
+    if block.version != Version::ONE {
+        return Err(BlockError::UnsupportedBlockVersion(block.version.inner()));
     }
     if block.transactions.is_empty() {
         return Err(TransactionError::MissingInputs.into());
@@ -104,10 +103,6 @@ pub fn verify_candidate_block<L: Indexer>(
             fees: 0,
             ordinary_mining_inputs: 0,
         });
-    }
-
-    if block.version != Version::ONE {
-        return Err(BlockError::UnsupportedBlockVersion(block.version.inner()));
     }
 
     let parent = parent_view
@@ -529,6 +524,38 @@ mod tests {
         }
     }
 
+    struct PanicView;
+
+    impl Indexer for PanicView {
+        fn add_block(&mut self, _block: &Block) -> Result<(), BlockError> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+
+        fn get_block_metadata(&'_ self, _hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+
+        fn get_tip(&'_ self) -> Option<Hash> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+
+        fn get_output(&self, _output_id: &OutputId) -> Option<Output> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+
+        fn query_outputs(&self, _query: &Query) -> Vec<OutputEntry> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+
+        fn get_block_from_output(&self, _output_id: &OutputId) -> Option<Hash> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+
+        fn get_last_block_metadata(&'_ self) -> Option<Cow<'_, BlockMetadata>> {
+            panic!("indexer must not be touched before version dispatch")
+        }
+    }
+
     struct GenesisFixture {
         profile: NetworkProfile,
         view: MockView,
@@ -724,6 +751,25 @@ mod tests {
             lutxo_covenant(),
             &[OP_FALSE, OP_LOCK_VERSION, OP_SIGHASH_ALL, OP_VERIFYSIG]
         );
+    }
+
+    #[test]
+    fn candidate_version_dispatch_requires_version_one_before_indexer_access() {
+        let profile = NetworkProfile::pilot();
+        for version in [Version::ZERO, Version::TWO, Version::THREE, Version(255)] {
+            let empty = Block::new(version, [1; 32]);
+            assert_eq!(
+                verify_candidate_block(&empty, &profile, &PanicView, false),
+                Err(BlockError::UnsupportedBlockVersion(version.inner()))
+            );
+
+            let mut genesis = profile.genesis_block();
+            genesis.version = version;
+            assert_eq!(
+                verify_candidate_block(&genesis, &profile, &PanicView, true),
+                Err(BlockError::UnsupportedBlockVersion(version.inner()))
+            );
+        }
     }
 
     #[test]

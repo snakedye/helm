@@ -45,20 +45,6 @@ pub fn mining_solution(
     h.finalize().into()
 }
 
-/// Computes the legacy version 0 mining solution.
-#[deprecated(note = "version 0 mining is deprecated and will be removed in a future release")]
-pub(crate) fn legacy_mining_solution(
-    prev_block_hash: &Hash,
-    pubkey: &PublicKey,
-    nonce: &[u8],
-) -> Hash {
-    let mut h = Blake2s256::new();
-    h.update(prev_block_hash);
-    h.update(pubkey);
-    h.update(nonce);
-    h.finalize().into()
-}
-
 /// Mines a new transaction to a specified public key.
 ///
 /// `fees` is the total fee collected from the non-mining transactions included

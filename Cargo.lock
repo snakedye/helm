@@ -1383,7 +1383,6 @@ dependencies = [
 name = "helm-db"
 version = "0.1.0"
 dependencies = [
- "ethnum",
  "helm-core",
  "postcard",
  "redb",

@@ -23,10 +23,10 @@ OP_FALSE  OP_LOCK_VERSION  OP_SIGHASH_ALL  OP_VERIFYSIG
 
 The validator selects these bytes by **Output Version** when it authorizes the parent LUTXO spend. The VM uses the same parent UTXO view that resolved that spend. The two LUTXO payload fields continue to carry the next **Mask** and the **Nonce**, and any supplied **Witness** stays input data. Each successor inherits the same **Spending Condition** by being version 0. The Script uses existing instructions and transaction introspection. [LUTXO layout](../../helm-core/src/transaction.rs#L336) · [ADR 0002](0002-lead-utxo-positional-mining-transactions.md)
 
-### Experimental accounting revision
+### Revised accounting
 
-On revised experimental profiles (selected by `NetworkProfile`), the earlier
-bounded supply inequality is replaced by exact Mint Pool conservation and a
+On revised HELM networks (selected by `NetworkProfile`), the earlier bounded
+supply inequality is replaced by exact Mint Pool conservation and a
 solved-Difficulty issuance ceiling. Let `S` and `S'` be the parent and successor
 LUTXO amounts, `A` and `P` the ordinary (non-LUTXO) Mining Transaction Input
 and Output totals, `F` the validated non-mining **Fees**, and `d` the solved
@@ -46,8 +46,8 @@ without increasing historical issuance. `net_issuance = max(0, S - S')`,
 `net_replenishment = max(0, S' - S)`, and historical Available Supply is the
 exact cumulative sum of `net_issuance` (which can exceed the initial supply
 after recycling). `Locked Supply` is the live LUTXO amount, while `Value Outside
-the Mint Pool` is `initial_supply - Locked Supply` and is what the experimental
-supply opcodes expose. Invalid ordinary Transactions, missing/unauthorized
+the Mint Pool` is `initial_supply - Locked Supply` and is what the supply
+opcodes expose. Invalid ordinary Transactions, missing/unauthorized
 Inputs, and repeated spends are rejected before they can contribute value to
 `F`, `A`, or `P`.
 
@@ -57,14 +57,14 @@ Inputs, and repeated spends are rejected before they can contribute value to
 2. Check the body-bound **Proof of Work** with the parent's **Mask**, the candidate's parent hash, the miner's **Public Key**, the **Mining Root**, and the **Nonce**. The native check can read the proposed successor's 32-byte **Output Commitment** after verifying that output 0 exists. The Covenant enforces its version. Compute the **Mining Root** once, with only that commitment zeroed in the **Mining Template Hash**. Once the whole Block passes validation, hand the Indexer the work derived from the same verified **Mask**. [ADR 0001](0001-mask-bits-require-zeroes.md) · [ADR 0005](0005-bind-proof-of-work-to-block-contents.md)
 3. Resolve each **Input** against the parent's **UTXO Set** and reject duplicate spends across the **Block** before crediting Fees. Validate ordinary spending conditions and balances. Sum the Fees of the validated non-mining Transactions once, then give that allowance to the **Mining Transaction** alone. Validate its ordinary **Inputs** through the same path and run the Covenant once for the authorized LUTXO **Input**. Standalone validation and **Mempool** admission reject version 0 spends and creations. [Current Fee calculation](../../helm-core/src/block.rs#L310) · [Mempool admission](../../helm-net/src/node/mempool.rs#L139)
 
-The block validator applies both value bounds with widened sums. Here `M` is the parent's **Mint Pool**, `M_next` is the successor's amount, `R` is the maximum **Miner Reward** for the parent **Mask**, and `F` is the validated block Fee allowance. A miner may leave value unclaimed or return Fees to the **Mint Pool**. [Supply Preservation](../../helm-core/src/block.rs#L252)
+The block validator applies the conservation and ceiling rules with widened checked arithmetic. Let `S` and `S'` be the parent and successor **LUTXO** amounts, `A` and `P` the ordinary **Mining Transaction** Input and Output totals (excluding output 0), `F` the validated non-mining **Fees**, and `d` the solved **Difficulty**. A miner may leave value unclaimed or return Fees to the **Mint Pool**. [Supply Preservation](../../helm-core/src/validation.rs)
 
 ```text
-max(0, M - R) <= M_next <= M + F
-sum(mining outputs) <= sum(mining inputs) + F
+S' + P = S + A + F
+S' >= max(0, S - R(d))
 ```
 
-This replaces ADR 0002's Tip-based balance exemption with candidate-scoped validation. The positional rules of ADR 0002 and the **Mining Root** of ADR 0005 still define the transition. [ADR 0002](0002-lead-utxo-positional-mining-transactions.md) · [ADR 0005](0005-bind-proof-of-work-to-block-contents.md)
+This replaces ADR 0002's Tip-based balance exemption with candidate-scoped validation. The positional rules of ADR 0002, the **LUTXO** Covenant, and the **Mining Root** of ADR 0005 define the transition. [ADR 0002](0002-lead-utxo-positional-mining-transactions.md) · [ADR 0005](0005-bind-proof-of-work-to-block-contents.md)
 
 ## Considered options
 
@@ -75,20 +75,18 @@ This replaces ADR 0002's Tip-based balance exemption with candidate-scoped valid
 ## Consequences
 
 - The Covenant extends the existing signature Script with a fixed check of one **Output** per non-genesis **Block**. Its bytes live in the node's consensus implementation. Changing what the Script accepts requires coordinated activation. Miners still choose the next **Mask** and can choose valid payout **Outputs** within the native bounds.
-- Test on a network with a distinct pinned **Genesis Block**, network name and fresh storage. Require Block Version 1 for its descendants so they always use body-bound work. Output Version 0 continues to select the LUTXO **Spending Condition**. Existing serialized structures suffice. The stricter version 0 eligibility changes consensus, so applying it to an existing history would require an explicit activation rule. [ADR 0005 deployment options](0005-bind-proof-of-work-to-block-contents.md#consequences)
+- Use a distinct pinned **Genesis Block**, network name and fresh storage. Require Block Version 1 for the Genesis and its descendants so they always use body-bound work. Output Version 0 continues to select the LUTXO **Spending Condition**. Existing serialized structures suffice. [ADR 0005 deployment options](0005-bind-proof-of-work-to-block-contents.md#consequences)
 
 ### Block Version dispatch
 
-Block Version dispatch is explicit on all profiles. Version 0 keeps the legacy
-Mining Solution rule, Version 1 keeps the body-bound Mining Root rule, and every
-other version returns `BlockError::UnsupportedBlockVersion` before validation
-effects or Indexer lookups. The check applies to newly validated and replayed
-Blocks on both legacy and experimental profiles. Stored historical legacy Blocks
-remain readable and are not revalidated merely by opening storage; re-sync or
-replay rejects unsupported versions. Experimental profiles accept only the
-pinned Genesis and Version 1 descendants. The experimental accounting and LUTXO
-rules in the revised protocol design replace the bounded supply equations below
-on those fresh networks; the legacy profile keeps its existing rules.
+Block Version dispatch is explicit: Version 1 is the only accepted Block
+Version. Its body-bound Mining Root rule applies to the pinned Genesis and every
+descendant; Versions 0, 2, 255, and all other versions return
+`BlockError::UnsupportedBlockVersion` before validation effects or Indexer
+lookups. The check applies to candidate validation, node admission, and replay.
+There is no legacy validation path or Version 0 Proof of Work rule. Output
+Version 0 remains reserved for the LUTXO role and fixed Covenant rather than a
+Block Version.
 
 ## Validation before adoption
 

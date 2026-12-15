@@ -508,6 +508,15 @@ where
     })
 }
 
+fn validate_standalone_transaction<I: Indexer>(
+    tx: &Transaction,
+    indexer: &I,
+    profile: &NetworkProfile,
+) -> Result<(), RpcError> {
+    tx.verify(indexer, profile)
+        .map_err(|err| RpcError::InvalidTransaction(err.to_string()))
+}
+
 fn transaction_details<I>(
     indexer: &I,
     mempool: &impl Mempool,
@@ -1017,6 +1026,13 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         if self.needs_reindex {
             return Err(RpcError::NodeRequiresReindex);
         }
+        let profile = self.config.network_profile().clone();
+
+        if block.version != Version::ONE {
+            return Err(RpcError::BadRequest(
+                BlockError::UnsupportedBlockVersion(block.version.inner()).to_string(),
+            ));
+        }
 
         block
             .check_size()
@@ -1065,7 +1081,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             // The block was not applied; defensively evict mempool entries that
             // no longer verify while unrelated transactions remain.
             if let Ok(mut mempool) = self.mempool.write() {
-                mempool.prune_invalid(&*indexer);
+                mempool.prune_invalid(&*indexer, &profile);
             }
             return Err(RpcError::BadRequest(err.to_string()));
         }
@@ -1213,8 +1229,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let mut mp = self.mempool.write().unwrap();
                 let idxer = self.indexer.read().unwrap();
                 let tx_hash = tx.hash();
+                let profile = self.config.network_profile();
 
-                match mp.add(tx, &*idxer) {
+                match mp.add(tx, &*idxer, profile) {
                     Ok(_) => {
                         info!(
                             tx_hash = %hex::encode(tx_hash),
@@ -1688,7 +1705,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         // (indexer first, then mempool) to avoid deadlocks.
         let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
         let mut mempool = self.mempool.write().map_err(|_| RpcError::LockError)?;
-        match mempool.add(tx.clone(), &*idxer) {
+        let profile = self.config.network_profile();
+        match mempool.add(tx.clone(), &*idxer, profile) {
             Ok(outcome) => {
                 let msg = GossipMessage::Transaction {
                     network_id: self.config.network_id(),
@@ -1795,7 +1813,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let tip = idxer.get_last_block_metadata();
                 let profile = self.config.network_profile();
-                let experimental = profile.is_some();
                 Ok(RpcResponse::NetworkInfo(NodeInfo {
                     status: if self.needs_reindex {
                         NodeStatus::Quarantined
@@ -1806,41 +1823,18 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     tip_hash: tip.as_ref().map_or([0u8; 32], |meta| meta.hash),
                     tip_height: tip.as_ref().map_or(0, |meta| meta.height as u64),
                     available_supply: tip.as_ref().map_or(0, |meta| meta.available_supply),
-                    profile: profile.map(|profile| profile.name.clone()),
-                    network_id: profile.map(|profile| hex::encode(profile.network_id)),
-                    genesis_hash: profile.map(|profile| hex::encode(profile.genesis_hash)),
-                    initial_supply: profile.map(|profile| profile.initial_supply.to_string()),
-                    cumulative_work: if experimental {
-                        tip.as_ref().map(|meta| meta.cumulative_work.to_string())
-                    } else {
-                        None
-                    },
-                    tip_solved_difficulty: if experimental {
-                        tip.as_ref().map(|meta| meta.solved_difficulty)
-                    } else {
-                        None
-                    },
-                    tip_announced_difficulty: if experimental {
-                        tip.as_ref().map(|meta| meta.announced_difficulty)
-                    } else {
-                        None
-                    },
-                    locked_supply: if experimental {
-                        tip.as_ref().map(|meta| meta.locked_supply.to_string())
-                    } else {
-                        None
-                    },
-                    outside_pool: if experimental {
-                        tip.as_ref().map(|meta| meta.outside_pool.to_string())
-                    } else {
-                        None
-                    },
-                    historical_available_supply: if experimental {
-                        tip.as_ref()
-                            .map(|meta| meta.historical_available_supply.to_string())
-                    } else {
-                        None
-                    },
+                    profile: Some(profile.name.clone()),
+                    network_id: Some(hex::encode(profile.network_id)),
+                    genesis_hash: Some(hex::encode(profile.genesis_hash)),
+                    initial_supply: Some(profile.initial_supply.to_string()),
+                    cumulative_work: tip.as_ref().map(|meta| meta.cumulative_work.to_string()),
+                    tip_solved_difficulty: tip.as_ref().map(|meta| meta.solved_difficulty),
+                    tip_announced_difficulty: tip.as_ref().map(|meta| meta.announced_difficulty),
+                    locked_supply: tip.as_ref().map(|meta| meta.locked_supply.to_string()),
+                    outside_pool: tip.as_ref().map(|meta| meta.outside_pool.to_string()),
+                    historical_available_supply: tip
+                        .as_ref()
+                        .map(|meta| meta.historical_available_supply.to_string()),
                     public_key: self.config.public_key(),
                     peers: swarm
                         .connected_peers()
@@ -1943,8 +1937,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 debug!(tx_hash = %hex::encode(tx.hash()), "rpc_validate_transaction");
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
-                tx.verify(&*idxer)
-                    .map_err(|err| RpcError::InvalidTransaction(err.to_string()))?;
+                validate_standalone_transaction(&tx, &*idxer, self.config.network_profile())?;
                 let mut conflicts: Vec<TransactionHash> = tx
                     .inputs
                     .iter()
@@ -2299,6 +2292,7 @@ mod tests {
             &mut self,
             _tx: Transaction,
             _indexer: &L,
+            _profile: &helm_core::NetworkProfile,
         ) -> Result<AddOutcome, MempoolError> {
             unimplemented!()
         }
@@ -2321,7 +2315,11 @@ mod tests {
         ) -> Vec<TransactionHash> {
             Vec::new()
         }
-        fn prune_invalid<L: Indexer>(&mut self, _indexer: &L) -> Vec<TransactionHash> {
+        fn prune_invalid<L: Indexer>(
+            &mut self,
+            _indexer: &L,
+            _profile: &helm_core::NetworkProfile,
+        ) -> Vec<TransactionHash> {
             Vec::new()
         }
         fn clear(&mut self) {}
@@ -2790,6 +2788,61 @@ mod tests {
         assert_eq!(status.status, TxStatus::Pending);
         assert_eq!(status.block_hash, None);
         assert_eq!(status.fee, Some(0));
+    }
+
+    #[test]
+    fn rpc_preflight_and_mempool_agree_on_ordinary_validation() {
+        let id = OutputId::new([1; 32], 0);
+        let mut indexer = MockIndexer::default();
+        let mut tip = metadata([9; 32], [0; 32], 1);
+        tip.lead_output = id;
+        indexer.metadata.insert(tip.hash, tip);
+        indexer.tip = Some([9; 32]);
+        indexer
+            .utxos
+            .insert(id, Output::new_v0(100, &[0; 32], &[0; 32]));
+        let input = Input::builder()
+            .with_output_id(id)
+            .with_public_key([1; 32])
+            .build()
+            .unwrap();
+        let tx = Transaction::new(vec![input], vec![Output::new_v1(100, &[0; 32], &[0; 32])]);
+
+        assert!(matches!(
+            validate_standalone_transaction(&tx, &indexer, &NetworkProfile::pilot()),
+            Err(RpcError::InvalidTransaction(_))
+        ));
+        let mut mempool = SimpleMempool::new(MempoolConfig {
+            min_relay_fee_rate: 0.0,
+        });
+        assert!(matches!(
+            mempool.add(tx, &indexer, &NetworkProfile::pilot()),
+            Err(MempoolError::FailedVerification(_))
+        ));
+        assert_eq!(mempool.get_transactions().count(), 0);
+
+        // A Version 1 Output spend passes the same preflight and admission path.
+        let ok_id = OutputId::new([2; 32], 0);
+        let public_key = helm_core::keypair(&[7; 32]).verifying_key().to_bytes();
+        indexer
+            .utxos
+            .insert(ok_id, Output::new_v1(100, &public_key, &[0; 32]));
+        let outputs = vec![Output::new_v1(90, &[0; 32], &[0; 32])];
+        let digest = sighash(&[ok_id], &outputs);
+        let input = Input::builder()
+            .with_output_id(ok_id)
+            .sign(&[7; 32], digest)
+            .build()
+            .unwrap();
+        let ok_tx = Transaction::new(vec![input], outputs);
+        assert!(
+            validate_standalone_transaction(&ok_tx, &indexer, &NetworkProfile::pilot()).is_ok()
+        );
+        assert!(
+            mempool
+                .add(ok_tx, &indexer, &NetworkProfile::pilot())
+                .is_ok()
+        );
     }
 
     #[test]

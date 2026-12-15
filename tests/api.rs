@@ -14,7 +14,7 @@ use helm_core::{
 };
 use helm_net::protocol::{
     AddressSummary, DeriveAddressResponse, FeeEstimate, NodeInfo, NodeStatus, SighashResponse,
-    TransactionPlan, TransactionStatus,
+    TransactionDetails, TransactionPlan, TransactionStatus,
 };
 use std::{
     fs::File,
@@ -41,6 +41,8 @@ impl Node {
         command
             .current_dir(dir.path())
             .env_clear()
+            .env("HELM_INDEX_DB_PATH", dir.path().join("index.db"))
+            .env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"))
             .env(
                 "HELM_NETWORK_NAME",
                 format!("helm-api-e2e-{}", std::process::id()),
@@ -347,11 +349,12 @@ fn api_plan_and_broadcast_flow() {
     assert_eq!(status.status, helm_net::protocol::TxStatus::Confirmed);
     assert!(status.confirmations >= 1);
 
-    // The node is pruned: full transaction lookup requires a block store.
+    // Revised nodes always keep the full block store, so full transaction
+    // lookup is available.
     let lookup = node.get(&format!("/transactions/{broadcast_hash}"));
-    assert_eq!(lookup.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
-    let body: serde_json::Value = lookup.json().expect("pruned lookup json");
-    assert_eq!(body["code"], "full_block_store_required");
+    assert_eq!(lookup.status(), reqwest::StatusCode::OK);
+    let details: TransactionDetails = lookup.json().expect("transaction details json");
+    assert_eq!(details.transaction.hash(), tx.hash());
 
     // The sighash helper stays consistent with the plan.
     let digest: SighashResponse = node

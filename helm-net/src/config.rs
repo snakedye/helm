@@ -135,7 +135,8 @@ pub struct Config {
     /// Environment variable: `HELM_INDEX_DB_PATH`
     pub index_db_path: Option<String>,
 
-    /// Optional path to the block file where all blocks are stored on disk.
+    /// Path to the block file where all blocks are stored on disk. Startup
+    /// requires this full block store on every node.
     ///
     /// Environment variable: `HELM_BLOCK_FILE`
     pub block_file_path: Option<String>,
@@ -180,10 +181,11 @@ pub struct Config {
     /// Environment variable: `HELM_MIN_RELAY_FEE_RATE`
     pub min_relay_fee_rate: f64,
 
-    /// Selected experimental network profile; `None` keeps legacy behavior.
+    /// Revised network profile selected for this node. Unset selects the
+    /// published pilot profile; there is no legacy profile.
     ///
     /// Environment variable: `HELM_NETWORK_PROFILE`
-    pub network_profile: Option<NetworkProfile>,
+    pub network_profile: NetworkProfile,
 
     /// Local outbound gossip delay for accepted/mined blocks in milliseconds.
     ///
@@ -220,7 +222,7 @@ impl Default for Config {
             api_max_body_bytes: 1_048_576,
             api_timeout_secs: 30,
             min_relay_fee_rate: 1.0,
-            network_profile: None,
+            network_profile: NetworkProfile::pilot(),
             block_propagation_delay_ms: 0,
             mdns_enabled: true,
             peer_discovery_explicit: false,
@@ -247,10 +249,7 @@ impl fmt::Debug for Config {
             .field("api_max_body_bytes", &self.api_max_body_bytes)
             .field("api_timeout_secs", &self.api_timeout_secs)
             .field("min_relay_fee_rate", &self.min_relay_fee_rate)
-            .field(
-                "network_profile",
-                &self.network_profile.as_ref().map(|profile| &profile.name),
-            )
+            .field("network_profile", &self.network_profile.name)
             .field(
                 "block_propagation_delay_ms",
                 &self.block_propagation_delay_ms,
@@ -278,9 +277,9 @@ impl Config {
     /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
     /// - `HELM_BLOCK_CHUNK_SIZE` - optional usize, defaults to 16
     /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
-    /// - `HELM_BLOCK_FILE` - optional path to the block file where blocks are stored
+    /// - `HELM_BLOCK_FILE` - required path to the full block store
     /// - `HELM_NETWORK_NAME` - required network name / gossipsub topic
-    /// - `HELM_NETWORK_PROFILE` - unset/`legacy`, `helm-revised-pilot-v1`, or `file:<path>`
+    /// - `HELM_NETWORK_PROFILE` - optional `helm-revised-pilot-v1` (default when unset) or `file:<path>`; `legacy` is rejected
     /// - `HELM_BLOCK_PROPAGATION_DELAY_MS` - optional outbound block gossip delay (default 0)
     /// - `HELM_MDNS` - optional bool (default `true`; harness sets `false`)
     /// - `HELM_PEER_DISCOVERY` - `explicit` limits peers to configured/dialled peers
@@ -333,18 +332,9 @@ impl Config {
             .unwrap_or(DEFAULT_BLOCK_CHUNK_SIZE);
 
         let index_db_path = env_var("HELM_INDEX_DB_PATH");
-        let block_file_path = env_var("HELM_BLOCK_FILE");
+        let block_file_path = Some(require_block_file_path(env_var("HELM_BLOCK_FILE"))?);
 
-        let network_profile = env_var("HELM_NETWORK_PROFILE")
-            .map(|value| parse_profile_selection(&value))
-            .transpose()?
-            .flatten();
-        if network_profile.is_some() && block_file_path.is_none() {
-            return Err(ConfigError::new(
-                "HELM_BLOCK_FILE",
-                "experimental_network_requires_block_store: HELM_BLOCK_FILE is required for experimental profiles",
-            ));
-        }
+        let network_profile = resolve_network_profile(env_var("HELM_NETWORK_PROFILE").as_deref())?;
 
         let mdns_requested = env_var("HELM_MDNS")
             .map(|value| parse_bool("HELM_MDNS", &value))
@@ -483,29 +473,24 @@ impl Config {
         &self.network_name
     }
 
-    /// Selected experimental profile, if any.
-    pub fn network_profile(&self) -> Option<&NetworkProfile> {
-        self.network_profile.as_ref()
+    /// Selected revised network profile.
+    pub fn network_profile(&self) -> &NetworkProfile {
+        &self.network_profile
     }
 
-    /// Network identity used by peer messages (zero for legacy profiles).
+    /// Network identity used by peer messages.
     pub fn network_id(&self) -> [u8; 32] {
-        self.network_profile
-            .as_ref()
-            .map_or([0u8; 32], |profile| profile.network_id)
+        self.network_profile.network_id
     }
 
-    /// Gossipsub topic: legacy name, or profile-bound `{name}/{network_id_hex}`.
+    /// Gossipsub topic, always bound to the selected Network Identity:
+    /// `{name}/{network_id_hex}`.
     pub fn gossipsub_topic(&self) -> String {
-        match &self.network_profile {
-            Some(profile) => format!("{}/{}", self.network_name, hex::encode(profile.network_id)),
-            None => self.network_name.clone(),
-        }
-    }
-
-    /// Whether the node runs an experimental profile.
-    pub fn is_experimental(&self) -> bool {
-        self.network_profile.is_some()
+        format!(
+            "{}/{}",
+            self.network_name,
+            hex::encode(self.network_profile.network_id)
+        )
     }
 }
 
@@ -520,10 +505,29 @@ fn parse_bool(var: &'static str, value: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn parse_profile_selection(value: &str) -> Result<Option<NetworkProfile>, ConfigError> {
+fn require_block_file_path(path: Option<String>) -> Result<String, ConfigError> {
+    path.ok_or_else(|| {
+        ConfigError::new(
+            "HELM_BLOCK_FILE",
+            "experimental_network_requires_block_store: HELM_BLOCK_FILE is required",
+        )
+    })
+}
+
+fn resolve_network_profile(selection: Option<&str>) -> Result<NetworkProfile, ConfigError> {
+    match selection {
+        None => Ok(NetworkProfile::pilot()),
+        Some(value) => parse_profile_selection(value),
+    }
+}
+
+fn parse_profile_selection(value: &str) -> Result<NetworkProfile, ConfigError> {
     match value {
-        "legacy" => Ok(None),
-        "helm-revised-pilot-v1" => Ok(Some(NetworkProfile::pilot())),
+        "helm-revised-pilot-v1" => Ok(NetworkProfile::pilot()),
+        "legacy" => Err(ConfigError::new(
+            "HELM_NETWORK_PROFILE",
+            "legacy profile is not supported; use `helm-revised-pilot-v1` or `file:<path>`",
+        )),
         other if other.starts_with("file:") => {
             let path = &other["file:".len()..];
             let contents = std::fs::read_to_string(path).map_err(|err| {
@@ -532,18 +536,18 @@ fn parse_profile_selection(value: &str) -> Result<Option<NetworkProfile>, Config
                     format!("cannot read profile file `{path}`: {err}"),
                 )
             })?;
-            NetworkProfile::from_json(&contents)
-                .map(Some)
-                .map_err(|err| {
-                    ConfigError::new(
-                        "HELM_NETWORK_PROFILE",
-                        format!("invalid profile file `{path}`: {err}"),
-                    )
-                })
+            NetworkProfile::from_json(&contents).map_err(|err| {
+                ConfigError::new(
+                    "HELM_NETWORK_PROFILE",
+                    format!("invalid profile file `{path}`: {err}"),
+                )
+            })
         }
         other => Err(ConfigError::new(
             "HELM_NETWORK_PROFILE",
-            format!("unknown profile `{other}`"),
+            format!(
+                "unknown profile `{other}` (expected `helm-revised-pilot-v1` or `file:<path>`)"
+            ),
         )),
     }
 }
@@ -553,13 +557,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_selection_builds_identity_and_bound_topic() {
-        let profile = parse_profile_selection("helm-revised-pilot-v1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(profile, NetworkProfile::pilot());
-        assert!(parse_profile_selection("legacy").unwrap().is_none());
-        assert!(parse_profile_selection("unknown-profile").is_err());
+    fn default_and_explicit_pilot_configuration_match() {
+        let default_profile = resolve_network_profile(None).unwrap();
+        let explicit = resolve_network_profile(Some("helm-revised-pilot-v1")).unwrap();
+        assert_eq!(default_profile, NetworkProfile::pilot());
+        assert_eq!(explicit, default_profile);
+        assert_eq!(
+            default_profile.genesis_block().header().hash(),
+            default_profile.genesis_hash
+        );
+        assert_eq!(explicit.network_id, default_profile.network_id);
+
+        let config = Config::default();
+        assert_eq!(config.network_profile(), &NetworkProfile::pilot());
+        assert_eq!(config.network_id(), NetworkProfile::pilot().network_id);
+    }
+
+    #[test]
+    fn profile_selection_rejects_legacy_and_unknown_names() {
+        let legacy = parse_profile_selection("legacy").unwrap_err();
+        assert!(
+            legacy
+                .to_string()
+                .contains("legacy profile is not supported")
+        );
+        let unknown = parse_profile_selection("unknown-profile").unwrap_err();
+        assert!(unknown.to_string().contains("unknown profile"));
+        assert!(resolve_network_profile(Some("legacy")).is_err());
+    }
+
+    #[test]
+    fn missing_block_file_fails_configuration() {
+        let err = require_block_file_path(None).unwrap_err();
+        assert_eq!(err.var, "HELM_BLOCK_FILE");
+        assert!(err.to_string().contains("HELM_BLOCK_FILE"));
+        assert_eq!(
+            require_block_file_path(Some("./blocks.dat".into())).unwrap(),
+            "./blocks.dat"
+        );
     }
 
     #[test]
@@ -573,32 +608,42 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::write(&path, helm_core::network::PILOT_PROFILE_JSON).unwrap();
-        let selected = parse_profile_selection(&format!("file:{}", path.display()))
-            .unwrap()
-            .unwrap();
+        let selected = parse_profile_selection(&format!("file:{}", path.display())).unwrap();
         assert_eq!(selected, NetworkProfile::pilot());
         let _ = std::fs::remove_file(&path);
+
+        let alternate_path = std::env::temp_dir().join(format!(
+            "helm-profile-alt-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let alternate_json = helm_core::network::PILOT_PROFILE_JSON
+            .replace("\"max_increase\": 2", "\"max_increase\": 1");
+        std::fs::write(&alternate_path, alternate_json).unwrap();
+        let alternate =
+            parse_profile_selection(&format!("file:{}", alternate_path.display())).unwrap();
+        assert_ne!(alternate.network_id, NetworkProfile::pilot().network_id);
+        let _ = std::fs::remove_file(&alternate_path);
 
         assert!(parse_profile_selection("file:/definitely/missing.json").is_err());
     }
 
     #[test]
-    fn profile_bound_topic_includes_network_id_while_legacy_does_not() {
-        let mut config = Config {
+    fn peer_topic_always_includes_network_identity() {
+        let profile = NetworkProfile::pilot();
+        let config = Config {
             network_name: "mesh".into(),
             ..Config::default()
         };
-        assert_eq!(config.gossipsub_topic(), "mesh");
-        assert_eq!(config.network_id(), [0; 32]);
-        assert!(!config.is_experimental());
-
-        let profile = NetworkProfile::pilot();
-        config.network_profile = Some(profile.clone());
         assert_eq!(
             config.gossipsub_topic(),
             format!("mesh/{}", hex::encode(profile.network_id))
         );
         assert_eq!(config.network_id(), profile.network_id);
-        assert!(config.is_experimental());
+        assert!(!config.gossipsub_topic().ends_with('/'));
+        assert_ne!(config.gossipsub_topic(), "mesh");
     }
 }

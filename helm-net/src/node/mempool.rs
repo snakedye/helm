@@ -1,6 +1,8 @@
 use crate::protocol::AddOutcome;
 use helm_core::ledger::Indexer;
-use helm_core::{OutputId, Transaction, TransactionError, TransactionHash, VirtualSize};
+use helm_core::{
+    NetworkProfile, OutputId, Transaction, TransactionError, TransactionHash, VirtualSize,
+};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -68,9 +70,13 @@ pub fn fee_rate_cmp(fee_a: u64, vsize_a: u64, fee_b: u64, vsize_b: u64) -> Order
 
 /// Trait for mempools, providing transaction management and a spend index.
 pub trait Mempool: Send + Sync {
-    /// Add a transaction to the mempool after verification and policy checks.
-    fn add<L: Indexer>(&mut self, tx: Transaction, indexer: &L)
-    -> Result<AddOutcome, MempoolError>;
+    /// Add a transaction to the mempool after Ordinary-mode verification and policy checks.
+    fn add<L: Indexer>(
+        &mut self,
+        tx: Transaction,
+        indexer: &L,
+        profile: &NetworkProfile,
+    ) -> Result<AddOutcome, MempoolError>;
     /// Fetch a transaction by hash.
     fn get(&self, tx_hash: &TransactionHash) -> Option<Cow<'_, Transaction>>;
     /// Return the transaction spending `output_id`, if any.
@@ -84,8 +90,12 @@ pub trait Mempool: Send + Sync {
         &mut self,
         inputs: impl IntoIterator<Item = OutputId>,
     ) -> Vec<TransactionHash>;
-    /// Re-run `verify` against the chain indexer and evict every transaction that now fails.
-    fn prune_invalid<L: Indexer>(&mut self, indexer: &L) -> Vec<TransactionHash>;
+    /// Re-run Ordinary-mode verification against the chain indexer and evict every transaction that now fails.
+    fn prune_invalid<L: Indexer>(
+        &mut self,
+        indexer: &L,
+        profile: &NetworkProfile,
+    ) -> Vec<TransactionHash>;
     /// Clears all transactions from the mempool.
     fn clear(&mut self);
     /// The configured minimum relay fee rate.
@@ -140,13 +150,14 @@ impl Mempool for SimpleMempool {
         &mut self,
         tx: Transaction,
         indexer: &L,
+        profile: &NetworkProfile,
     ) -> Result<AddOutcome, MempoolError> {
         let hash = tx.hash();
         if self.transactions.contains_key(&hash) {
             return Err(MempoolError::Duplicate { tx_hash: hash });
         }
 
-        tx.verify(indexer)
+        tx.verify(indexer, profile)
             .map_err(|err: TransactionError| MempoolError::FailedVerification(err.to_string()))?;
 
         let fee = tx
@@ -264,11 +275,15 @@ impl Mempool for SimpleMempool {
         removed
     }
 
-    fn prune_invalid<L: Indexer>(&mut self, indexer: &L) -> Vec<TransactionHash> {
+    fn prune_invalid<L: Indexer>(
+        &mut self,
+        indexer: &L,
+        profile: &NetworkProfile,
+    ) -> Vec<TransactionHash> {
         let invalid: Vec<TransactionHash> = self
             .transactions
             .iter()
-            .filter(|(_, tx)| tx.verify(indexer).is_err())
+            .filter(|(_, tx)| tx.verify(indexer, profile).is_err())
             .map(|(hash, _)| *hash)
             .collect();
         for hash in &invalid {
@@ -412,7 +427,11 @@ mod tests {
         let indexer = TestIndexer::default();
         let mut mempool = SimpleMempool::default();
         let err = mempool
-            .add(Transaction::new(vec![], vec![]), &indexer)
+            .add(
+                Transaction::new(vec![], vec![]),
+                &indexer,
+                &NetworkProfile::pilot(),
+            )
             .unwrap_err();
         assert!(matches!(err, MempoolError::FailedVerification(_)));
     }
@@ -425,9 +444,11 @@ mod tests {
             min_relay_fee_rate: 0.0,
         });
         let tx = spend(id, 10);
-        mempool.add(tx.clone(), &indexer).unwrap();
+        mempool
+            .add(tx.clone(), &indexer, &NetworkProfile::pilot())
+            .unwrap();
         assert!(matches!(
-            mempool.add(tx, &indexer),
+            mempool.add(tx, &indexer, &NetworkProfile::pilot()),
             Err(MempoolError::Duplicate { .. })
         ));
     }
@@ -441,7 +462,9 @@ mod tests {
         });
         let tx = spend_many(&[id, id], 10, 2);
 
-        let err = mempool.add(tx, &indexer).unwrap_err();
+        let err = mempool
+            .add(tx, &indexer, &NetworkProfile::pilot())
+            .unwrap_err();
         match err {
             MempoolError::FailedVerification(message) => assert!(
                 message.contains("spent more than once"),
@@ -459,7 +482,9 @@ mod tests {
         let mut mempool = SimpleMempool::new(MempoolConfig {
             min_relay_fee_rate: 0.5,
         });
-        let err = mempool.add(spend(id, 10), &indexer).unwrap_err();
+        let err = mempool
+            .add(spend(id, 10), &indexer, &NetworkProfile::pilot())
+            .unwrap_err();
         assert!(matches!(err, MempoolError::FeeTooLow { .. }));
     }
 
@@ -472,10 +497,14 @@ mod tests {
         });
         let old = spend(id, 900);
         let old_hash = old.hash();
-        mempool.add(old, &indexer).unwrap();
+        mempool
+            .add(old, &indexer, &NetworkProfile::pilot())
+            .unwrap();
 
         let new = spend(id, 100);
-        let outcome = mempool.add(new.clone(), &indexer).unwrap();
+        let outcome = mempool
+            .add(new.clone(), &indexer, &NetworkProfile::pilot())
+            .unwrap();
         assert_eq!(outcome.replaced, vec![old_hash]);
         assert_eq!(mempool.get(&new.hash()).unwrap().hash(), new.hash());
         assert!(mempool.get(&old_hash).is_none());
@@ -494,11 +523,17 @@ mod tests {
         let old_second = spend_to(second, 950, 3);
         let mut expected = vec![old_first.hash(), old_second.hash()];
         expected.sort();
-        mempool.add(old_first, &indexer).unwrap();
-        mempool.add(old_second, &indexer).unwrap();
+        mempool
+            .add(old_first, &indexer, &NetworkProfile::pilot())
+            .unwrap();
+        mempool
+            .add(old_second, &indexer, &NetworkProfile::pilot())
+            .unwrap();
 
         let replacement = spend_many(&[first, second], 1_000, 4);
-        let outcome = mempool.add(replacement.clone(), &indexer).unwrap();
+        let outcome = mempool
+            .add(replacement.clone(), &indexer, &NetworkProfile::pilot())
+            .unwrap();
         assert_eq!(outcome.replaced, expected);
         assert!(mempool.get(&replacement.hash()).is_some());
         assert_eq!(mempool.get_transactions().count(), 1);
@@ -512,19 +547,21 @@ mod tests {
             min_relay_fee_rate: 0.0,
         });
         let old = spend_to(id, 100, 2);
-        mempool.add(old, &indexer).unwrap();
+        mempool
+            .add(old, &indexer, &NetworkProfile::pilot())
+            .unwrap();
 
         // Same fee, different output: equal rate is rejected.
         let same = spend_to(id, 100, 3);
         assert!(matches!(
-            mempool.add(same, &indexer),
+            mempool.add(same, &indexer, &NetworkProfile::pilot()),
             Err(MempoolError::Conflict { .. })
         ));
 
         // Larger output means a lower fee: rejected.
         let lower = spend_to(id, 200, 4);
         assert!(matches!(
-            mempool.add(lower, &indexer),
+            mempool.add(lower, &indexer, &NetworkProfile::pilot()),
             Err(MempoolError::Conflict { .. })
         ));
     }
@@ -538,8 +575,57 @@ mod tests {
         });
         let tx = spend(id, 10);
         let hash = tx.hash();
-        mempool.add(tx, &indexer).unwrap();
+        mempool.add(tx, &indexer, &NetworkProfile::pilot()).unwrap();
         assert_eq!(mempool.remove_spending([id]), vec![hash]);
+        assert!(mempool.get(&hash).is_none());
+        assert!(mempool.spender(&id).is_none());
+    }
+
+    #[test]
+    fn rejects_version_zero_spend_even_when_it_matches_tip_lead_output() {
+        let id = OutputId::new([1; 32], 0);
+        let mut indexer = TestIndexer::with_utxos([(id, Output::new_v0(100, &[0; 32], &[0; 32]))]);
+        indexer.metadata.as_mut().unwrap().lead_output = id;
+
+        let outputs = vec![Output::new_v1(100, &[0; 32], &[0; 32])];
+        let input = Input::builder()
+            .with_output_id(id)
+            .with_public_key([1; 32])
+            .build()
+            .unwrap();
+        let tx = Transaction::new(vec![input], outputs);
+
+        let mut mempool = SimpleMempool::new(MempoolConfig {
+            min_relay_fee_rate: 0.0,
+        });
+        let err = mempool
+            .add(tx, &indexer, &NetworkProfile::pilot())
+            .unwrap_err();
+        match err {
+            MempoolError::FailedVerification(message) => {
+                assert!(message.contains("Version 0"), "unexpected error: {message}")
+            }
+            other => panic!("expected verification failure, got {other:?}"),
+        }
+        assert_eq!(mempool.get_transactions().count(), 0);
+    }
+
+    #[test]
+    fn prune_invalid_uses_ordinary_validation() {
+        let id = OutputId::new([1; 32], 0);
+        let mut indexer = TestIndexer::with_utxos([funding(id, 10)]);
+        let mut mempool = SimpleMempool::new(MempoolConfig {
+            min_relay_fee_rate: 0.0,
+        });
+        let tx = spend(id, 10);
+        let hash = tx.hash();
+        mempool.add(tx, &indexer, &NetworkProfile::pilot()).unwrap();
+
+        indexer.utxos.remove(&id);
+        assert_eq!(
+            mempool.prune_invalid(&indexer, &NetworkProfile::pilot()),
+            vec![hash]
+        );
         assert!(mempool.get(&hash).is_none());
         assert!(mempool.spender(&id).is_none());
     }

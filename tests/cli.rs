@@ -91,6 +91,8 @@ impl Node {
         command
             .current_dir(dir.path())
             .env_clear()
+            .env("HELM_INDEX_DB_PATH", dir.path().join("index.db"))
+            .env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"))
             .env(
                 "HELM_NETWORK_NAME",
                 format!("helm-cli-e2e-{}", std::process::id()),

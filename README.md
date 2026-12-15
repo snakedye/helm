@@ -43,11 +43,20 @@ cargo build -p helm --release
 ```sh
 openssl rand -hex 32
 ```
-2. Export and run:
+2. Export the required settings and run:
 ```sh
 export HELM_SECRET_KEY=<your-64-hex>
+export HELM_BLOCK_FILE=./var/node/blocks.dat
+export HELM_INDEX_DB_PATH=./var/node/index.db
 cargo run -p helm --release
 ```
+
+Nodes on `helm-revision` always run a revised network profile. An unset
+`HELM_NETWORK_PROFILE` selects the published `helm-revised-pilot-v1` pilot;
+`file:<path>` selects a custom profile, while `legacy` is rejected. Use fresh
+paths for a new network and the matching paths/profile to resume existing
+revised storage. See
+[docs/networks/helm-revised-pilot-v1.md](./docs/networks/helm-revised-pilot-v1.md).
 
 ## Docker
 
@@ -106,7 +115,8 @@ Stage 1 adds:
 - A shared block-acceptance path that quarantines the node instead of writing a
   fork block. A quarantined node serves `/info`, `/version`, and
   `/openapi.json` and returns `503 node_requires_reindex` elsewhere. Recovery is
-  deleting `HELM_INDEX_DB_PATH` and resyncing.
+  deleting `HELM_INDEX_DB_PATH` and resyncing. (Branch adoption replaces this
+  quarantine path in the branch-adoption wave.)
 - `GET /openapi.json` describes the HTTP surface.
 
 Request hardening is configured with `HELM_API_BIND`, `HELM_API_CORS_ORIGINS`,

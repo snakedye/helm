@@ -218,7 +218,7 @@ pub struct Vm<'a, I> {
     input_index: usize,
     transaction: &'a Transaction,
     indexer: &'a I,
-    supply_semantics: Option<SupplySemantics>,
+    supply_semantics: SupplySemantics,
 }
 
 /// Represents a value on the VM stack.
@@ -317,21 +317,7 @@ impl Default for OwnedStackValue {
 type VmStack<'a> = Stack<StackValue<'a>>;
 
 impl<'a, I: Indexer> Vm<'a, I> {
-    /// Create a VM that references the provided indexer.
-    ///
-    /// Supply opcodes keep the legacy `available_supply` semantics unless the
-    /// VM is constructed for an experimental profile with
-    /// [`Self::with_supply_semantics`].
-    pub fn new(indexer: &'a I, input_index: usize, transaction: &'a Transaction) -> Self {
-        Vm {
-            indexer,
-            input_index,
-            transaction,
-            supply_semantics: None,
-        }
-    }
-
-    /// Create a VM using the profile's script-visible supply semantics.
+    /// Create a VM using the profile's branch-relative supply semantics.
     pub fn with_supply_semantics(
         indexer: &'a I,
         input_index: usize,
@@ -342,7 +328,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
             indexer,
             input_index,
             transaction,
-            supply_semantics: Some(supply_semantics),
+            supply_semantics,
         }
     }
 
@@ -352,8 +338,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
 
     fn supply_value(&self, metadata: &crate::ledger::BlockMetadata) -> u64 {
         match self.supply_semantics {
-            Some(SupplySemantics::OutsideMintPool) => metadata.outside_pool,
-            None => metadata.available_supply,
+            SupplySemantics::OutsideMintPool => metadata.outside_pool,
         }
     }
 
@@ -866,7 +851,12 @@ mod tests {
         input: usize,
         transaction: &'a Transaction,
     ) -> Vm<'a, I> {
-        Vm::new(indexer, input, transaction)
+        Vm::with_supply_semantics(
+            indexer,
+            input,
+            transaction,
+            SupplySemantics::OutsideMintPool,
+        )
     }
 
     #[test]
@@ -1239,8 +1229,8 @@ mod tests {
             hash: [0; 32],
             prev_block_hash: [0; 32],
             height: 50,
-            available_supply: 100_000,
-            outside_pool: 0,
+            available_supply: 999,
+            outside_pool: 100_000,
             merkle_root: [0; 32],
             cumulative_work: crate::CumulativeWork::ZERO,
             work_credit: crate::CumulativeWork::ZERO,
@@ -1284,8 +1274,8 @@ mod tests {
             hash: [0; 32],
             prev_block_hash: [0; 32],
             height: 50,
-            available_supply: 100_000,
-            outside_pool: 0,
+            available_supply: 999,
+            outside_pool: 100_000,
             merkle_root: [0; 32],
             cumulative_work: crate::CumulativeWork::ZERO,
             work_credit: crate::CumulativeWork::ZERO,
@@ -1371,36 +1361,11 @@ mod tests {
         indexer.creator_meta = Some(creator);
         let transaction = default_transaction();
 
-        let legacy = create_vm(&indexer, 0, &transaction);
-        assert_eq!(
-            legacy.run(&[OP_PUSH_SUPPLY]),
-            Ok(OwnedStackValue::U64(70_000))
-        );
-        assert_eq!(
-            legacy.run(&[OP_SELF_SUPPLY]),
-            Ok(OwnedStackValue::U64(10_000))
-        );
-        assert_eq!(legacy.run(&[OP_PUSH_HEIGHT]), Ok(OwnedStackValue::U32(7)));
-        assert_eq!(legacy.run(&[OP_SELF_HEIGHT]), Ok(OwnedStackValue::U32(3)));
-
-        let experimental =
-            Vm::with_supply_semantics(&indexer, 0, &transaction, SupplySemantics::OutsideMintPool);
-        assert_eq!(
-            experimental.run(&[OP_PUSH_SUPPLY]),
-            Ok(OwnedStackValue::U64(50_000))
-        );
-        assert_eq!(
-            experimental.run(&[OP_SELF_SUPPLY]),
-            Ok(OwnedStackValue::U64(12_345))
-        );
-        assert_eq!(
-            experimental.run(&[OP_PUSH_HEIGHT]),
-            Ok(OwnedStackValue::U32(7))
-        );
-        assert_eq!(
-            experimental.run(&[OP_SELF_HEIGHT]),
-            Ok(OwnedStackValue::U32(3))
-        );
+        let vm = create_vm(&indexer, 0, &transaction);
+        assert_eq!(vm.run(&[OP_PUSH_SUPPLY]), Ok(OwnedStackValue::U64(50_000)));
+        assert_eq!(vm.run(&[OP_SELF_SUPPLY]), Ok(OwnedStackValue::U64(12_345)));
+        assert_eq!(vm.run(&[OP_PUSH_HEIGHT]), Ok(OwnedStackValue::U32(7)));
+        assert_eq!(vm.run(&[OP_SELF_HEIGHT]), Ok(OwnedStackValue::U32(3)));
     }
 
     #[test]

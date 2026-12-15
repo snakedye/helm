@@ -2,9 +2,10 @@
 
 This document publishes the consensus parameters, pinned Genesis, network
 identity, Reward Curve, script-visible supply semantics, and target experiment
-workload for the revised HELM experimental network. These rules apply only when
-`HELM_NETWORK_PROFILE` selects an experimental profile; legacy startup and
-legacy consensus behavior remain independent.
+workload for the revised HELM network. Every node on `helm-revision` runs a
+revised Network Profile: unset `HELM_NETWORK_PROFILE` selects the published
+pilot, named `helm-revised-pilot-v1` and `file:<path>` are supported, and
+`legacy` or unknown profiles are rejected.
 
 ## Profile parameters
 
@@ -99,7 +100,7 @@ ceilings, or increase bounds get a distinct `network_id` even when they share
 the same Genesis. `NetworkProfile::verify_profile` recomputes both derived
 fields and rejects mismatches.
 
-## Cumulative Work encoding and storage compatibility
+## Cumulative Work encoding and storage
 
 Exact `CumulativeWork` stores normalized little-endian `u64` limbs, with zero
 represented by an empty limb list. Arithmetic supports adding `2^d` for every
@@ -113,31 +114,29 @@ Genesis has `work_credit = 0` and `cumulative_work = 0`. Each validated
 descendant credits exactly `2^d`, where `d` is the Difficulty of the Mask it
 solved, and adds that credit to its parent branch's cumulative work.
 
-Legacy v1 storage keeps the exact old `block_index` postcard layout through
-`LegacyBlockMetadataV1` (`version, hash, prev_block_hash, height,
-available_supply, lead_output, cumulative_work: U256, merkle_root, cursor`).
-Conversion to current `BlockMetadata` maps the legacy U256 losslessly and fills
-new experimental-only fields with deterministic placeholders (`work_credit =
-0`, `outside_pool = 0`). Conversion back preserves legacy fields exactly and
-rejects work totals that exceed `U256`. The legacy codec keeps reading stored
-historical metadata unchanged. Experimental v2 storage records exact
-`CumulativeWork`; startup reconciliation rebuilds and verifies v2 metadata from
-stored Blocks and the winning branch replay, while legacy v1 metadata remains
-under legacy behavior.
+Revised storage records exact `CumulativeWork` in the v2 metadata table
+(`block_index_v2`) and stores the profile identity (`schema_version`,
+`network_id`, and `profile_name`) in the recovery table. Startup creates that
+identity on fresh paths and resumes only matching revised storage. Legacy v1
+storage, storage with a mismatched profile identity, and storage with an
+unsupported or mismatched schema fail with `storage_profile_mismatch` and
+fresh-path guidance without modifying existing data. There is no legacy v1
+metadata codec, legacy storage branch, or pruned-startup fallback in the node
+runtime.
 
 ## LUTXO placement and covenant
 
-On experimental profiles, Output Version 0 is reserved for the LUTXO
-transition. In every non-Genesis Block, only `tx[0].inputs[0]` may spend the
-parent's live LUTXO and only `tx[0].outputs[0]` may create the successor
-Version 0 Output. The LUTXO Input is authorized by the fixed four-byte covenant
-`00 29 30 85` (`OP_FALSE OP_LOCK_VERSION OP_SIGHASH_ALL OP_VERIFYSIG`) and a
-Sighash All signature verified against the Input's Public Key. Every other
-Input and Output in the Block is ordinary; historical LUTXOs, misplaced
-Version 0 spends/outputs, and Version 0 use in standalone transaction or
-Mempool validation are rejected. These stricter rules take effect only when
-`HELM_NETWORK_PROFILE` selects an experimental profile; legacy validation keeps
-its existing Version 0 path and Tip-based mining exemption.
+Output Version 0 is reserved exclusively for the LUTXO transition. In every
+non-Genesis Block, only `tx[0].inputs[0]` may spend the parent's live LUTXO and
+only `tx[0].outputs[0]` may create the successor Version 0 Output. The LUTXO
+Input is authorized by the fixed four-byte covenant `00 29 30 85` (`OP_FALSE
+OP_LOCK_VERSION OP_SIGHASH_ALL OP_VERIFYSIG`) and a Sighash All signature
+verified against the Input's Public Key. Every other Input and Output in the
+Block is ordinary; historical LUTXOs, misplaced Version 0 spends/outputs, and
+Version 0 use in standalone transaction, RPC preflight, or Mempool validation
+are rejected. Ordinary validation rejects every Version 0 spend or creation,
+including a transaction matching the Tip LUTXO; the Tip-based mining exemption
+is removed.
 
 ## Accounting and script-visible supply
 
@@ -147,7 +146,7 @@ The revised profile tracks three distinct quantities:
   Pool).
 - **Value outside the Mint Pool `O`**: `initial_supply - S`. This is the
   present value outside the pool and is what `OP_PUSH_SUPPLY` and
-  `OP_SELF_SUPPLY` expose on experimental profiles.
+  `OP_SELF_SUPPLY` expose.
 - **Historical Available Supply**: cumulative net issuance
   `sum over Blocks max(0, S - S')` from Genesis. It can exceed the initial
   supply when Fees or ordinary inputs replenish the pool and value is released
@@ -156,8 +155,9 @@ The revised profile tracks three distinct quantities:
 `OP_PUSH_HEIGHT` and `OP_PUSH_SUPPLY` read the validation context Block (the
 candidate parent during candidate Block validation; the canonical Tip for
 standalone/Mempool validation). `OP_SELF_HEIGHT` and `OP_SELF_SUPPLY` read the
-Block that created the spent Output on the same branch. Legacy profiles keep
-the old `available_supply` behavior for these opcodes.
+Block that created the spent Output on the same branch. Supply opcodes always
+use this branch-relative semantics; there is no fallback to historical
+`available_supply`.
 
 Recycling example (initial supply 1,000,000):
 
@@ -188,12 +188,13 @@ issuance by a Script.
 Wall-clock timings vary with the host; experiment pacing uses the logical clock
 in the harness and records actual validation/propagation timings separately.
 
-## Running an experimental node
+## Running a revised node
 
-Experimental startup requires fresh storage and a full block store:
+Every node requires the full block store and fresh or matching revised storage.
+With `HELM_NETWORK_PROFILE` unset (or explicitly set to
+`helm-revised-pilot-v1`), the node selects the published pilot profile:
 
 ```bash
-HELM_NETWORK_PROFILE=helm-revised-pilot-v1 \
 HELM_NETWORK_NAME=helm-exp-pilot \
 HELM_INDEX_DB_PATH=./var/pilot/node-0/index.db \
 HELM_BLOCK_FILE=./var/pilot/node-0/blocks.dat \
@@ -205,30 +206,39 @@ HELM_PEER_DISCOVERY=explicit \
 ./target/debug/helm
 ```
 
+Setting `HELM_NETWORK_PROFILE=helm-revised-pilot-v1` explicitly produces the
+same Genesis hash and Network Identity. Startup fails when `HELM_BLOCK_FILE` is
+missing, when `HELM_NETWORK_PROFILE=legacy` or an unknown profile is selected,
+and when a profile file is missing or invalid.
+
 A custom profile is selected with
-`HELM_NETWORK_PROFILE=file:<path-to-profile.json>`. Check identity through
-`GET /info`:
+`HELM_NETWORK_PROFILE=file:<path-to-profile.json>`. Fresh paths initialize
+revised storage with the selected identity. Restarting with matching storage
+resumes the same Ledger and pinned Genesis. Legacy v1 paths and storage with a
+mismatched revised identity or schema fail with `storage_profile_mismatch` and
+instructions to use fresh storage paths, leaving existing data unchanged.
+
+Peer gossip and sync topics are always bound to
+`{HELM_NETWORK_NAME}/{network_id_hex}` for the selected profile; there is no
+untagged topic fallback. Check identity through `GET /info`:
 
 ```bash
 curl -s http://127.0.0.1:3000/info
 ```
 
-Experimental `/info` reports `profile`, `network_id`, `genesis_hash`,
-`initial_supply`, `cumulative_work`, `tip_solved_difficulty`,
-`tip_announced_difficulty`, `locked_supply`, `outside_pool`, and
-`historical_available_supply` with exact decimal strings for monetary/work
-values.
+`/info` reports `profile`, `network_id`, `genesis_hash`, `initial_supply`,
+`cumulative_work`, `tip_solved_difficulty`, `tip_announced_difficulty`,
+`locked_supply`, `outside_pool`, and `historical_available_supply` with exact
+decimal strings for monetary/work values.
 
-Legacy startup is checked by omitting `HELM_NETWORK_PROFILE` (or setting it to
-`legacy`) and using fresh legacy storage. Its old table layout, metadata,
-quarantine behavior, and API shapes remain in effect; opening v2 experimental
-storage under legacy is rejected with `storage_profile_mismatch`.
+Legacy profile selection and legacy v1 storage are rejected; use fresh paths
+for the revised network.
 
-Block Version dispatch is explicit on every profile: Version 0 and Version 1
-keep their documented rules, and any other version returns
-`BlockError::UnsupportedBlockVersion` before validation effects. The check
-applies to newly validated or replayed Blocks; historical stored legacy Blocks
-remain readable without being revalidated on storage open.
+Block Version dispatch is explicit: Version 1 is the only accepted Block
+Version for the pinned Genesis and all descendants. Versions 0, 2, 255, and any
+other version return `BlockError::UnsupportedBlockVersion` before validation
+effects or Indexer lookups. Output Version 0 still designates the LUTXO role; it
+is not a legacy proof rule.
 
 ## Mining configuration
 

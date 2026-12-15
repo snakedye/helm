@@ -83,10 +83,15 @@ impl ReplayView {
         }
         chain.reverse();
         let first = chain.first().ok_or(BranchViewError::MissingHistory)?;
-        if first.prev_block_hash != [0; 32] || first.header().hash() != profile.genesis_hash {
-            return Err(BranchViewError::GenesisMismatch);
+        if first.version != crate::Version::ONE {
+            return Err(BranchViewError::InvalidBlock(
+                BlockError::UnsupportedBlockVersion(first.version.inner()),
+            ));
         }
-        if first != &profile.genesis_block() {
+        if first.prev_block_hash != [0; 32]
+            || first.header().hash() != profile.genesis_hash
+            || first != &profile.genesis_block()
+        {
             return Err(BranchViewError::GenesisMismatch);
         }
 
@@ -422,6 +427,35 @@ mod tests {
             ReplayView::from_ledger(&ledger, &profile, &[0xEE; 32]).unwrap_err(),
             BranchViewError::MissingHistory
         );
+    }
+
+    #[test]
+    fn replay_rejects_unsupported_block_versions() {
+        let profile = NetworkProfile::pilot();
+        let genesis = profile.genesis_block();
+        for version in [Version::ZERO, Version::TWO, Version::THREE, Version(255)] {
+            let mut block = profile.genesis_block();
+            block.version = version;
+            let hash = block.header().hash();
+            let mut ledger = MockLedger::default();
+            ledger.blocks.insert(hash, block);
+            assert_eq!(
+                ReplayView::from_ledger(&ledger, &profile, &hash).unwrap_err(),
+                BranchViewError::InvalidBlock(BlockError::UnsupportedBlockVersion(version.inner()))
+            );
+
+            // A stored descendant with an unsupported version is rejected
+            // during replay rather than treated as valid history.
+            let descendant = Block::new(version, profile.genesis_hash);
+            let descendant_hash = descendant.header().hash();
+            let mut ledger = MockLedger::default();
+            ledger.blocks.insert(profile.genesis_hash, genesis.clone());
+            ledger.blocks.insert(descendant_hash, descendant);
+            assert_eq!(
+                ReplayView::from_ledger(&ledger, &profile, &descendant_hash).unwrap_err(),
+                BranchViewError::InvalidBlock(BlockError::UnsupportedBlockVersion(version.inner()))
+            );
+        }
     }
 
     #[test]

@@ -9,10 +9,9 @@ The module is designed to be used with a blockchain ledger/indexer and
 supports extensible script and witness validation for advanced transaction types.
 */
 
-use crate::Version;
-use crate::vm::{check_sig_script, p2wsh};
+use crate::{NetworkProfile, Version, validation::verify_transaction_for_mode};
 
-use super::vm::{ExecError, Vm, p2pkh};
+use super::vm::ExecError;
 use super::{
     Hash, PublicKey, commitment, deserialize_arr, deserialize_vec, ledger::Indexer,
     serialize_to_hex,
@@ -630,85 +629,21 @@ impl Transaction {
         template.hash()
     }
 
-    /// Verifies the transaction against the indexer.
-    pub fn verify<L: Indexer>(&self, indexer: &L) -> Result<(), TransactionError> {
-        let mut total_input_amount = 0_u128;
-        let prev_block = indexer.get_last_block_metadata();
-        let reward = self
-            .inputs
-            .get(0)
-            .map(|input| input.output_id)
-            .zip(prev_block.as_ref())
-            .filter(|(utxo, meta)| &meta.lead_output == utxo);
-
-        if self.inputs.len() > MAX_ALLOWED {
-            return Err(TransactionError::TooManyInputs);
-        }
-        if self.outputs.len() > MAX_ALLOWED {
-            return Err(TransactionError::TooManyOutputs);
-        }
-
-        // A transaction with neither inputs nor outputs carries no value and
-        // cannot satisfy any spending condition. Reject it here so it cannot be
-        // accepted into a block or panic block indexing. Genesis-shaped funding
-        // transactions keep zero inputs but always create at least one output.
-        if self.inputs.is_empty() && self.outputs.is_empty() {
-            return Err(TransactionError::MissingInputs);
-        }
-
-        ensure_unique_spends(self.inputs.iter().map(|input| input.output_id))?;
-
-        for (i, input) in self.inputs.iter().enumerate() {
-            let vm = Vm::new(indexer, i, self);
-
-            // Lookup referenced utxo
-            let utxo = indexer
-                .get_output(&input.output_id)
-                .ok_or(TransactionError::InvalidOutput(input.output_id))?;
-            add_amount(&mut total_input_amount, utxo.amount)?;
-
-            match utxo.version {
-                Version::ZERO => {
-                    // For mining transactions, only the signature is checked
-                    vm.run(&check_sig_script())
-                }
-                Version::ONE => {
-                    // V1 transactions use a simple P2PK script
-                    vm.run(&p2pkh())
-                }
-                Version::TWO => {
-                    // V2 transactions can use a more complex script
-                    vm.run(&utxo.data)
-                }
-                Version::THREE => {
-                    // V3 transactions support segwit
-                    if input.witness.is_empty() {
-                        return Err(TransactionError::EmptyWitness);
-                    }
-                    if input.witness.len() > MAX_WITNESS_SIZE {
-                        return Err(TransactionError::InvalidWitnessSize);
-                    }
-                    vm.run(&p2wsh()).and_then(|_| vm.run(&input.witness))
-                }
-                _ => return Err(TransactionError::InvalidVersion(utxo.version.inner())),
-            }
-            .map_err(|err| TransactionError::Execution {
-                output_id: input.output_id,
-                error: err,
-            })?;
-        }
-        if reward.is_some() {
-            return Ok(());
-        }
-
-        let total_output_amount = sum_amounts(self.outputs.iter().map(|output| output.amount))?;
-        if prev_block.is_some() && total_output_amount > total_input_amount {
-            return Err(TransactionError::InvalidBalance {
-                total_input: amount_u64(total_input_amount)?,
-                total_output: amount_u64(total_output_amount)?,
-            });
-        }
-        Ok(())
+    /// Verifies the transaction against the canonical view in Ordinary mode.
+    ///
+    /// Standalone, Mempool, and RPC validation reject every Version 0 Input
+    /// spend and Output creation and require outputs not to exceed inputs.
+    pub fn verify<L: Indexer>(
+        &self,
+        indexer: &L,
+        profile: &NetworkProfile,
+    ) -> Result<(), TransactionError> {
+        verify_transaction_for_mode(
+            self,
+            indexer,
+            profile,
+            crate::validation::TxValidationMode::Ordinary,
+        )
     }
 
     /// Calculates the transaction fee as sum(inputs) - sum(outputs).
@@ -774,7 +709,7 @@ mod tests {
         block::{Block, BlockError},
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         vm::{
-            DecodeError,
+            DecodeError, check_sig_script,
             op::r#const::{
                 OP_CHECKMULTISIG, OP_CHECKSIG, OP_CLONE, OP_EQUAL, OP_FALSE, OP_LOCK_VERSION,
                 OP_OUT_AMT, OP_OUT_COMM, OP_OUT_COUNT, OP_OUT_DATA, OP_PRAGMA, OP_PUSH_BYTE,
@@ -1116,7 +1051,7 @@ mod tests {
         );
 
         assert_eq!(
-            spending_tx.verify(&indexer),
+            spending_tx.verify(&indexer, &NetworkProfile::pilot()),
             Err(TransactionError::AmountOverflow)
         );
     }
@@ -1147,7 +1082,7 @@ mod tests {
             outputs: vec![Output::new_v1(99, &[0u8; 32], &[0u8; 32])],
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Err(TransactionError::Execution { .. }) => {}
             other => panic!("Expected Execution error, got: {:?}", other),
         }
@@ -1178,7 +1113,7 @@ mod tests {
             outputs: vec![Output::new_v1(99, &[0u8; 32], &[0u8; 32])],
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Err(TransactionError::InvalidVersion(4)) => {}
             other => panic!("Expected InvalidVersion(4), got: {:?}", other),
         }
@@ -1227,53 +1162,56 @@ mod tests {
             outputs: new_outputs,
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Err(TransactionError::InvalidBalance { .. }) => {}
             other => panic!("Expected InvalidBalance error, got: {:?}", other),
         }
     }
 
     #[test]
-    fn test_transaction_verify_valid_coinbase() {
+    fn test_transaction_verify_rejects_standalone_lutxo_spend_without_tip_exemption() {
         let utxo_id = OutputId::new([1u8; 32], 0);
-        let data = [12u8; 32];
         let mask = [0u8; 32];
         let amount = 200;
 
-        // The lead_output matches the first input, so verify() treats this as a coinbase
+        // Even when the spent Output matches the Tip lead_output, standalone
+        // Ordinary validation must reject Version 0.
         let mut indexer = MockIndexer::default().with_lead_output(utxo_id);
-        indexer.insert(
-            utxo_id,
-            Output {
-                version: Version::ZERO,
-                amount,
-                data,
-                commitment: mask,
-            },
-        );
+        indexer.insert(utxo_id, Output::new_v0(amount, &mask, &[0u8; 32]));
 
-        let new_outputs = vec![Output {
-            version: Version::ZERO,
-            amount: amount / 2,
-            data,
-            commitment: mask,
-        }];
+        let new_outputs = vec![Output::new_v1(amount / 2, &[0u8; 32], &[0u8; 32])];
         let sighash = sighash(&[utxo_id], &new_outputs);
         let input = Input::builder()
             .with_output_id(utxo_id)
             .sign(&[11u8; 32], sighash)
             .build()
             .unwrap();
+        let spending_tx = Transaction::new(vec![input], new_outputs);
 
-        let spending_tx = Transaction {
-            inputs: vec![input],
-            outputs: new_outputs,
-        };
+        assert_eq!(
+            spending_tx.verify(&indexer, &NetworkProfile::pilot()),
+            Err(TransactionError::ReservedVersionZero)
+        );
+    }
 
-        match spending_tx.verify(&indexer) {
-            Ok(_) => {}
-            other => panic!("Expected Ok, got: {:?}", other),
-        }
+    #[test]
+    fn test_transaction_verify_rejects_standalone_version_zero_creation() {
+        let utxo_id = OutputId::new([1u8; 32], 0);
+        let public_key = crate::keypair(&[11u8; 32]).verifying_key().to_bytes();
+        let mut indexer = MockIndexer::default().with_balance_check();
+        indexer.insert(utxo_id, Output::new_v1(100, &public_key, &[0; 32]));
+
+        let outputs = vec![Output::new_v0(100, &[0; 32], &[0; 32])];
+        let input = Input::builder()
+            .with_output_id(utxo_id)
+            .with_public_key(public_key)
+            .build()
+            .unwrap();
+        let tx = Transaction::new(vec![input], outputs);
+        assert_eq!(
+            tx.verify(&indexer, &NetworkProfile::pilot()),
+            Err(TransactionError::ReservedVersionZero)
+        );
     }
 
     #[test]
@@ -1303,7 +1241,7 @@ mod tests {
             outputs: new_outputs,
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Ok(_) => {}
             other => panic!("Expected Ok, got: {:?}", other),
         }
@@ -1347,7 +1285,7 @@ mod tests {
                 );
                 let spending_tx = out_index_spend();
 
-                let result = spending_tx.verify(&indexer);
+                let result = spending_tx.verify(&indexer, &NetworkProfile::pilot());
                 assert!(
                     matches!(result, Err(TransactionError::Execution { .. })),
                     "opcode {opcode:#x} at index {index} should fail execution, got {result:?}"
@@ -1366,7 +1304,10 @@ mod tests {
             );
             let spending_tx = out_index_spend();
 
-            assert_eq!(spending_tx.verify(&indexer), Ok(()));
+            assert_eq!(
+                spending_tx.verify(&indexer, &NetworkProfile::pilot()),
+                Ok(())
+            );
         }
     }
 
@@ -1415,7 +1356,9 @@ mod tests {
             OutputId::new([7u8; 32], 0),
             Output::new_v2_with_commitment(50, &out_count_script(expected, push_u32), &[0; 32]),
         );
-        out_count_spend(output_count).verify(&indexer).is_ok()
+        out_count_spend(output_count)
+            .verify(&indexer, &NetworkProfile::pilot())
+            .is_ok()
     }
 
     #[test]
@@ -1488,7 +1431,7 @@ mod tests {
             );
             let spending_tx = lock_version_spend(&versions);
 
-            let result = spending_tx.verify(&indexer);
+            let result = spending_tx.verify(&indexer, &NetworkProfile::pilot());
             if valid {
                 assert_eq!(result, Ok(()), "index {index}, outputs {versions:?}");
             } else {
@@ -1526,7 +1469,7 @@ mod tests {
             outputs: vec![Output::new_v1(1, &[0u8; 32], &[0u8; 32])],
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Err(TransactionError::TooManyInputs) => {}
             other => panic!("Expected TooManyInputs error, got: {:?}", other),
         }
@@ -1551,7 +1494,7 @@ mod tests {
             outputs,
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Err(TransactionError::TooManyOutputs) => {}
             other => panic!("Expected TooManyOutputs error, got: {:?}", other),
         }
@@ -1609,7 +1552,7 @@ mod tests {
             outputs: new_outputs,
         };
 
-        match spending_tx.verify(&indexer) {
+        match spending_tx.verify(&indexer, &NetworkProfile::pilot()) {
             Err(TransactionError::Execution { .. }) => {}
             other => panic!("Expected Execution error, got: {:?}", other),
         }
@@ -1670,11 +1613,11 @@ mod tests {
         indexer.insert(mismatched_id, mismatched);
 
         let tx = Transaction::new(vec![spend(matching_id)], outputs.clone());
-        assert_eq!(tx.verify(&indexer), Ok(()));
+        assert_eq!(tx.verify(&indexer, &NetworkProfile::pilot()), Ok(()));
 
         let tx = Transaction::new(vec![spend(mismatched_id)], outputs);
         assert!(matches!(
-            tx.verify(&indexer),
+            tx.verify(&indexer, &NetworkProfile::pilot()),
             Err(TransactionError::Execution { .. })
         ));
     }
@@ -1704,7 +1647,7 @@ mod tests {
         let spending_tx = Transaction::new(vec![input], outputs);
 
         assert_eq!(
-            spending_tx.verify(&indexer),
+            spending_tx.verify(&indexer, &NetworkProfile::pilot()),
             Err(TransactionError::EmptyWitness)
         );
     }
@@ -1754,7 +1697,7 @@ mod tests {
             input.signature[0] ^= 0xFF;
         }
 
-        Transaction::new(vec![input], outputs).verify(&indexer)
+        Transaction::new(vec![input], outputs).verify(&indexer, &NetworkProfile::pilot())
     }
 
     #[test]
@@ -1827,7 +1770,7 @@ mod tests {
             .build()
             .unwrap();
 
-        Transaction::new(vec![input], outputs).verify(&indexer)
+        Transaction::new(vec![input], outputs).verify(&indexer, &NetworkProfile::pilot())
     }
 
     #[test]
@@ -1870,7 +1813,7 @@ mod tests {
         );
 
         assert!(matches!(
-            spending_tx.verify(&indexer),
+            spending_tx.verify(&indexer, &NetworkProfile::pilot()),
             Err(TransactionError::Execution { .. })
         ));
     }
@@ -1950,7 +1893,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            execution_decode_error(Transaction::new(vec![input], outputs).verify(&indexer)),
+            execution_decode_error(
+                Transaction::new(vec![input], outputs).verify(&indexer, &NetworkProfile::pilot())
+            ),
             Some(DecodeError::TruncatedImmediate {
                 opcode: OP_PUSH_BYTES
             })
@@ -2124,7 +2069,7 @@ mod tests {
                 .unwrap();
             input.signature = [0u8; 64];
             let tx = Transaction::new(vec![input], self.outputs.clone());
-            ms_assert_rejected(tx.verify(&self.indexer));
+            ms_assert_rejected(tx.verify(&self.indexer, &NetworkProfile::pilot()));
         }
 
         fn output(&self) -> Output {
@@ -2138,7 +2083,10 @@ mod tests {
         let key = ms_key(11);
         let tx = fixture.spend(&[(1, &key)]);
 
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
     }
 
     #[test]
@@ -2146,7 +2094,10 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let tx = fixture.spend(&[(1, &fixture.signers[0]), (3, &fixture.signers[2])]);
 
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
     }
 
     #[test]
@@ -2154,7 +2105,10 @@ mod tests {
         let fixture = MultisigFixture::new(2, &[1, 2, 3]);
         let tx = fixture.spend(&[(2, &fixture.signers[1]), (3, &fixture.signers[2])]);
 
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
     }
 
     #[test]
@@ -2166,7 +2120,10 @@ mod tests {
             (3, &fixture.signers[2]),
         ]);
 
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
     }
 
     #[test]
@@ -2182,7 +2139,10 @@ mod tests {
             .collect();
         let tx = fixture.spend(&signers);
 
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
     }
 
     #[test]
@@ -2191,10 +2151,16 @@ mod tests {
         let mut tx = fixture.spend(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
 
         assert_eq!(tx.inputs[0].signature, [0u8; 64]);
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
 
         tx.inputs[0].signature = [0xAB; 64];
-        assert!(matches!(tx.verify(&fixture.indexer), Ok(())));
+        assert!(matches!(
+            tx.verify(&fixture.indexer, &NetworkProfile::pilot()),
+            Ok(())
+        ));
     }
 
     #[test]
@@ -2273,7 +2239,7 @@ mod tests {
 
         let tx = fixture.spend(&[(1, &fixture.signers[0]), (2, &fixture.signers[1])]);
 
-        ms_assert_rejected(tx.verify(&fixture.indexer));
+        ms_assert_rejected(tx.verify(&fixture.indexer, &NetworkProfile::pilot()));
     }
 
     #[test]
@@ -2301,7 +2267,7 @@ mod tests {
         // Change the outputs after signing so the sighash no longer matches.
         tx.outputs = vec![Output::new_v1(MS_AMOUNT, &[1u8; 32], &[2u8; 32])];
 
-        ms_assert_rejected(tx.verify(&fixture.indexer));
+        ms_assert_rejected(tx.verify(&fixture.indexer, &NetworkProfile::pilot()));
     }
 
     #[test]
@@ -2332,7 +2298,7 @@ mod tests {
             .unwrap();
         let tx = Transaction::new(vec![input], ms_outputs(MS_AMOUNT));
 
-        ms_assert_rejected(tx.verify(&indexer));
+        ms_assert_rejected(tx.verify(&indexer, &NetworkProfile::pilot()));
     }
 
     #[test]
@@ -2365,17 +2331,28 @@ mod tests {
         let indexer = MockIndexer::default().with_balance_check();
         let tx = Transaction::new(vec![], vec![]);
 
-        assert_eq!(tx.verify(&indexer), Err(TransactionError::MissingInputs));
+        assert_eq!(
+            tx.verify(&indexer, &NetworkProfile::pilot()),
+            Err(TransactionError::MissingInputs)
+        );
     }
 
     #[test]
-    fn test_transaction_verify_allows_zero_input_funding_output() {
-        // Genesis-shaped funding transactions have no inputs but create an
-        // output; they must remain valid so a fresh chain can be bootstrapped.
-        let tx = Transaction::new(vec![], vec![Output::new_v0(1, &[0; 32], &[0; 32])]);
+    fn test_transaction_verify_rejects_zero_input_value_creation() {
+        // Ordinary validation has no implicit value source: zero-input
+        // Transactions may not create Version 0 Outputs or positive balances.
         let indexer = MockIndexer::default();
+        let v0 = Transaction::new(vec![], vec![Output::new_v0(1, &[0; 32], &[0; 32])]);
+        assert_eq!(
+            v0.verify(&indexer, &NetworkProfile::pilot()),
+            Err(TransactionError::ReservedVersionZero)
+        );
 
-        assert_eq!(tx.verify(&indexer), Ok(()));
+        let v1 = Transaction::new(vec![], vec![Output::new_v1(1, &[0; 32], &[0; 32])]);
+        assert!(matches!(
+            v1.verify(&indexer, &NetworkProfile::pilot()),
+            Err(TransactionError::InvalidBalance { .. })
+        ));
     }
 
     #[test]
@@ -2396,7 +2373,7 @@ mod tests {
         let tx = Transaction::new(vec![input.clone(), input], outputs);
 
         assert_eq!(
-            tx.verify(&indexer),
+            tx.verify(&indexer, &NetworkProfile::pilot()),
             Err(TransactionError::DoubleSpend(utxo_id))
         );
     }

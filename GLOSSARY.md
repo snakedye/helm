@@ -112,7 +112,7 @@ The one-based position of a **Public Key** in a **Multisig Policy**'s sorted key
 _Avoid_: key slot, signer number
 
 **Fee**:
-The value of an ordinary **Transaction**'s **Inputs** minus its **Outputs**. On revised experimental profiles, validated non-mining **Fees** are collected once per **Block** and may fund a mining payout or be returned to the **Mint Pool**; they cannot make an invalid **Transaction** valid. The legacy profile keeps its existing fee claim behavior.
+The value of an ordinary **Transaction**'s **Inputs** minus its **Outputs**. Validated non-mining **Fees** are collected once per **Block** and may fund a mining payout or be returned to the **Mint Pool**; they cannot make an invalid **Transaction** valid.
 _Avoid_: commission, tip
 
 **Double Spend**:
@@ -172,19 +172,19 @@ The unmined supply held by the **LUTXO**. It shrinks by the **Miner Reward** on 
 _Avoid_: reserve, treasury
 
 **Locked Supply**:
-The amount held by the current **LUTXO**, i.e. the size of the **Mint Pool**. On revised experimental profiles it is recorded directly as `locked_supply`.
+The amount held by the current **LUTXO**, i.e. the size of the **Mint Pool**. It is recorded directly as `locked_supply`.
 _Avoid_: balance, reserve
 
 **Value Outside the Mint Pool**:
-On revised experimental profiles, `initial_supply - locked_supply`: the present value that has left the **Mint Pool**, whether by issuance, **Fees**, or ordinary contributions. `OP_PUSH_SUPPLY` and `OP_SELF_SUPPLY` expose this branch-relative quantity on experimental profiles. It is distinct from historical issuance after recycling.
+`initial_supply - locked_supply`: the present value that has left the **Mint Pool**, whether by issuance, **Fees**, or ordinary contributions. `OP_PUSH_SUPPLY` and `OP_SELF_SUPPLY` expose this branch-relative quantity. It is distinct from historical issuance after recycling.
 _Avoid_: circulating supply, total supply, money supply
 
 **Available Supply**:
-On revised experimental profiles, the historical cumulative net issuance from **Genesis**: the exact sum of `max(0, old_locked_supply - new_locked_supply)` over each **Block**. It can exceed the initial supply after **Fees** or ordinary inputs replenish the pool and value is released again. It is an explorer/metric quantity and is not the value exposed by the supply opcodes. The legacy profile keeps its old running **Mint Pool** decrease metric.
+The historical cumulative net issuance from **Genesis**: the exact sum of `max(0, old_locked_supply - new_locked_supply)` over each **Block**. It can exceed the initial supply after **Fees** or ordinary inputs replenish the pool and value is released again. It is an explorer/metric quantity and is not the value exposed by the supply opcodes.
 _Avoid_: circulating supply, total supply, money supply
 
 **Miner Reward**:
-The newly issued value paid to a **Block**'s miner, bounded by the **Reward Curve** `R(d)` from the solved **Mask**'s **Difficulty** `d` and by the available **Mint Pool**, and taken from that pool. On revised experimental profiles, validated **Fees** and ordinary mining inputs are separate funding sources recorded apart from issuance.
+The newly issued value paid to a **Block**'s miner, bounded by the **Reward Curve** `R(d)` from the solved **Mask**'s **Difficulty** `d` and by the available **Mint Pool**, and taken from that pool. Validated **Fees** and ordinary mining inputs are separate funding sources recorded apart from issuance.
 _Avoid_: block reward, subsidy, coinbase reward
 
 **Reward Curve**:
@@ -192,7 +192,7 @@ The exact integer function `R(d)` from a **Mask**'s **Difficulty** `d` to the ma
 _Avoid_: emission schedule
 
 **Supply Preservation**:
-On revised experimental profiles, the pair of checked Block rules `S' + P = S + A + F` and `S' >= max(0, S - R(d))`, where `S`/`S'` are parent/successor **LUTXO** amounts, `A` is the ordinary **Mining Transaction** input total, `P` is its ordinary output total excluding output 0, `d` is the solved **Difficulty**, and `F` is validated non-mining **Fees**. A Difficulty-0 **Block** may pay **Fees** but cannot net-draw from the pool. The legacy profile keeps its old supply bounds.
+The pair of checked Block rules `S' + P = S + A + F` and `S' >= max(0, S - R(d))`, where `S`/`S'` are parent/successor **LUTXO** amounts, `A` is the ordinary **Mining Transaction** input total, `P` is its ordinary output total excluding output 0, `d` is the solved **Difficulty**, and `F` is validated non-mining **Fees**. A Difficulty-0 **Block** may pay **Fees** but cannot net-draw from the pool.
 _Avoid_: inflation check, balance check
 
 ### Mempool and fees
