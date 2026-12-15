@@ -2,19 +2,23 @@ mod api;
 mod indexer;
 
 use helm_core::{
-    Block, MAX_BLOCK_SIZE, SecretKey, Transaction, Version, VirtualSize,
-    ledger::{Indexer, Query},
-    miner,
+    Hash, Input, MAX_BLOCK_SIZE, NetworkProfile, Output, OutputId, ReplayView, SecretKey, Version,
+    VirtualSize,
+    ledger::{Indexer, Ledger},
+    mask_difficulty, miner,
 };
 use helm_db::{FileStore, RedbIndexer};
 use helm_net::{
-    ApiConfig, Config, HelmNode, RpcClient, SyncHandle,
+    ApiConfig, Config, HelmNode, PoolDrawPolicy, RpcClient, SyncHandle,
     mempool::{MempoolConfig, SimpleMempool, fee_rate_cmp},
-    protocol::NodeStatus,
 };
 use indexer::NodeStore;
 use rand::{TryRngCore, rngs::OsRng};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tracing::{Level, debug, error, info};
 
 #[tokio::main]
@@ -46,18 +50,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => RedbIndexer::open_experimental(path, &profile)?,
         None => RedbIndexer::in_memory_experimental(&profile)?,
     };
-    let mut indexer = indexer.with_scanner(|_| true);
+    let indexer = indexer.with_scanner(|_| true);
+    // Every node uses the full block store; attach it before admission so
+    // every stored Metadata cursor references a persisted Block body.
+    let mut indexer = indexer.with_fs(FileStore::new(block_file_path)?);
 
     // Store the public key in the recovery table
     indexer.store("public_key", public_key)?;
 
-    // A persisted marker means a fork was refused before a restart.
-    let needs_reindex = indexer.needs_reindex();
-    if needs_reindex {
-        error!(
-            "Node is quarantined (needs reindex): delete HELM_INDEX_DB_PATH and restart to resync from peers"
-        );
-    }
+    // Rebuild canonical tables and the undo journal from stored retained
+    // Blocks before serving requests, repairing any interrupted switch.
+    indexer.reconcile()?;
 
     let genesis_block = profile.genesis_block();
     let genesis_block_hash = genesis_block.header().hash();
@@ -92,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Every node uses the full block store.
-    let ledger = NodeStore::new(indexer.with_fs(FileStore::new(block_file_path)?));
+    let ledger = NodeStore::new(indexer);
 
     // Create a mempool
     let mempool = SimpleMempool::new(MempoolConfig {
@@ -109,8 +112,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Create the EuppNode (do not block the current task yet)
-    let node = HelmNode::new(config.clone(), ledger, mempool).with_reindex_required(needs_reindex);
+    let node = HelmNode::new(config.clone(), ledger, mempool);
     let sync_handle = node.sync_handle();
+    let indexer_handle = node.indexer_handle();
+    let mining_settings = MiningSettings {
+        next_mask: config.mining_next_mask,
+        pool_draw: config.mining_pool_draw,
+        sponsor_outputs: config.mining_sponsor_outputs.clone(),
+        payouts: config.mining_payouts.clone(),
+        lazy: config.lazy,
+    };
+    let mining_enabled = config.difficulty.is_some()
+        || config.mining_next_mask.is_some()
+        || !config.mining_sponsor_outputs.is_empty()
+        || config.mining_payouts.is_some()
+        || config.mining_pool_draw != PoolDrawPolicy::Max;
 
     // Run the node in the current task. If it returns an error, log it.
     if let Err(e) = node
@@ -139,15 +155,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap()
             });
 
-            // Launch mining loop if difficulty is set.
-            if let Some(difficulty) = config.difficulty {
+            if mining_enabled {
                 let secret_key = config.secret_key();
+                let profile = config.network_profile().clone();
                 tokio::spawn(mining_loop(
                     sync_handle,
                     secret_key,
                     rpc_client,
-                    difficulty,
-                    config.lazy,
+                    indexer_handle,
+                    profile,
+                    mining_settings,
                 ));
             }
         })
@@ -159,34 +176,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Set the first `n` bits of a 32-byte array to 1.
-/// Bits are filled starting from byte index 0, LSB-first within each byte.
-fn set_n_bits(arr: &mut [u8; 32], n: usize) {
-    let full_bytes = n / 8;
-    let remaining_bits = n % 8;
-
-    arr[..full_bytes.min(32)].fill(0xFF);
-
-    if remaining_bits > 0 && full_bytes < 32 {
-        arr[full_bytes] |= (1u8 << remaining_bits) - 1;
-    }
-}
-
 /// Conservative upper bound on the virtual size of the mining transaction plus
 /// the block header. Used to reserve space before selecting mempool transactions.
 const MINING_TX_RESERVE: usize = 260;
 
-/// Mine a block with the given difficulty.
-async fn mining_loop(
+struct MiningSettings {
+    next_mask: Option<Hash>,
+    pool_draw: PoolDrawPolicy,
+    sponsor_outputs: Vec<OutputId>,
+    payouts: Option<Vec<Output>>,
+    lazy: bool,
+}
+
+fn compute_next_pool_amount(
+    policy: PoolDrawPolicy,
+    parent_amount: u64,
+    permitted: u64,
+    fees: u128,
+    ordinary_inputs: u128,
+) -> Option<u64> {
+    match policy {
+        PoolDrawPolicy::None => {
+            let total = (parent_amount as u128)
+                .checked_add(fees)?
+                .checked_add(ordinary_inputs)?;
+            u64::try_from(total).ok()
+        }
+        PoolDrawPolicy::Max => parent_amount.checked_sub(permitted),
+        PoolDrawPolicy::Percent(percent) => {
+            let draw = ((permitted as u128) * (percent.min(100) as u128) / 100) as u64;
+            parent_amount.checked_sub(draw)
+        }
+        PoolDrawPolicy::Literal(amount) => parent_amount.checked_sub(amount.min(permitted)),
+    }
+}
+
+fn select_sponsor_template<T, E>(
+    candidates: Vec<(Input, u128)>,
+    mut try_prepare: impl FnMut(Vec<Input>, u128) -> Result<T, E>,
+    mut on_omit: impl FnMut(&E),
+) -> Result<T, E> {
+    let mut accepted_inputs = Vec::new();
+    let mut accepted_total = 0_u128;
+    let mut prepared = None;
+    for (input, amount) in candidates {
+        let Some(trial_total) = accepted_total.checked_add(amount) else {
+            continue;
+        };
+        let mut trial_inputs = accepted_inputs.clone();
+        trial_inputs.push(input);
+        match try_prepare(trial_inputs.clone(), trial_total) {
+            Ok(candidate) => {
+                accepted_inputs = trial_inputs;
+                accepted_total = trial_total;
+                prepared = Some(candidate);
+            }
+            Err(err) => on_omit(&err),
+        }
+    }
+    match prepared {
+        Some(prepared) => Ok(prepared),
+        None => try_prepare(Vec::new(), 0),
+    }
+}
+
+/// Mine revised template Blocks, refreshing the template every iteration.
+async fn mining_loop<I>(
     sync: SyncHandle,
     secret_key: SecretKey,
     rpc_client: RpcClient,
-    difficulty: usize,
-    lazy: bool,
-) {
-    let mut mask = [0_u8; 32];
-    set_n_bits(&mut mask, difficulty);
-
+    indexer: Arc<RwLock<I>>,
+    profile: NetworkProfile,
+    settings: MiningSettings,
+) where
+    I: Indexer + Ledger + Send + Sync + 'static,
+{
+    let node_pk = helm_core::keypair(&secret_key).verifying_key().to_bytes();
     // Larger batch size for more mining attempts per iteration
     const BATCH_SIZE: u64 = 10_000;
 
@@ -196,90 +261,252 @@ async fn mining_loop(
             debug!("Node is syncing; skipping mining iteration");
             continue;
         }
-        let Ok(info) = rpc_client.get_node_info().await else {
+        let Ok(mut entries) = rpc_client.get_mempool().await else {
             continue;
         };
-        if info.status == NodeStatus::Quarantined {
-            debug!("Node requires reindex; skipping mining iteration");
+        if settings.lazy && entries.is_empty() {
+            debug!("Mempool is empty; skipping mining iteration");
             continue;
         }
-        if let Ok(mut entries) = rpc_client.get_mempool().await {
-            if lazy && entries.is_empty() {
-                debug!("Mempool is empty; skipping mining iteration");
+        // Highest fee rate first, tie-broken by transaction hash.
+        entries.sort_by(|a, b| {
+            fee_rate_cmp(
+                a.fee,
+                a.transaction.vsize() as u64,
+                b.fee,
+                b.transaction.vsize() as u64,
+            )
+            .reverse()
+            .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
+        });
+        let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
+        let mut selected = Vec::new();
+        let mut fees = 0_u128;
+        for entry in entries {
+            let tx_vsize = entry.transaction.vsize();
+            if tx_vsize > remaining {
+                break;
+            }
+            remaining -= tx_vsize;
+            let Some(next_fees) = fees.checked_add(entry.fee as u128) else {
+                continue;
+            };
+            fees = next_fees;
+            selected.push(entry.transaction);
+        }
+        if settings.lazy && selected.is_empty() {
+            debug!("No mempool transactions fit; skipping mining iteration");
+            continue;
+        }
+
+        let (parent_hash, view, parent_amount, parent_mask) = {
+            let Ok(guard) = indexer.read() else {
+                continue;
+            };
+            let Some(parent_hash) = guard.get_tip() else {
+                continue;
+            };
+            let view = match ReplayView::from_ledger(&*guard, &profile, &parent_hash) {
+                Ok(view) => view,
+                Err(err) => {
+                    debug!(?err, "cannot build mining parent view");
+                    continue;
+                }
+            };
+            let Some(parent_lutxo) = view.get_output(&view.metadata().lead_output) else {
+                debug!("parent LUTXO missing");
+                continue;
+            };
+            let Some(parent_mask) = parent_lutxo.mask().copied() else {
+                debug!("parent LUTXO is not Version 0");
+                continue;
+            };
+            (parent_hash, view, parent_lutxo.amount(), parent_mask)
+        };
+
+        let next_mask = settings.next_mask.unwrap_or(parent_mask);
+        let solved_difficulty = mask_difficulty(&parent_mask);
+        let Ok(solved_difficulty) = u16::try_from(solved_difficulty) else {
+            continue;
+        };
+        let permitted = profile.reward(solved_difficulty).min(parent_amount);
+
+        let mut sponsor_candidates = Vec::new();
+        for output_id in &settings.sponsor_outputs {
+            let Some(output) = view.get_output(output_id) else {
+                continue;
+            };
+            if output.version() != Version::TWO {
                 continue;
             }
-            // Highest fee rate first, tie-broken by transaction hash.
-            entries.sort_by(|a, b| {
-                fee_rate_cmp(
-                    a.fee,
-                    a.transaction.vsize() as u64,
-                    b.fee,
-                    b.transaction.vsize() as u64,
-                )
-                .reverse()
-                .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
-            });
-            if let Ok(block_summary) = rpc_client.get_block_by_hash(info.tip_hash).await {
-                if let Ok(outputs) = rpc_client
-                    .get_outputs(Query::TransactionID(block_summary.lead_tx_hash))
-                    .await
-                {
-                    // Select transactions and total their fees before mining, so
-                    // the miner output can claim the reward and the fees together.
-                    let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
-                    let mut selected = Vec::new();
-                    let mut fees = 0u64;
-                    for entry in entries {
-                        let tx_vsize = entry.transaction.vsize();
-                        if tx_vsize > remaining {
-                            break;
-                        }
-                        remaining -= tx_vsize;
-                        fees = fees.saturating_add(entry.fee);
-                        selected.push(entry.transaction);
-                    }
+            let Some(input) = Input::builder()
+                .with_output_id(*output_id)
+                .with_public_key([1; 32])
+                .build()
+            else {
+                continue;
+            };
+            sponsor_candidates.push((input, output.amount() as u128));
+        }
 
-                    if lazy && selected.is_empty() {
-                        debug!("No mempool transactions fit; skipping mining iteration");
-                        continue;
-                    }
+        let payout_for = |input_total: u128, next_pool_amount: u64| -> Option<Vec<Output>> {
+            if let Some(explicit) = &settings.payouts {
+                return Some(explicit.clone());
+            }
+            let total_value = (parent_amount as u128)
+                .checked_add(input_total)?
+                .checked_add(fees)?;
+            let remainder = total_value.checked_sub(next_pool_amount as u128)?;
+            if remainder == 0 {
+                return Some(Vec::new());
+            }
+            let amount = u64::try_from(remainder).ok()?;
+            Some(vec![Output::new_v1(amount, &node_pk, &[0; 32])])
+        };
+        let mut try_prepare = |inputs: Vec<Input>, input_total: u128| {
+            let Some(next_pool_amount) = compute_next_pool_amount(
+                settings.pool_draw,
+                parent_amount,
+                permitted,
+                fees,
+                input_total,
+            ) else {
+                return Err(miner::TemplateError::Conservation);
+            };
+            let Some(payout_outputs) = payout_for(input_total, next_pool_amount) else {
+                return Err(miner::TemplateError::Conservation);
+            };
+            miner::prepare_mining_template(
+                &view,
+                &profile,
+                &secret_key,
+                miner::MiningTemplateRequest {
+                    parent_hash,
+                    next_mask,
+                    next_pool_amount,
+                    ordinary_inputs: inputs,
+                    extra_signing_keys: Vec::new(),
+                    payout_outputs,
+                    extra_transactions: selected.clone(),
+                },
+            )
+        };
+        let prepared = match select_sponsor_template(sponsor_candidates, &mut try_prepare, |err| {
+            debug!(?err, "omitting incompatible sponsor Input")
+        }) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                debug!(?err, "template rejected");
+                continue;
+            }
+        };
 
-                    let transaction_hashes =
-                        selected.iter().map(Transaction::hash).collect::<Vec<_>>();
-                    let prev_block_hash = block_summary.hash;
-                    let lead_tx_hash = block_summary.lead_tx_hash;
-                    let lead_output = outputs[0].output;
-                    let start = OsRng.try_next_u64().unwrap();
-
-                    let result = tokio::task::spawn_blocking(move || {
-                        miner::build_mining_tx(
-                            &secret_key,
-                            &prev_block_hash,
-                            &lead_tx_hash,
-                            &lead_output,
-                            fees,
-                            Some(&mask),
-                            &transaction_hashes,
-                            start..start.saturating_add(BATCH_SIZE),
-                        )
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-
-                    if let Some(mining_tx) = result {
-                        let mut block = Block::new(Version::ONE, prev_block_hash);
-                        block.transactions.push(mining_tx);
-                        block.transactions.extend(selected);
-
-                        if let Err(err) = rpc_client.broadcast_block(block).await {
-                            error!(?err, "Failed to send block");
-                        }
-                    }
+        let start = OsRng.try_next_u64().unwrap_or(0);
+        let Ok((prepared, nonce)) = tokio::task::spawn_blocking(move || {
+            let nonce =
+                miner::find_template_nonce(&prepared, start..start.saturating_add(BATCH_SIZE));
+            (prepared, nonce)
+        })
+        .await
+        else {
+            continue;
+        };
+        let Some(nonce) = nonce else {
+            debug!("no Nonce found in search range; refreshing template");
+            continue;
+        };
+        let current_tip = indexer.read().ok().and_then(|guard| guard.get_tip());
+        if current_tip != Some(parent_hash) {
+            debug!("template became stale after Tip change");
+            continue;
+        }
+        match miner::finalize_template_block(prepared, nonce, &parent_hash) {
+            Ok(block) => {
+                if let Err(err) = rpc_client.broadcast_block(block).await {
+                    error!(?err, "Failed to send block");
                 }
             }
+            Err(err) => debug!(?err, "template finalization failed"),
         }
 
         tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(tag: u8, amount: u128) -> (Input, u128) {
+        let output_id = OutputId::new([tag; 32], 0);
+        let input = Input::builder()
+            .with_output_id(output_id)
+            .with_public_key([1; 32])
+            .build()
+            .unwrap();
+        (input, amount)
+    }
+
+    #[test]
+    fn pool_draw_policy_computes_next_pool_amount() {
+        assert_eq!(
+            compute_next_pool_amount(PoolDrawPolicy::Max, 950_000, 500, 0, 0),
+            Some(949_500)
+        );
+        assert_eq!(
+            compute_next_pool_amount(PoolDrawPolicy::Percent(50), 950_000, 100, 0, 0),
+            Some(949_950)
+        );
+        assert_eq!(
+            compute_next_pool_amount(PoolDrawPolicy::Literal(200), 950_000, 500, 0, 0),
+            Some(949_800)
+        );
+        assert_eq!(
+            compute_next_pool_amount(PoolDrawPolicy::None, 950_000, 500, 70, 30),
+            Some(950_100)
+        );
+        assert_eq!(
+            compute_next_pool_amount(PoolDrawPolicy::None, u64::MAX, 0, 1, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn sponsor_selection_omits_only_incompatible_offers() {
+        let candidates = vec![candidate(1, 3), candidate(2, 4), candidate(3, 5)];
+        let mut omitted = 0;
+        let (count, total) = select_sponsor_template(
+            candidates,
+            |inputs, total| {
+                if inputs
+                    .iter()
+                    .any(|input| input.output_id().tx_hash == [2; 32])
+                {
+                    Err("conflicting offer")
+                } else {
+                    Ok((inputs.len(), total))
+                }
+            },
+            |_| omitted += 1,
+        )
+        .unwrap();
+        assert_eq!((count, total), (2, 8));
+        assert_eq!(omitted, 1);
+
+        // With no compatible candidates the helper still attempts the
+        // no-offer template.
+        let result = select_sponsor_template(
+            vec![candidate(2, 4)],
+            |inputs, total| {
+                if inputs.is_empty() {
+                    Ok(total)
+                } else {
+                    Err("conflicting offer")
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(result, 0);
     }
 }

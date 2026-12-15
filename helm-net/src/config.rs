@@ -10,8 +10,23 @@ use std::fmt;
 use std::net::IpAddr;
 
 use const_hex as hex;
-use helm_core::{NetworkProfile, PublicKey};
+use helm_core::{Hash, NetworkProfile, Output, OutputId, PublicKey};
 use libp2p::identity::ed25519::{Keypair, SecretKey};
+
+/// Policy for how much of the solved-Difficulty Reward Curve allowance a miner
+/// draws from the Mint Pool in each Block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoolDrawPolicy {
+    /// Draw the full permitted reward (capped by the live Mint Pool).
+    #[default]
+    Max,
+    /// Draw nothing; return any Fees or ordinary inputs to the pool.
+    None,
+    /// Draw this percentage of the permitted reward.
+    Percent(u64),
+    /// Draw this literal amount, capped by the permitted reward and pool.
+    Literal(u64),
+}
 
 /// Default number of blocks to fetch in a single synchronization chunk when not provided.
 const DEFAULT_BLOCK_CHUNK_SIZE: usize = 16;
@@ -115,8 +130,9 @@ pub struct Config {
     /// The environment value should be a hex-encoded 32-byte secret (64 hex chars).
     pub secret_key: [u8; 32],
 
-    /// Optional mining difficulty in bits. When set, mining is enabled
-    /// with this many leading zero-bytes required in the solution hash.
+    /// Optional switch that enables the revised node mining loop when set.
+    /// Successor Difficulty is selected by `HELM_MINING_NEXT_MASK` or inherited
+    /// from the parent Mask; this number is not used as a Mask.
     ///
     /// Environment variable: `HELM_MINING_DIFFICULTY`
     pub difficulty: Option<usize>,
@@ -201,6 +217,26 @@ pub struct Config {
     ///
     /// Environment variable: `HELM_PEER_DISCOVERY`
     pub peer_discovery_explicit: bool,
+
+    /// Optional exact successor Mask; omitted inherits the parent Mask.
+    ///
+    /// Environment variable: `HELM_MINING_NEXT_MASK`
+    pub mining_next_mask: Option<Hash>,
+
+    /// Mint Pool draw policy for revised mining templates.
+    ///
+    /// Environment variable: `HELM_MINING_POOL_DRAW`
+    pub mining_pool_draw: PoolDrawPolicy,
+
+    /// Optional Version 2 sponsor Outputs offered as ordinary Inputs.
+    ///
+    /// Environment variable: `HELM_MINING_SPONSOR_OUTPUTS`
+    pub mining_sponsor_outputs: Vec<OutputId>,
+
+    /// Optional explicit ordinary payout Outputs.
+    ///
+    /// Environment variable: `HELM_MINING_PAYOUTS`
+    pub mining_payouts: Option<Vec<Output>>,
 }
 
 impl Default for Config {
@@ -226,6 +262,10 @@ impl Default for Config {
             block_propagation_delay_ms: 0,
             mdns_enabled: true,
             peer_discovery_explicit: false,
+            mining_next_mask: None,
+            mining_pool_draw: PoolDrawPolicy::Max,
+            mining_sponsor_outputs: Vec::new(),
+            mining_payouts: None,
         }
     }
 }
@@ -256,6 +296,10 @@ impl fmt::Debug for Config {
             )
             .field("mdns_enabled", &self.mdns_enabled)
             .field("peer_discovery_explicit", &self.peer_discovery_explicit)
+            .field("mining_next_mask", &self.mining_next_mask)
+            .field("mining_pool_draw", &self.mining_pool_draw)
+            .field("mining_sponsor_outputs", &self.mining_sponsor_outputs)
+            .field("mining_payouts", &self.mining_payouts)
             .finish()
     }
 }
@@ -273,7 +317,7 @@ impl Config {
     /// - `HELM_MIN_RELAY_FEE_RATE` - mempool relay floor in units per vbyte
     /// - `HELM_P2P_PORT` - optional libp2p port (u16), OS-assigned if omitted
     /// - `HELM_SECRET_KEY` - required hex-encoded 32-byte ed25519 secret key
-    /// - `HELM_MINING_DIFFICULTY` - optional mining difficulty in bits (0–256); enables mining when set
+    /// - `HELM_MINING_DIFFICULTY` - optional switch that enables the revised mining loop; successor Difficulty comes from `HELM_MINING_NEXT_MASK` or the parent Mask
     /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
     /// - `HELM_BLOCK_CHUNK_SIZE` - optional usize, defaults to 16
     /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
@@ -401,6 +445,30 @@ impl Config {
             ));
         }
 
+        let mining_next_mask = env_var("HELM_MINING_NEXT_MASK")
+            .map(|value| {
+                hex::decode_to_array::<_, 32>(value.trim_start_matches("0x")).map_err(|err| {
+                    ConfigError::new(
+                        "HELM_MINING_NEXT_MASK",
+                        format!("invalid 32-byte hex Mask: {err}"),
+                    )
+                })
+            })
+            .transpose()?;
+        let mining_pool_draw = parse_pool_draw(env_var("HELM_MINING_POOL_DRAW").as_deref())?;
+        let mining_sponsor_outputs =
+            parse_sponsor_outputs(env_var("HELM_MINING_SPONSOR_OUTPUTS").as_deref())?;
+        let mining_payouts = env_var("HELM_MINING_PAYOUTS")
+            .map(|value| {
+                serde_json::from_str::<Vec<Output>>(&value).map_err(|err| {
+                    ConfigError::new(
+                        "HELM_MINING_PAYOUTS",
+                        format!("invalid JSON Output list: {err}"),
+                    )
+                })
+            })
+            .transpose()?;
+
         let sk_hex = env_var("HELM_SECRET_KEY")
             .or_else(|| env_var("SECRET_KEY"))
             .ok_or_else(|| {
@@ -437,6 +505,10 @@ impl Config {
             block_propagation_delay_ms,
             mdns_enabled,
             peer_discovery_explicit,
+            mining_next_mask,
+            mining_pool_draw,
+            mining_sponsor_outputs,
+            mining_payouts,
         })
     }
 
@@ -492,6 +564,62 @@ impl Config {
             hex::encode(self.network_profile.network_id)
         )
     }
+}
+
+fn parse_pool_draw(value: Option<&str>) -> Result<PoolDrawPolicy, ConfigError> {
+    let Some(value) = value else {
+        return Ok(PoolDrawPolicy::Max);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "max" => Ok(PoolDrawPolicy::Max),
+        "none" => Ok(PoolDrawPolicy::None),
+        "75pct" => Ok(PoolDrawPolicy::Percent(75)),
+        "50pct" => Ok(PoolDrawPolicy::Percent(50)),
+        _ => value
+            .parse::<u64>()
+            .map(PoolDrawPolicy::Literal)
+            .map_err(|err| {
+                ConfigError::new(
+                    "HELM_MINING_POOL_DRAW",
+                    format!(
+                        "invalid draw policy `{value}` (expected max, none, 75pct, 50pct, or u64): {err}"
+                    ),
+                )
+            }),
+    }
+}
+
+fn parse_sponsor_outputs(value: Option<&str>) -> Result<Vec<OutputId>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (hash, index) = entry.split_once(':').ok_or_else(|| {
+                ConfigError::new(
+                    "HELM_MINING_SPONSOR_OUTPUTS",
+                    format!("invalid `txhash:index` entry `{entry}`"),
+                )
+            })?;
+            let tx_hash =
+                hex::decode_to_array::<_, 32>(hash.trim_start_matches("0x")).map_err(|err| {
+                    ConfigError::new(
+                        "HELM_MINING_SPONSOR_OUTPUTS",
+                        format!("invalid transaction hash `{hash}`: {err}"),
+                    )
+                })?;
+            let index = index.parse::<u8>().map_err(|err| {
+                ConfigError::new(
+                    "HELM_MINING_SPONSOR_OUTPUTS",
+                    format!("invalid output index `{index}`: {err}"),
+                )
+            })?;
+            Ok(OutputId::new(tx_hash, index))
+        })
+        .collect()
 }
 
 fn parse_bool(var: &'static str, value: &str) -> Result<bool, ConfigError> {
@@ -555,6 +683,89 @@ fn parse_profile_selection(value: &str) -> Result<NetworkProfile, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_env_parses_revised_mining_configuration() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let secret = [7u8; 32];
+        let public = helm_core::keypair(&secret).verifying_key().to_bytes();
+        let payout = Output::new_v1(500, &public, &[0; 32]);
+        let payout_json = serde_json::to_string(&vec![payout]).unwrap();
+        let mask = "3f".repeat(1) + &"00".repeat(31);
+        let sponsor_hash = "ab".repeat(32);
+        let values = [
+            ("HELM_NETWORK_NAME", "helm-env-test".to_string()),
+            ("HELM_NETWORK_PROFILE", "helm-revised-pilot-v1".to_string()),
+            (
+                "HELM_BLOCK_FILE",
+                "/tmp/helm-env-test-blocks.dat".to_string(),
+            ),
+            ("HELM_SECRET_KEY", hex::encode(secret)),
+            ("HELM_MINING_NEXT_MASK", mask.clone()),
+            ("HELM_MINING_POOL_DRAW", "75pct".to_string()),
+            ("HELM_MINING_SPONSOR_OUTPUTS", format!("{sponsor_hash}:1")),
+            ("HELM_MINING_PAYOUTS", payout_json),
+        ];
+        // SAFETY: this unit test serializes environment mutation with ENV_LOCK
+        // and no other test reads these variables.
+        unsafe {
+            for (key, value) in &values {
+                env::set_var(key, value);
+            }
+        }
+        let config = Config::from_env().unwrap();
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe {
+            for (key, _) in &values {
+                env::remove_var(key);
+            }
+        }
+        let mut expected_mask = [0u8; 32];
+        expected_mask[0] = 0x3f;
+        assert_eq!(config.mining_next_mask, Some(expected_mask));
+        assert_eq!(config.mining_pool_draw, PoolDrawPolicy::Percent(75));
+        assert_eq!(
+            config.mining_sponsor_outputs,
+            vec![OutputId::new([0xab; 32], 1)]
+        );
+        assert_eq!(config.mining_payouts, Some(vec![payout]));
+    }
+
+    #[test]
+    fn mining_pool_draw_policy_parses_supported_forms() {
+        assert_eq!(parse_pool_draw(None).unwrap(), PoolDrawPolicy::Max);
+        assert_eq!(parse_pool_draw(Some("max")).unwrap(), PoolDrawPolicy::Max);
+        assert_eq!(parse_pool_draw(Some("none")).unwrap(), PoolDrawPolicy::None);
+        assert_eq!(
+            parse_pool_draw(Some("75pct")).unwrap(),
+            PoolDrawPolicy::Percent(75)
+        );
+        assert_eq!(
+            parse_pool_draw(Some("50pct")).unwrap(),
+            PoolDrawPolicy::Percent(50)
+        );
+        assert_eq!(
+            parse_pool_draw(Some("1234")).unwrap(),
+            PoolDrawPolicy::Literal(1234)
+        );
+        assert!(parse_pool_draw(Some("sometimes")).is_err());
+    }
+
+    #[test]
+    fn sponsor_output_list_parses_comma_separated_outpoints() {
+        let hash = "ab".repeat(32);
+        let parsed = parse_sponsor_outputs(Some(&format!("{hash}:0, 0x{hash}:255"))).unwrap();
+        assert_eq!(
+            parsed,
+            vec![OutputId::new([0xab; 32], 0), OutputId::new([0xab; 32], 255),]
+        );
+        assert!(parse_sponsor_outputs(Some("bad")).is_err());
+        assert!(parse_sponsor_outputs(Some("ab:1")).is_err());
+        assert!(parse_sponsor_outputs(Some(&format!("{hash}:999"))).is_err());
+    }
 
     #[test]
     fn default_and_explicit_pilot_configuration_match() {

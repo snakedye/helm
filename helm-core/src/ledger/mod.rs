@@ -144,11 +144,25 @@ pub trait Indexer {
     }
 
     /// Retrieves the hash of the block containing the given transaction.
+    ///
+    /// Canonical inclusion wins; otherwise implementations return the retained
+    /// Block with the greatest exact Cumulative Work (tie-broken by lowest
+    /// Block hash bytes).
     fn get_block_from_transaction(
         &self,
         tx_hash: &super::transaction::TransactionHash,
     ) -> Option<Hash> {
         self.get_block_from_output(&OutputId::new(*tx_hash, 0))
+    }
+
+    /// Returns every retained Block hash containing the given transaction.
+    fn get_block_hashes_from_transaction(
+        &self,
+        tx_hash: &super::transaction::TransactionHash,
+    ) -> Vec<Hash> {
+        self.get_block_from_transaction(tx_hash)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -244,6 +258,13 @@ where
         tx_hash: &super::transaction::TransactionHash,
     ) -> Option<Hash> {
         self.deref().get_block_from_transaction(tx_hash)
+    }
+
+    fn get_block_hashes_from_transaction(
+        &self,
+        tx_hash: &super::transaction::TransactionHash,
+    ) -> Vec<Hash> {
+        self.deref().get_block_hashes_from_transaction(tx_hash)
     }
 }
 

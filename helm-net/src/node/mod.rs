@@ -42,18 +42,6 @@ fn block_hash_for_log(block: &Block) -> String {
     }
 }
 
-/// Persistence hook for the fork-quarantine marker.
-///
-/// The node calls this when it refuses a block whose parent is a known
-/// non-tip block. Implementations persist a marker that survives restart; a
-/// node that cannot persist must still be able to report the in-memory flag.
-pub trait ReindexMarker: Send + Sync {
-    /// Whether a persisted reindex marker is present.
-    fn reindex_required(&self) -> bool;
-    /// Persist the reindex marker.
-    fn mark_reindex_required(&self) -> Result<(), String>;
-}
-
 /// An RPC client to interact with the [`EuppNode`].
 #[derive(Clone)]
 pub struct RpcClient {
@@ -950,7 +938,18 @@ fn address_summary<I: Indexer>(
 /// Outcome of passing a block through the shared acceptance path.
 #[derive(Debug)]
 enum BlockAcceptance {
-    Accepted { tip_hash: Hash, height: u32 },
+    /// The Block became the new canonical Tip.
+    Accepted {
+        tip_hash: Hash,
+        height: u32,
+    },
+    /// The Block is valid but not strictly heavier; it is retained for later
+    /// extension without changing canonical state.
+    Retained {
+        block_hash: Hash,
+        tip_hash: Hash,
+        height: u32,
+    },
     Duplicate,
 }
 
@@ -973,9 +972,6 @@ pub struct HelmNode<I, M: Mempool> {
 
     /// Node configuration.
     config: Config,
-
-    /// Set when a fork was refused and the node must be reindexed.
-    needs_reindex: bool,
 }
 
 impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M> {
@@ -988,20 +984,12 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             block_fetch_queue: Vec::new(),
             peers_sync_state: HashMap::new(),
             sync_target: Arc::new(RwLock::new(None)),
-            needs_reindex: false,
         }
     }
 
-    /// Mark the node as needing a reindex (for example, when a persisted marker
-    /// was found at startup).
-    pub fn with_reindex_required(mut self, required: bool) -> Self {
-        self.needs_reindex = required;
-        self
-    }
-
-    /// Whether the node is quarantined pending a reindex.
-    pub fn needs_reindex(&self) -> bool {
-        self.needs_reindex
+    /// Returns a shared handle to the indexer for local mining and tooling.
+    pub fn indexer_handle(&self) -> Arc<RwLock<I>> {
+        Arc::clone(&self.indexer)
     }
 
     /// Returns true if the node is currently syncing.
@@ -1016,16 +1004,13 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
 
     /// Shared block acceptance path used by RPC, gossip, and sync.
     ///
-    /// The pre-write check refuses a block whose parent is a known non-tip
-    /// block and quarantines the node instead of writing it. A block whose
-    /// parent is unknown is ordinary out-of-order gossip and is dropped.
+    /// The indexer validates against the parent branch, retains valid losing
+    /// branches, and adopts strictly heavier branches atomically. Rejected
+    /// candidates leave canonical state and the Mempool unchanged.
     fn accept_block(&mut self, block: &Block) -> Result<BlockAcceptance, RpcError>
     where
-        I: Indexer + ReindexMarker,
+        I: Indexer,
     {
-        if self.needs_reindex {
-            return Err(RpcError::NodeRequiresReindex);
-        }
         let profile = self.config.network_profile().clone();
 
         if block.version != Version::ONE {
@@ -1045,68 +1030,48 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             return Ok(BlockAcceptance::Duplicate);
         }
 
-        let tip = indexer
-            .get_last_block_metadata()
-            .map(|metadata| metadata.hash);
         let prev = block.prev_block_hash;
-
         if prev == [0u8; 32] {
-            if tip.is_some() {
+            if indexer.get_tip().is_some() {
                 return Err(RpcError::BadRequest(
                     "invalid block hash: a second genesis is not allowed".into(),
                 ));
             }
-        } else if tip == Some(prev) {
-            // Normal extension of the tip.
-        } else if indexer.get_block_metadata(&prev).is_some() {
-            // The parent is a known non-tip block: this is a fork. The store
-            // cannot roll back, so refuse to write and quarantine the node.
-            if let Err(err) = indexer.mark_reindex_required() {
-                error!(error = %err, "failed to persist reindex marker");
-            }
-            drop(indexer);
-            self.needs_reindex = true;
-            error!(
-                block_hash = %hex::encode(block_hash),
-                parent = %hex::encode(prev),
-                "fork detected; node quarantined pending reindex",
-            );
-            return Err(RpcError::NodeRequiresReindex);
-        } else {
-            // Unknown parent: out-of-order gossip or a gap. Never quarantine.
+        } else if indexer.get_block_metadata(&prev).is_none() {
             return Err(RpcError::BadRequest("invalid block hash".into()));
         }
 
         if let Err(err) = indexer.add_block(block) {
-            // The block was not applied; defensively evict mempool entries that
-            // no longer verify while unrelated transactions remain.
-            if let Ok(mut mempool) = self.mempool.write() {
-                mempool.prune_invalid(&*indexer, &profile);
-            }
             return Err(RpcError::BadRequest(err.to_string()));
         }
 
         let metadata = indexer
             .get_block_metadata(&block_hash)
             .ok_or_else(|| RpcError::BadRequest("block metadata missing after write".into()))?;
-        let tip_hash = metadata.hash;
-        let height = metadata.height;
+        let canonical = indexer.get_tip() == Some(block_hash);
+        let tip_hash = indexer.get_tip().unwrap_or(metadata.hash);
+        let height = indexer
+            .get_block_metadata(&tip_hash)
+            .map(|tip| tip.height)
+            .unwrap_or(metadata.height);
+
+        if canonical {
+            if let Ok(mut mempool) = self.mempool.write() {
+                mempool.remove_transactions(block.transactions.iter().map(Transaction::hash));
+                mempool.prune_invalid(&*indexer, &profile);
+            }
+        }
         drop(indexer);
 
-        if let Ok(mut mempool) = self.mempool.write() {
-            let inputs = block
-                .transactions
-                .iter()
-                .flat_map(|transaction| transaction.inputs.iter().map(|input| input.output_id()))
-                .collect::<Vec<_>>();
-            // Remove the included transactions explicitly as well as any
-            // conflicting spenders. Zero-input funding transactions are only
-            // covered by the hash list.
-            mempool.remove_transactions(block.transactions.iter().map(Transaction::hash));
-            mempool.remove_spending(inputs);
+        if canonical {
+            Ok(BlockAcceptance::Accepted { tip_hash, height })
+        } else {
+            Ok(BlockAcceptance::Retained {
+                block_hash,
+                tip_hash,
+                height,
+            })
         }
-
-        Ok(BlockAcceptance::Accepted { tip_hash, height })
     }
 
     /// Requests the chain tip from peers and initiates synchronization if a suitable peer is found.
@@ -1114,10 +1079,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     where
         I: Indexer,
     {
-        if self.needs_reindex {
-            debug!("node is quarantined; skipping chain tip request");
-            return;
-        }
         // Exit early if its already syncing.
         if self.is_syncing() {
             debug!(
@@ -1206,12 +1167,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         topic: gossipsub::IdentTopic,
     ) -> Result<(), Box<dyn std::error::Error>>
     where
-        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
+        I: Indexer + TryAsRef<dyn Ledger>,
     {
-        if self.needs_reindex {
-            debug!("node is quarantined; ignoring gossip message");
-            return Ok(());
-        }
         let msg: GossipMessage = postcard::from_bytes(&message.data)?;
         if msg.network_id() != self.config.network_id() {
             debug!(
@@ -1226,8 +1183,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             GossipMessage::Transaction {
                 transaction: tx, ..
             } => {
-                let mut mp = self.mempool.write().unwrap();
+                // Keep the shared lock order (indexer first, then mempool).
                 let idxer = self.indexer.read().unwrap();
+                let mut mp = self.mempool.write().unwrap();
                 let tx_hash = tx.hash();
                 let profile = self.config.network_profile();
 
@@ -1259,6 +1217,19 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                                 height,
                                 peer_id = ?message.source,
                                 "gossip_block_received",
+                            );
+                        }
+                        Ok(BlockAcceptance::Retained {
+                            block_hash,
+                            tip_hash,
+                            height,
+                        }) => {
+                            info!(
+                                block_hash = %hex::encode(block_hash),
+                                tip_hash = %hex::encode(tip_hash),
+                                height,
+                                peer_id = ?message.source,
+                                "gossip_block_retained",
                             );
                         }
                         Ok(BlockAcceptance::Duplicate) => {
@@ -1337,9 +1308,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         swarm: &mut Swarm<EuppBehaviour>,
         topic: gossipsub::IdentTopic,
     ) {
-        if self.needs_reindex {
-            return;
-        }
         if let mdns::Event::Discovered(list) = event {
             for (peer_id, multiaddr) in list {
                 info!(
@@ -1373,12 +1341,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         event: request_response::Event<SyncRequest, SyncResponse>,
         swarm: &mut Swarm<EuppBehaviour>,
     ) where
-        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
+        I: Indexer + TryAsRef<dyn Ledger>,
     {
-        if self.needs_reindex {
-            debug!("node is quarantined; ignoring sync event");
-            return;
-        }
         match event {
             request_response::Event::Message { peer, message, .. } => {
                 match message {
@@ -1579,6 +1543,19 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                                                         "sync_block_applied",
                                                     );
                                                 }
+                                                Ok(BlockAcceptance::Retained {
+                                                    block_hash,
+                                                    tip_hash,
+                                                    height,
+                                                }) => {
+                                                    info!(
+                                                        block_hash = %hex::encode(block_hash),
+                                                        tip_hash = %hex::encode(tip_hash),
+                                                        height,
+                                                        peer_id = %peer,
+                                                        "sync_block_retained",
+                                                    );
+                                                }
                                                 Ok(BlockAcceptance::Duplicate) => {}
                                                 Err(err) => {
                                                     let block_hash = block_hash_for_log(block);
@@ -1760,12 +1737,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         topic: gossipsub::IdentTopic,
     ) -> Result<RpcResponse, RpcError>
     where
-        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
+        I: Indexer + TryAsRef<dyn Ledger>,
     {
-        if self.needs_reindex && !matches!(&request, RpcRequest::GetNetworkInfo) {
-            return Err(RpcError::NodeRequiresReindex);
-        }
-
         match request {
             RpcRequest::GetBlockByHash { hash: block_hash } => {
                 debug!(
@@ -1814,11 +1787,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let tip = idxer.get_last_block_metadata();
                 let profile = self.config.network_profile();
                 Ok(RpcResponse::NetworkInfo(NodeInfo {
-                    status: if self.needs_reindex {
-                        NodeStatus::Quarantined
-                    } else {
-                        NodeStatus::Ok
-                    },
+                    status: NodeStatus::Ok,
                     syncing: self.is_syncing(),
                     tip_hash: tip.as_ref().map_or([0u8; 32], |meta| meta.hash),
                     tip_height: tip.as_ref().map_or(0, |meta| meta.height as u64),
@@ -2047,6 +2016,34 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                         }
                         Ok(RpcResponse::Ok)
                     }
+                    Ok(BlockAcceptance::Retained {
+                        block_hash,
+                        tip_hash,
+                        height,
+                    }) => {
+                        info!(
+                            block_hash = %hex::encode(block_hash),
+                            tip_hash = %hex::encode(tip_hash),
+                            height,
+                            "rpc_broadcast_block_retained",
+                        );
+                        let msg = GossipMessage::NewBlock {
+                            network_id: self.config.network_id(),
+                            block,
+                        };
+                        if let Err(err) = swarm
+                            .behaviour_mut()
+                            .gossipsub
+                            .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
+                        {
+                            debug!(
+                                block_hash = %hex::encode(block_hash),
+                                error = ?err,
+                                "gossip_block_publish_failed",
+                            );
+                        }
+                        Ok(RpcResponse::Ok)
+                    }
                     Ok(BlockAcceptance::Duplicate) => Ok(RpcResponse::Ok),
                     Err(err) => {
                         let block_hash = block_hash_for_log(&block);
@@ -2080,7 +2077,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     pub async fn run<F>(mut self, f: F) -> Result<(), Box<dyn std::error::Error>>
     where
         F: FnOnce(RpcClient),
-        I: Indexer + TryAsRef<dyn Ledger> + ReindexMarker,
+        I: Indexer + TryAsRef<dyn Ledger>,
     {
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
@@ -2171,7 +2168,6 @@ mod tests {
     };
     use std::borrow::Cow;
     use std::collections::HashMap;
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct MockIndexer {
@@ -2180,7 +2176,6 @@ mod tests {
         blocks: HashMap<Hash, Block>,
         tx_blocks: HashMap<TransactionHash, Hash>,
         tip: Option<Hash>,
-        reindex: Mutex<bool>,
     }
 
     impl MockIndexer {
@@ -2241,16 +2236,6 @@ mod tests {
     impl TryAsRef<dyn Ledger> for MockIndexer {
         fn try_as_ref(&self) -> Option<&(dyn Ledger + 'static)> {
             Some(self)
-        }
-    }
-
-    impl ReindexMarker for MockIndexer {
-        fn reindex_required(&self) -> bool {
-            *self.reindex.lock().unwrap()
-        }
-        fn mark_reindex_required(&self) -> Result<(), String> {
-            *self.reindex.lock().unwrap() = true;
-            Ok(())
         }
     }
 
@@ -2846,55 +2831,6 @@ mod tests {
     }
 
     #[test]
-    fn accept_block_quarantines_on_a_known_non_tip_parent() {
-        // Build a node whose indexer already knows a non-tip block.
-        let genesis = metadata([10; 32], [0; 32], 0);
-        let fork = metadata([12; 32], [10; 32], 1);
-        let fork_hash = fork.hash;
-        let mut indexer = MockIndexer::default();
-        indexer.metadata.insert(genesis.hash, genesis.clone());
-        indexer.metadata.insert(fork_hash, fork);
-        indexer.tip = Some(genesis.hash);
-
-        let config = Config {
-            network_name: "test".into(),
-            ..Config::default()
-        };
-        let mut node = HelmNode::new(config, indexer, StubMempool::default());
-
-        let block = Block::new(Version::ONE, fork_hash);
-        let err = node.accept_block(&block).unwrap_err();
-        assert!(matches!(err, RpcError::NodeRequiresReindex));
-        assert!(node.needs_reindex());
-
-        let indexer = node.indexer.read().unwrap();
-        assert!(indexer.reindex_required());
-        assert!(indexer.get_block_metadata(&block.header().hash()).is_none());
-    }
-
-    #[test]
-    fn a_persisted_marker_blocks_block_acceptance() {
-        let genesis = metadata([10; 32], [0; 32], 0);
-        let mut indexer = MockIndexer::default();
-        indexer.metadata.insert(genesis.hash, genesis.clone());
-        indexer.tip = Some(genesis.hash);
-        *indexer.reindex.lock().unwrap() = true;
-
-        let config = Config {
-            network_name: "test".into(),
-            ..Config::default()
-        };
-        let mut node =
-            HelmNode::new(config, indexer, StubMempool::default()).with_reindex_required(true);
-        let block = Block::new(Version::ONE, genesis.hash);
-
-        assert!(matches!(
-            node.accept_block(&block),
-            Err(RpcError::NodeRequiresReindex)
-        ));
-    }
-
-    #[test]
     fn accept_block_rejects_unknown_parents_without_quarantine() {
         let genesis = metadata([10; 32], [0; 32], 0);
         let mut indexer = MockIndexer::default();
@@ -2912,7 +2848,221 @@ mod tests {
             node.accept_block(&block),
             Err(RpcError::BadRequest(_))
         ));
-        assert!(!node.needs_reindex());
+    }
+
+    fn test_mask(difficulty: u8) -> Hash {
+        let mut mask = [0u8; 32];
+        if difficulty > 0 {
+            mask[0] = (1u16.checked_shl(difficulty as u32).unwrap_or(0) - 1) as u8;
+        }
+        mask
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_block(
+        parent_hash: Hash,
+        parent_mask: Hash,
+        lead_id: OutputId,
+        lead_sk: &SecretKey,
+        next_supply: u64,
+        next_mask: Hash,
+        payouts: Vec<Output>,
+        extra_txs: Vec<Transaction>,
+    ) -> Block {
+        let miner_pk = helm_core::keypair(lead_sk).verifying_key().to_bytes();
+        let mut outputs = vec![Output::new_v0(next_supply, &next_mask, &[0; 32])];
+        outputs.extend(payouts);
+        let digest = sighash([&lead_id], outputs.iter());
+        let input = Input::builder()
+            .with_output_id(lead_id)
+            .sign(lead_sk, digest)
+            .build()
+            .unwrap();
+        let mut transactions = vec![Transaction::new(vec![input], outputs)];
+        transactions.extend(extra_txs);
+        let mut block = Block::new(Version::ONE, parent_hash);
+        block.transactions = transactions;
+        let root = block.mining_root();
+        let nonce = (0u64..2_000_000)
+            .find_map(|attempt| {
+                let mut nonce = [0u8; 32];
+                nonce[..8].copy_from_slice(&attempt.to_be_bytes());
+                let solution =
+                    helm_core::miner::mining_solution(&parent_hash, &miner_pk, &root, &nonce);
+                helm_core::matches_mask(&parent_mask, &solution).then_some(nonce)
+            })
+            .expect("test nonce");
+        block.transactions[0].outputs[0] = Output::new_v0(next_supply, &next_mask, &nonce);
+        let digest = sighash([&lead_id], block.transactions[0].outputs.iter());
+        block.transactions[0].inputs[0] = Input::builder()
+            .with_output_id(lead_id)
+            .sign(lead_sk, digest)
+            .build()
+            .unwrap();
+        block
+    }
+
+    #[test]
+    fn branch_switch_revalidates_mempool_against_new_canonical_tip() {
+        let profile = NetworkProfile::pilot();
+        let genesis = profile.genesis_block();
+        let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
+        let miner_sk = [21u8; 32];
+        let miner_pk = helm_core::keypair(&miner_sk).verifying_key().to_bytes();
+        let owner_a_sk = [22u8; 32];
+        let owner_a_pk = helm_core::keypair(&owner_a_sk).verifying_key().to_bytes();
+        let owner_b_sk = [23u8; 32];
+        let owner_b_pk = helm_core::keypair(&owner_b_sk).verifying_key().to_bytes();
+
+        let mut indexer = helm_db::RedbIndexer::in_memory_experimental(&profile).unwrap();
+        indexer.add_block(&genesis).unwrap();
+        let mask1 = test_mask(1);
+        let block1 = test_block(
+            profile.genesis_hash,
+            profile.initial_mask,
+            genesis_lead,
+            &miner_sk,
+            998_000,
+            mask1,
+            vec![
+                Output::new_v1(1_000, &owner_a_pk, &[0; 32]),
+                Output::new_v1(1_000, &owner_b_pk, &[0; 32]),
+            ],
+            vec![],
+        );
+        indexer.add_block(&block1).unwrap();
+        let block1_hash = block1.header().hash();
+        let block1_meta = indexer
+            .get_block_metadata(&block1_hash)
+            .unwrap()
+            .into_owned();
+        let block1_lead = block1_meta.lead_output;
+
+        let output_a = OutputId::new(block1.transactions[0].hash(), 1);
+        let output_b = OutputId::new(block1.transactions[0].hash(), 2);
+        let sign_spend = |id: OutputId, sk: &SecretKey, amount: u64, tag: u8| {
+            let outputs = vec![Output::new_v1(amount, &[tag; 32], &[0; 32])];
+            let digest = sighash([&id], outputs.iter());
+            let input = Input::builder()
+                .with_output_id(id)
+                .sign(sk, digest)
+                .build()
+                .unwrap();
+            Transaction::new(vec![input], outputs)
+        };
+        let tx_conflict = sign_spend(output_a, &owner_a_sk, 900, 0xC1);
+        let tx_unrelated = sign_spend(output_b, &owner_b_sk, 900, 0x9E);
+        let tx_branch_conflict = sign_spend(output_a, &owner_a_sk, 800, 0xC2);
+
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut mempool = SimpleMempool::new(MempoolConfig {
+            min_relay_fee_rate: 0.0,
+        });
+        mempool
+            .add(tx_conflict.clone(), &indexer, &profile)
+            .unwrap();
+        mempool
+            .add(tx_unrelated.clone(), &indexer, &profile)
+            .unwrap();
+        let mut node = HelmNode::new(config, indexer, mempool);
+
+        // Branch A: one extension block, work 16 + 2.
+        let block2a = test_block(
+            block1_hash,
+            mask1,
+            block1_lead,
+            &miner_sk,
+            997_000,
+            mask1,
+            vec![Output::new_v1(1_000, &miner_pk, &[0xA1; 32])],
+            vec![],
+        );
+        assert!(matches!(
+            node.accept_block(&block2a).unwrap(),
+            BlockAcceptance::Accepted { .. }
+        ));
+        // Mempool transactions unrelated to block2a remain.
+        assert_eq!(node.mempool.read().unwrap().get_transactions().count(), 2);
+
+        // Invalid candidate leaves canonical Tip and Mempool untouched.
+        let mut invalid = block2a.clone();
+        invalid.transactions[0].inputs[0] = Input::builder()
+            .with_output_id(OutputId::new([0xEE; 32], 0))
+            .with_public_key(miner_pk)
+            .build()
+            .unwrap();
+        assert!(node.accept_block(&invalid).is_err());
+        {
+            let indexer = node.indexer.read().unwrap();
+            assert_eq!(indexer.get_tip(), Some(block2a.header().hash()));
+            let mempool = node.mempool.read().unwrap();
+            assert!(mempool.get(&tx_conflict.hash()).is_some());
+            assert!(mempool.get(&tx_unrelated.hash()).is_some());
+        }
+
+        // Branch B extends from block1 with a conflicting spender; first block
+        // ties branch A and is retained, then an extension becomes heavier.
+        let block2b = test_block(
+            block1_hash,
+            mask1,
+            block1_lead,
+            &miner_sk,
+            997_000,
+            mask1,
+            vec![Output::new_v1(1_200, &miner_pk, &[0xB2; 32])],
+            vec![tx_branch_conflict.clone()],
+        );
+        assert!(matches!(
+            node.accept_block(&block2b).unwrap(),
+            BlockAcceptance::Retained { .. }
+        ));
+        assert_eq!(
+            node.indexer.read().unwrap().get_tip(),
+            Some(block2a.header().hash())
+        );
+        assert_eq!(node.mempool.read().unwrap().get_transactions().count(), 2);
+
+        let block2b_hash = block2b.header().hash();
+        let meta2b = node
+            .indexer
+            .read()
+            .unwrap()
+            .get_block_metadata(&block2b_hash)
+            .unwrap()
+            .into_owned();
+        let block3b = test_block(
+            block2b_hash,
+            mask1,
+            meta2b.lead_output,
+            &miner_sk,
+            996_000,
+            mask1,
+            vec![Output::new_v1(1_000, &miner_pk, &[0xB3; 32])],
+            vec![],
+        );
+        assert!(matches!(
+            node.accept_block(&block3b).unwrap(),
+            BlockAcceptance::Accepted { .. }
+        ));
+        assert_eq!(
+            node.indexer.read().unwrap().get_tip(),
+            Some(block3b.header().hash())
+        );
+        {
+            let mempool = node.mempool.read().unwrap();
+            assert!(
+                mempool.get(&tx_conflict.hash()).is_none(),
+                "conflicting spender evicted after switch"
+            );
+            assert!(
+                mempool.get(&tx_unrelated.hash()).is_some(),
+                "unrelated valid transaction preserved"
+            );
+            assert!(mempool.get(&tx_branch_conflict.hash()).is_none());
+        }
     }
 
     #[test]
@@ -2941,6 +3091,5 @@ mod tests {
             ),
             other => panic!("expected oversized block rejection, got {other:?}"),
         }
-        assert!(!node.needs_reindex());
     }
 }

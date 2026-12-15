@@ -32,9 +32,9 @@ use std::{
 /// Output data used by single-key wallets, matching `helm-cli`.
 const DATA: Hash = [0; 32];
 
-/// Low enough that a 10k-attempt mining batch finds a block almost every round,
-/// high enough that the reward after block 1 funds the whole test.
-const MINING_DIFFICULTY: &str = "8";
+/// Difficulty 6 successor Mask: valid from the pilot's Difficulty-4 Genesis
+/// under `max_increase = 2`, and fast enough for a 10k-attempt mining batch.
+const MINING_NEXT_MASK: &str = "3f00000000000000000000000000000000000000000000000000000000000000";
 
 /// The miner sleeps 5 s between rounds, so a confirmation usually takes 5-10 s.
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -75,12 +75,18 @@ struct Node {
 
 impl Node {
     fn start(miner: &Wallet) -> Self {
-        Self::start_with_difficulty(miner, MINING_DIFFICULTY)
+        Self::start_with_difficulty(miner, "8")
     }
 
-    /// Start a node whose miner uses `difficulty`. A very high difficulty makes
-    /// block production practically impossible, so transactions stay pending.
+    /// Start a node whose miner uses `MINING_NEXT_MASK`, or an out-of-bounds
+    /// Mask when `difficulty` is `"64"` so template validation rejects every
+    /// mining iteration and transactions stay pending.
     fn start_with_difficulty(miner: &Wallet, difficulty: &str) -> Self {
+        let next_mask = if difficulty == "64" {
+            "ff".repeat(32)
+        } else {
+            MINING_NEXT_MASK.to_string()
+        };
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -99,7 +105,7 @@ impl Node {
             )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", miner.secret_hex())
-            .env("HELM_MINING_DIFFICULTY", difficulty)
+            .env("HELM_MINING_NEXT_MASK", next_mask)
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
             .env("HELM_MIN_RELAY_FEE_RATE", "0")
             .stdout(log.try_clone().expect("clone node log"))
@@ -307,8 +313,8 @@ fn exclusive_node() -> MutexGuard<'static, ()> {
 ///
 /// The miner only builds a block when the mempool is non-empty. A zero-amount
 /// self-send from an empty wallet is valid (no inputs, zero outputs), so it
-/// starts the chain. Block 1 pays the genesis mask's minimum reward; block 2
-/// pays the full reward under the configured difficulty.
+/// starts the chain. Block 1 solves the Genesis Mask (Difficulty 4); block 2
+/// solves the configured successor Mask (Difficulty 6).
 fn funded_node() -> (Node, Wallet) {
     let miner = Wallet::new(1);
     let node = Node::start(&miner);
@@ -327,7 +333,7 @@ fn funded_node() -> (Node, Wallet) {
     }
     let funded = node.balance(miner.address());
     assert!(
-        funded >= 100_000,
+        funded >= 40_000,
         "miner should be funded after two blocks, has {funded}"
     );
     (node, miner)
@@ -372,7 +378,7 @@ fn cli_send_to_self_funds_the_miner() {
 
     let funded = node.balance(miner.address());
     assert!(
-        funded >= 100_000,
+        funded >= 40_000,
         "miner should be funded after two blocks, has {funded}"
     );
 }

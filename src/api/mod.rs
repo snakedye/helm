@@ -141,11 +141,6 @@ fn map_rpc_error(err: &RpcError) -> ErrorMapping {
             "block_body_unavailable".into(),
             None,
         ),
-        RpcError::NodeRequiresReindex => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "node_requires_reindex".into(),
-            None,
-        ),
         RpcError::StatusWalkTooLong => (
             StatusCode::SERVICE_UNAVAILABLE,
             "status_walk_too_long".into(),
@@ -385,13 +380,7 @@ async fn root_handler() -> &'static str {
 
 async fn get_node_info(State(client): State<RpcClient>) -> Result<Response, ApiError> {
     let info = client.get_node_info().await?;
-    if info.status == protocol::NodeStatus::Quarantined {
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(info)).into_response();
-        response.extensions_mut().insert(StructuredBody);
-        Ok(response)
-    } else {
-        Ok(Json(info).into_response())
-    }
+    Ok(Json(info).into_response())
 }
 
 #[derive(Serialize)]
@@ -590,9 +579,6 @@ async fn send_raw_tx(
 
 async fn get_peers(State(client): State<RpcClient>) -> Result<Json<PeerList>, ApiError> {
     let info = client.get_node_info().await?;
-    if info.status == protocol::NodeStatus::Quarantined {
-        return Err(ApiError::Rpc(RpcError::NodeRequiresReindex));
-    }
     Ok(Json(PeerList { peers: info.peers }))
 }
 

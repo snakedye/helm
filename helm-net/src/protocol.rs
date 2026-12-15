@@ -343,8 +343,6 @@ pub enum NodeStatus {
     /// The node is serving requests normally.
     #[default]
     Ok,
-    /// The node is quarantined pending a reindex.
-    Quarantined,
 }
 
 /// An overview of the current state and health of the node.
@@ -760,8 +758,6 @@ pub enum RpcError {
     FullStoreRequired,
     /// A full node's block file does not contain the requested body.
     BlockBodyUnavailable,
-    /// The node is quarantined and requires a reindex.
-    NodeRequiresReindex,
     /// A canonicality walk exceeded the confirmation cap.
     StatusWalkTooLong,
 }
@@ -809,12 +805,6 @@ impl std::fmt::Display for RpcError {
             }
             RpcError::FullStoreRequired => write!(f, "a full block store is required"),
             RpcError::BlockBodyUnavailable => write!(f, "block body unavailable"),
-            RpcError::NodeRequiresReindex => {
-                write!(
-                    f,
-                    "node requires reindex; delete the index database and restart"
-                )
-            }
             RpcError::StatusWalkTooLong => write!(f, "canonicality walk exceeded the cap"),
         }
     }

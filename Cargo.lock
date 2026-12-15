@@ -1397,6 +1397,7 @@ dependencies = [
  "dotenv",
  "ethnum",
  "helm-core",
+ "helm-db",
  "libp2p",
  "postcard",
  "serde",

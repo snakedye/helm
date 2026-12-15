@@ -16,14 +16,16 @@ postcard = { version = "1.1", features = ["alloc"], optional = true }
 tracing = { version = "0.1", optional = true }
 
 dotenv = { version = "0.15.0", optional = true }
+serde_json = { version = "1.0", optional = true }
 utoipa = { version = "5", optional = true }
 
 [features]
 default = ["full"]
-protocol = ["serde", "const-hex", "ethnum"]
+protocol = ["serde", "dep:const-hex", "ethnum"]
 full = ["libp2p", "tokio", "postcard", "tracing", "config", "protocol", "schema"]
-config = ["dotenv"]
+config = ["dotenv", "dep:serde_json", "dep:const-hex"]
 schema = ["dep:utoipa"]
 
 [dev-dependencies]
 serde_json = "1.0"
+helm-db = { path = "../helm-db" }

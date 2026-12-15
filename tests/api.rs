@@ -33,6 +33,11 @@ struct Node {
 
 impl Node {
     fn start(difficulty: &str, extra_env: &[(&str, &str)]) -> Self {
+        let next_mask = if difficulty == "64" {
+            "ff".repeat(32)
+        } else {
+            "3f00000000000000000000000000000000000000000000000000000000000000".to_string()
+        };
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -49,7 +54,7 @@ impl Node {
             )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
-            .env("HELM_MINING_DIFFICULTY", difficulty)
+            .env("HELM_MINING_NEXT_MASK", next_mask)
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
             .env("HELM_MIN_RELAY_FEE_RATE", "0")
             .stdout(log.try_clone().expect("clone node log"))
@@ -169,7 +174,7 @@ fn api_info_version_openapi_and_error_shape() {
     assert!(info_schema["properties"]["available_supply"].is_object());
     let status_schema = &openapi["components"]["schemas"]["NodeStatus"];
     assert_eq!(status_schema["enum"][0], "ok");
-    assert_eq!(status_schema["enum"][1], "quarantined");
+    assert_eq!(status_schema["enum"].as_array().map(Vec::len), Some(1));
 
     assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
     let unknown_block = "bb".repeat(32);
@@ -284,7 +289,7 @@ fn api_plan_and_broadcast_flow() {
         .json()
         .expect("address summary");
     assert!(
-        summary.balance >= 100_000,
+        summary.balance >= 40_000,
         "miner should be funded, has {}",
         summary.balance
     );

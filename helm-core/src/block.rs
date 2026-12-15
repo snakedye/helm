@@ -64,6 +64,8 @@ pub struct BlockHeader {
 pub enum BlockError {
     /// The previous block hash is invalid or not found.
     InvalidBlockHash(Hash),
+    /// The parent Block is known but its required ancestor history is missing.
+    MissingParentHistory,
     /// The block size exceeds the maximum allowed size.
     InvalidBlockSize(usize),
     /// The mining challenge was not solved correctly.
@@ -127,6 +129,9 @@ impl std::fmt::Display for BlockError {
                     "Invalid block hash: {}",
                     hex::const_encode::<_, false>(hash).as_str()
                 )
+            }
+            BlockError::MissingParentHistory => {
+                write!(f, "Missing parent block history")
             }
             BlockError::InvalidBlockSize(size) => {
                 write!(

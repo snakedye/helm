@@ -72,6 +72,74 @@ pub const fn lutxo_covenant() -> &'static [u8] {
     &[OP_FALSE, OP_LOCK_VERSION, OP_SIGHASH_ALL, OP_VERIFYSIG]
 }
 
+/// Structural classification of a Spending Condition's dependency on the
+/// Nonce-dependent Sighash or output-0 Commitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceScriptClass {
+    /// The Script does not read the Sighash or output-0 Commitment.
+    Independent,
+    /// The Script ends with the supported single-signature
+    /// `OP_SIGHASH_ALL OP_VERIFYSIG` condition.
+    SingleSig,
+    /// The Script reads the Nonce-dependent Sighash or output-0 Commitment in
+    /// a form that cannot be re-signed safely by one miner key.
+    UnsupportedNonce,
+}
+
+/// Decode a Script and report whether it contains an operation that reads the
+/// Nonce-dependent Sighash or output-0 Commitment.
+pub fn script_contains_nonce_dependent(code: &[u8]) -> Result<bool, DecodeError> {
+    let ops = scanner::decode(code)?;
+    Ok(ops
+        .iter()
+        .any(|op| matches!(op, Op::SighashAll | Op::SighashOut | Op::OutComm)))
+}
+
+/// Decode a Script and classify whether a miner may safely re-sign it after
+/// Nonce selection. Pushed data bytes are never mistaken for opcodes.
+pub fn classify_nonce_script(code: &[u8]) -> Result<NonceScriptClass, DecodeError> {
+    let ops = scanner::decode(code)?;
+    if ops
+        .iter()
+        .any(|op| matches!(op, Op::SighashOut | Op::OutComm | Op::CheckMultisig(_, _)))
+    {
+        return Ok(NonceScriptClass::UnsupportedNonce);
+    }
+    let sighash_all_count = ops.iter().filter(|op| matches!(op, Op::SighashAll)).count();
+    if sighash_all_count == 0 {
+        return Ok(NonceScriptClass::Independent);
+    }
+    let check_sig_count = ops.iter().filter(|op| matches!(op, Op::CheckSig)).count();
+    let suffix = [
+        Op::SighashAll,
+        Op::PushSig,
+        Op::Swap,
+        Op::PushPk,
+        Op::CheckSig,
+        Op::PushByte(0),
+        Op::Equal,
+        Op::If,
+        Op::Err,
+        Op::EndIf,
+    ];
+    let has_supported_suffix = ops.len() >= suffix.len()
+        && (0..=ops.len() - suffix.len()).any(|start| {
+            let matches_suffix = ops[start..start + suffix.len()]
+                .iter()
+                .zip(suffix.iter())
+                .all(|(actual, expected)| actual == expected);
+            let trailing_is_safe = ops[start + suffix.len()..]
+                .iter()
+                .all(|op| matches!(op, Op::PushByte(0) | Op::Return));
+            matches_suffix && trailing_is_safe
+        });
+    if sighash_all_count == 1 && check_sig_count == 1 && has_supported_suffix {
+        Ok(NonceScriptClass::SingleSig)
+    } else {
+        Ok(NonceScriptClass::UnsupportedNonce)
+    }
+}
+
 /// A structured failure to decode Script bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]

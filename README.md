@@ -69,7 +69,7 @@ Run a node:
 ```
 docker run -d --name helm-node \
   -e HELM_SECRET_KEY=$(openssl rand -hex 32) \
-  -e HELM_MINING_DIFFICULTY=20 \
+  -e HELM_MINING_NEXT_MASK=0f00000000000000000000000000000000000000000000000000000000000000 \
   -e HELM_MINING_LAZY=false \
   -e HELM_API_BIND=0.0.0.0 \
   -p 3333:3333 \
@@ -112,11 +112,10 @@ Stage 1 adds:
   and timeouts.
 - A mempool spend index with fee-rate conflict priority and mining selection by
   fee rate.
-- A shared block-acceptance path that quarantines the node instead of writing a
-  fork block. A quarantined node serves `/info`, `/version`, and
-  `/openapi.json` and returns `503 node_requires_reindex` elsewhere. Recovery is
-  deleting `HELM_INDEX_DB_PATH` and resyncing. (Branch adoption replaces this
-  quarantine path in the branch-adoption wave.)
+- Branch-aware block acceptance: valid competing branches are retained, a tie
+  keeps the current Tip, and a strictly heavier branch is adopted atomically.
+  Rejected candidates leave canonical state and Mempool unchanged. Canonical
+  tables and the undo journal are rebuilt from stored Blocks on startup.
 - `GET /openapi.json` describes the HTTP surface.
 
 Request hardening is configured with `HELM_API_BIND`, `HELM_API_CORS_ORIGINS`,
