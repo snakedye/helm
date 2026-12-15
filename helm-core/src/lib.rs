@@ -5,12 +5,18 @@ use serde::{Deserialize, Serialize};
 mod block;
 pub mod ledger;
 pub mod miner;
+pub mod network;
 mod transaction;
+pub mod validation;
 pub mod vm;
+pub mod work;
 
 pub use block::*;
 use const_hex as hex;
+pub use ledger::{BranchViewError, ReplayView};
+pub use network::{NetworkProfile, SupplySemantics};
 pub use transaction::*;
+pub use work::{CumulativeWork, WorkError};
 
 pub use ed25519_dalek::Signer;
 

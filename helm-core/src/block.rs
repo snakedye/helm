@@ -94,12 +94,34 @@ pub enum BlockError {
     InvalidBlockSize(usize),
     /// The mining challenge was not solved correctly.
     ChallengeError,
+    /// The Block Version is not supported by this validator.
+    UnsupportedBlockVersion(u8),
     /// The supply in the block is outside the allowed range.
     SupplyError { min_expected: u64, actual: u64 },
     /// An error occurred in one of the block's transactions.
     TransactionError(super::transaction::TransactionError),
     /// An error occurred while indexing the block.
     Other(Box<dyn Error>),
+    /// A candidate Genesis does not match the profile's pinned Genesis.
+    GenesisMismatch,
+    /// A second Genesis was presented to a chain that already has one.
+    SecondGenesis,
+    /// A Version 0 Input or Output is outside the permitted LUTXO position.
+    InvalidLutxoPlacement,
+    /// A Version 0 field required by the LUTXO transition has the wrong version.
+    InvalidLutxoVersion,
+    /// The LUTXO Input failed its fixed covenant or Sighash All signature.
+    InvalidLutxoSignature,
+    /// The block violates the exact Mint Pool conservation equation.
+    ConservationError,
+    /// The block draws more from the Mint Pool than the Reward Curve permits.
+    RewardCeilingError,
+    /// The successor Mask exceeds the profile's maximum Difficulty.
+    MaskTooDifficult,
+    /// The successor Mask increases Difficulty beyond the profile cap.
+    MaskIncreaseTooLarge,
+    /// Cumulative Work or a work credit cannot be represented.
+    WorkOverflow,
 }
 
 impl PartialEq for BlockError {
@@ -140,6 +162,9 @@ impl std::fmt::Display for BlockError {
                 )
             }
             BlockError::ChallengeError => write!(f, "Mining challenge was not solved correctly"),
+            BlockError::UnsupportedBlockVersion(version) => {
+                write!(f, "Unsupported block version: {version}")
+            }
             BlockError::SupplyError {
                 min_expected,
                 actual,
@@ -150,6 +175,18 @@ impl std::fmt::Display for BlockError {
             ),
             BlockError::TransactionError(err) => err.fmt(f),
             BlockError::Other(err) => err.fmt(f),
+            BlockError::GenesisMismatch => write!(f, "Genesis block does not match pinned profile"),
+            BlockError::SecondGenesis => write!(f, "Second Genesis block rejected"),
+            BlockError::InvalidLutxoPlacement => write!(f, "Invalid LUTXO placement"),
+            BlockError::InvalidLutxoVersion => write!(f, "Invalid LUTXO Version 0 field"),
+            BlockError::InvalidLutxoSignature => write!(f, "Invalid LUTXO signature"),
+            BlockError::ConservationError => write!(f, "Mint Pool conservation failed"),
+            BlockError::RewardCeilingError => write!(f, "Mining Reward exceeds Reward Curve"),
+            BlockError::MaskTooDifficult => write!(f, "Successor Mask is too difficult"),
+            BlockError::MaskIncreaseTooLarge => {
+                write!(f, "Successor Mask increases Difficulty too much")
+            }
+            BlockError::WorkOverflow => write!(f, "Cumulative Work overflow"),
         }
     }
 }
@@ -209,6 +246,14 @@ impl Block {
 
     /// Verifies that the `Block` is valid.
     pub fn verify<L: Indexer>(&self, indexer: &L) -> Result<(), BlockError> {
+        // Dispatch accepted Block Versions explicitly before any validation
+        // effect or indexer lookup. Versions 0 and 1 keep their existing rules;
+        // every other version is rejected with a structured error.
+        match self.version {
+            Version::ZERO | Version::ONE => {}
+            version => return Err(BlockError::UnsupportedBlockVersion(version.inner())),
+        }
+
         // A block with no transactions has no lead output and cannot be
         // indexed. Reject it before any caller can index `transactions[0]`.
         if self.transactions.is_empty() {
@@ -258,12 +303,13 @@ impl Block {
                 Version::ZERO => {
                     legacy_mining_solution(&prev_block_hash, &lead_input.public_key, nonce)
                 }
-                _ => mining_solution(
+                Version::ONE => mining_solution(
                     &prev_block_hash,
                     &lead_input.public_key,
                     &self.mining_root(),
                     nonce,
                 ),
+                version => return Err(BlockError::UnsupportedBlockVersion(version.inner())),
             };
             if !matches_mask(mask, &solution) {
                 return Err(BlockError::ChallengeError);
@@ -490,7 +536,6 @@ mod tests {
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         transaction::{Input, OutputId},
     };
-    use ethnum::U256;
     use std::{borrow::Cow, collections::HashMap};
 
     // A mock indexer for testing block logic without a real blockchain.
@@ -524,8 +569,18 @@ mod tests {
                     prev_block_hash: header.prev_block_hash,
                     height: 0,
                     available_supply: 0,
+                    outside_pool: 0,
                     lead_output,
-                    cumulative_work: U256::MIN,
+                    cumulative_work: crate::CumulativeWork::ZERO,
+                    work_credit: crate::CumulativeWork::ZERO,
+                    solved_difficulty: 0,
+                    announced_difficulty: 0,
+                    locked_supply: 0,
+                    historical_available_supply: 0,
+                    net_issuance: 0,
+                    net_replenishment: 0,
+                    fees: 0,
+                    ordinary_mining_inputs: 0,
                     merkle_root: header.merkle_root,
                     cursor: None,
                 },
@@ -763,6 +818,30 @@ mod tests {
             }),
             "changing the block body should invalidate its proof of work"
         );
+    }
+
+    #[test]
+    fn test_supported_block_versions_keep_existing_paths() {
+        let genesis_v0 = genesis_block([0; 32]);
+        assert_eq!(genesis_v0.verify(&MockIndexer::default()), Ok(()));
+
+        let mut genesis_v1 = Block::new(Version::ONE, [0; 32]);
+        genesis_v1.transactions.push(Transaction::new(
+            vec![],
+            vec![Output::new_v0(100, &[0; 32], &[0; 32])],
+        ));
+        assert_eq!(genesis_v1.verify(&MockIndexer::default()), Ok(()));
+    }
+
+    #[test]
+    fn test_unsupported_block_version_rejected_before_indexer_access() {
+        for version in [Version::TWO, Version::THREE, Version(255)] {
+            let block = Block::new(version, [1; 32]);
+            assert_eq!(
+                block.verify(&PanicIndexer),
+                Err(BlockError::UnsupportedBlockVersion(version.inner()))
+            );
+        }
     }
 
     #[test]

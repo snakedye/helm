@@ -7,6 +7,7 @@ mod scanner;
 mod stack;
 
 use crate::ledger::Indexer;
+use crate::network::SupplySemantics;
 use blake2::Digest;
 use ed25519_dalek::Verifier;
 use op::Op;
@@ -63,6 +64,12 @@ pub const fn p2wsh() -> &'static [u8] {
 pub const fn check_sig_script() -> &'static [u8] {
     use op::r#const::*;
     &[OP_SIGHASH_ALL, OP_VERIFYSIG]
+}
+
+/// Fixed four-byte LUTXO covenant: `OP_FALSE OP_LOCK_VERSION OP_SIGHASH_ALL OP_VERIFYSIG`.
+pub const fn lutxo_covenant() -> &'static [u8] {
+    use op::r#const::*;
+    &[OP_FALSE, OP_LOCK_VERSION, OP_SIGHASH_ALL, OP_VERIFYSIG]
 }
 
 /// A structured failure to decode Script bytecode.
@@ -206,11 +213,12 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-/// VM runtime holding a reference to a indexer.
+/// VM runtime holding a reference to an indexer.
 pub struct Vm<'a, I> {
     input_index: usize,
     transaction: &'a Transaction,
     indexer: &'a I,
+    supply_semantics: Option<SupplySemantics>,
 }
 
 /// Represents a value on the VM stack.
@@ -310,16 +318,43 @@ type VmStack<'a> = Stack<StackValue<'a>>;
 
 impl<'a, I: Indexer> Vm<'a, I> {
     /// Create a VM that references the provided indexer.
+    ///
+    /// Supply opcodes keep the legacy `available_supply` semantics unless the
+    /// VM is constructed for an experimental profile with
+    /// [`Self::with_supply_semantics`].
     pub fn new(indexer: &'a I, input_index: usize, transaction: &'a Transaction) -> Self {
         Vm {
             indexer,
             input_index,
             transaction,
+            supply_semantics: None,
+        }
+    }
+
+    /// Create a VM using the profile's script-visible supply semantics.
+    pub fn with_supply_semantics(
+        indexer: &'a I,
+        input_index: usize,
+        transaction: &'a Transaction,
+        supply_semantics: SupplySemantics,
+    ) -> Self {
+        Vm {
+            indexer,
+            input_index,
+            transaction,
+            supply_semantics: Some(supply_semantics),
         }
     }
 
     fn get_input(&self) -> &Input {
         &self.transaction.inputs[self.input_index]
+    }
+
+    fn supply_value(&self, metadata: &crate::ledger::BlockMetadata) -> u64 {
+        match self.supply_semantics {
+            Some(SupplySemantics::OutsideMintPool) => metadata.outside_pool,
+            None => metadata.available_supply,
+        }
     }
 
     fn get_outputs(&self) -> &[Output] {
@@ -467,12 +502,15 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     let count = self.get_outputs().len() as u32;
                     top = stack.push(top, StackValue::U32(count));
                 }
-                // Chain state
+                // Chain state. `Height`/`Supply` read the validation context
+                // block (candidate parent or canonical Tip); `SelfHeight`/
+                // `SelfSupply` read the Block that created the spent Output on
+                // the same branch.
                 Op::Supply => {
                     let supply = self
                         .indexer
                         .get_last_block_metadata()
-                        .map_or(0, |meta| meta.available_supply);
+                        .map_or(0, |meta| self.supply_value(&meta));
                     top = stack.push(top, supply.into());
                 }
                 Op::SelfSupply => {
@@ -480,7 +518,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .indexer
                         .get_block_from_output(&self.get_input().output_id)
                         .and_then(|hash| self.indexer.get_block_metadata(&hash))
-                        .map_or(0, |meta| meta.available_supply);
+                        .map_or(0, |meta| self.supply_value(&meta));
                     top = stack.push(top, supply.into());
                 }
                 Op::Height => {
@@ -756,7 +794,6 @@ mod tests {
         transaction::{Input, Output, OutputId, TransactionHash},
     };
     use ed25519_dalek::{Signer, SigningKey};
-    use ethnum::U256;
     use op::r#const::*;
     use std::{borrow::Cow, collections::HashMap, u64};
 
@@ -765,6 +802,7 @@ mod tests {
     struct MockLedger {
         utxos: HashMap<OutputId, Output>,
         block_meta: Option<BlockMetadata>,
+        creator_meta: Option<BlockMetadata>,
     }
 
     impl Indexer for MockLedger {
@@ -772,8 +810,18 @@ mod tests {
             unimplemented!()
         }
 
-        fn get_block_metadata(&'_ self, _hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
-            self.block_meta.as_ref().map(Cow::Borrowed)
+        fn get_block_metadata(&'_ self, hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
+            if let Some(meta) = self
+                .block_meta
+                .as_ref()
+                .filter(|meta| meta.hash == *hash || self.creator_meta.is_none())
+            {
+                return Some(Cow::Borrowed(meta));
+            }
+            self.creator_meta
+                .as_ref()
+                .filter(|meta| meta.hash == *hash)
+                .map(Cow::Borrowed)
         }
 
         fn get_output(&self, id: &OutputId) -> Option<Output> {
@@ -785,7 +833,10 @@ mod tests {
         }
 
         fn get_block_from_output(&self, _output_id: &OutputId) -> Option<Hash> {
-            self.block_meta.as_ref().map(|meta| meta.hash)
+            self.creator_meta
+                .as_ref()
+                .or(self.block_meta.as_ref())
+                .map(|meta| meta.hash)
         }
 
         fn get_tip(&'_ self) -> Option<Hash> {
@@ -1189,8 +1240,18 @@ mod tests {
             prev_block_hash: [0; 32],
             height: 50,
             available_supply: 100_000,
+            outside_pool: 0,
             merkle_root: [0; 32],
-            cumulative_work: U256::MIN,
+            cumulative_work: crate::CumulativeWork::ZERO,
+            work_credit: crate::CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
             lead_output: OutputId::new([0; 32], 0),
             cursor: None,
         });
@@ -1224,8 +1285,18 @@ mod tests {
             prev_block_hash: [0; 32],
             height: 50,
             available_supply: 100_000,
+            outside_pool: 0,
             merkle_root: [0; 32],
-            cumulative_work: U256::MIN,
+            cumulative_work: crate::CumulativeWork::ZERO,
+            work_credit: crate::CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
             lead_output: OutputId::new([0; 32], 0),
             cursor: None,
         });
@@ -1249,6 +1320,87 @@ mod tests {
 
         let code = [OP_SELF_SUPPLY];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(100_000)));
+    }
+
+    #[test]
+    fn test_op_supply_height_branch_context_and_recycling_values() {
+        let current = BlockMetadata {
+            version: Version::ONE,
+            hash: [2; 32],
+            prev_block_hash: [1; 32],
+            height: 7,
+            available_supply: 70_000,
+            outside_pool: 50_000,
+            merkle_root: [0; 32],
+            cumulative_work: crate::CumulativeWork::ZERO,
+            work_credit: crate::CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
+            lead_output: OutputId::new([0; 32], 0),
+            cursor: None,
+        };
+        let creator = BlockMetadata {
+            version: Version::ONE,
+            hash: [1; 32],
+            prev_block_hash: [0; 32],
+            height: 3,
+            available_supply: 10_000,
+            outside_pool: 12_345,
+            merkle_root: [0; 32],
+            cumulative_work: crate::CumulativeWork::ZERO,
+            work_credit: crate::CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
+            lead_output: OutputId::new([0; 32], 0),
+            cursor: None,
+        };
+        let mut indexer = MockLedger::default();
+        indexer.block_meta = Some(current);
+        indexer.creator_meta = Some(creator);
+        let transaction = default_transaction();
+
+        let legacy = create_vm(&indexer, 0, &transaction);
+        assert_eq!(
+            legacy.run(&[OP_PUSH_SUPPLY]),
+            Ok(OwnedStackValue::U64(70_000))
+        );
+        assert_eq!(
+            legacy.run(&[OP_SELF_SUPPLY]),
+            Ok(OwnedStackValue::U64(10_000))
+        );
+        assert_eq!(legacy.run(&[OP_PUSH_HEIGHT]), Ok(OwnedStackValue::U32(7)));
+        assert_eq!(legacy.run(&[OP_SELF_HEIGHT]), Ok(OwnedStackValue::U32(3)));
+
+        let experimental =
+            Vm::with_supply_semantics(&indexer, 0, &transaction, SupplySemantics::OutsideMintPool);
+        assert_eq!(
+            experimental.run(&[OP_PUSH_SUPPLY]),
+            Ok(OwnedStackValue::U64(50_000))
+        );
+        assert_eq!(
+            experimental.run(&[OP_SELF_SUPPLY]),
+            Ok(OwnedStackValue::U64(12_345))
+        );
+        assert_eq!(
+            experimental.run(&[OP_PUSH_HEIGHT]),
+            Ok(OwnedStackValue::U32(7))
+        );
+        assert_eq!(
+            experimental.run(&[OP_SELF_HEIGHT]),
+            Ok(OwnedStackValue::U32(3))
+        );
     }
 
     #[test]

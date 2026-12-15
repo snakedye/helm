@@ -290,9 +290,8 @@ impl Mempool for SimpleMempool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethnum::U256;
     use helm_core::{
-        Block, BlockError, Hash, Input, Output, Transaction, Version, keypair,
+        Block, BlockError, CumulativeWork, Hash, Input, Output, Transaction, Version, keypair,
         ledger::{BlockMetadata, Indexer, OutputEntry, Query},
         sighash,
     };
@@ -322,8 +321,18 @@ mod tests {
                 prev_block_hash: [0; 32],
                 height: 1,
                 available_supply: 0,
+                outside_pool: 0,
                 lead_output: OutputId::new([9; 32], 0),
-                cumulative_work: U256::from(1u64),
+                cumulative_work: CumulativeWork::from(1u64),
+                work_credit: CumulativeWork::ZERO,
+                solved_difficulty: 0,
+                announced_difficulty: 0,
+                locked_supply: 0,
+                historical_available_supply: 0,
+                net_issuance: 0,
+                net_replenishment: 0,
+                fees: 0,
+                ordinary_mining_inputs: 0,
                 merkle_root: [0; 32],
                 cursor: None,
             });

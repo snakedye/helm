@@ -2,7 +2,6 @@ mod behavior;
 pub mod mempool;
 
 use const_hex as hex;
-use ethnum::U256;
 use helm_core::{
     ledger::{BlockMetadata, Indexer, IndexerExt, Ledger, LedgerExt, OutputEntry, Query},
     *,
@@ -26,8 +25,8 @@ use tokio::sync::mpsc;
 /// Represents the synchronization state of a peer, including its advertised supply.
 #[derive(Clone, Debug)]
 struct PeerSyncState {
-    /// The cumulative work advertised by the peer.
-    cumulative_work: U256,
+    /// The exact cumulative work advertised by the peer.
+    cumulative_work: CumulativeWork,
 }
 
 /// Represents a full node in the Eupp network.
@@ -1122,7 +1121,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         }
 
         // Broadcast GetChainTip over gossipsub if there's a peer connected
-        let msg = GossipMessage::GetChainTip;
+        let msg = GossipMessage::GetChainTip {
+            network_id: self.config.network_id(),
+        };
         if let Err(err) = swarm
             .behaviour_mut()
             .gossipsub
@@ -1140,13 +1141,13 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         let idxer = self.indexer.read().ok()?;
         let local_work = idxer
             .get_last_block_metadata()
-            .map(|m| m.cumulative_work)
+            .map(|m| m.cumulative_work.clone())
             .unwrap_or_default();
 
         self.peers_sync_state
             .iter()
             .filter(|(_, state)| state.cumulative_work > local_work)
-            .max_by_key(|(_, state)| state.cumulative_work)
+            .max_by_key(|(_, state)| state.cumulative_work.clone())
             .map(|(peer_id, state)| (*peer_id, state.clone()))
     }
 
@@ -1165,10 +1166,14 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             "sync_start",
         );
 
-        let request_id = swarm
-            .behaviour_mut()
-            .sync
-            .send_request(&peer_id, SyncRequest::GetBlockHeaders { from: None, to });
+        let request_id = swarm.behaviour_mut().sync.send_request(
+            &peer_id,
+            SyncRequest::GetBlockHeaders {
+                network_id: self.config.network_id(),
+                from: None,
+                to,
+            },
+        );
         debug!(
             peer_id = %peer_id,
             request_id = %request_id,
@@ -1192,8 +1197,19 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             return Ok(());
         }
         let msg: GossipMessage = postcard::from_bytes(&message.data)?;
+        if msg.network_id() != self.config.network_id() {
+            debug!(
+                peer_id = ?message.source,
+                received = %hex::encode(msg.network_id()),
+                expected = %hex::encode(self.config.network_id()),
+                "cross_profile_message",
+            );
+            return Ok(());
+        }
         match msg {
-            GossipMessage::Transaction(tx) => {
+            GossipMessage::Transaction {
+                transaction: tx, ..
+            } => {
                 let mut mp = self.mempool.write().unwrap();
                 let idxer = self.indexer.read().unwrap();
                 let tx_hash = tx.hash();
@@ -1216,7 +1232,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     }
                 }
             }
-            GossipMessage::NewBlock(block) => {
+            GossipMessage::NewBlock { block, .. } => {
                 if !self.is_syncing() {
                     match self.accept_block(&block) {
                         Ok(BlockAcceptance::Accepted { tip_hash, height }) => {
@@ -1247,7 +1263,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     }
                 }
             }
-            GossipMessage::GetChainTip => {
+            GossipMessage::GetChainTip { .. } => {
                 debug!(peer_id = ?message.source, "gossip_chain_tip_requested");
                 // Respond by publishing our ChainTip via gossipsub.
                 if let Some(lg) = self
@@ -1258,8 +1274,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 {
                     if let Some(meta) = lg.get_last_block_metadata() {
                         let msg = GossipMessage::ChainTip {
+                            network_id: self.config.network_id(),
                             hash: meta.hash,
-                            cumulative_work: meta.cumulative_work,
+                            cumulative_work: meta.cumulative_work.clone(),
                         };
 
                         if let Err(err) = swarm
@@ -1279,6 +1296,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             GossipMessage::ChainTip {
                 hash,
                 cumulative_work,
+                ..
             } => {
                 if let Some(source) = message.source {
                     info!(
@@ -1314,7 +1332,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 );
                 swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
                 // Ask peers to advertise their chain tip via gossip.
-                let msg = GossipMessage::GetChainTip;
+                let msg = GossipMessage::GetChainTip {
+                    network_id: self.config.network_id(),
+                };
                 if let Err(err) = swarm
                     .behaviour_mut()
                     .gossipsub
@@ -1347,213 +1367,272 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 match message {
                     request_response::Message::Request {
                         request, channel, ..
-                    } => match request {
-                        SyncRequest::GetBlockHeaders { from, to } => {
-                            debug!(
-                                peer_id = %peer,
-                                from = ?from.map(hex::encode),
-                                to = ?to.map(hex::encode),
-                                "recv_get_block_headers",
-                            );
-                            if let Ok(indexer) = self.indexer.read() {
-                                let iter = match from {
-                                    Some(from) => indexer.metadata_from(&from),
-                                    None => indexer.metadata(),
-                                };
-                                let halt = to
-                                    .and_then(|hash| indexer.get_block_metadata(&hash))
-                                    .map(|meta| meta.prev_block_hash);
-                                let headers: Vec<_> = iter
-                                    .take_while(|meta| Some(meta.hash) != halt)
-                                    .map(|meta| meta.header())
-                                    .collect();
+                    } => {
+                        if request.network_id() != self.config.network_id() {
+                            debug!(peer_id = %peer, "cross_profile_message");
+                            let response = match &request {
+                                SyncRequest::GetBlocks { .. } => SyncResponse::Blocks {
+                                    network_id: self.config.network_id(),
+                                    blocks: Vec::new(),
+                                },
+                                SyncRequest::GetBlockHeaders { .. } => SyncResponse::BlockHeaders {
+                                    network_id: self.config.network_id(),
+                                    headers: Vec::new(),
+                                },
+                            };
+                            let _ = swarm.behaviour_mut().sync.send_response(channel, response);
+                            return;
+                        }
+                        match request {
+                            SyncRequest::GetBlockHeaders {
+                                network_id: _,
+                                from,
+                                to,
+                            } => {
                                 debug!(
                                     peer_id = %peer,
                                     from = ?from.map(hex::encode),
                                     to = ?to.map(hex::encode),
-                                    headers_len = headers.len(),
-                                    "send_block_headers_response",
+                                    "recv_get_block_headers",
                                 );
-                                match swarm
-                                    .behaviour_mut()
-                                    .sync
-                                    .send_response(channel, SyncResponse::BlockHeaders(headers))
-                                {
-                                    Ok(()) => {
-                                        debug!(peer_id = %peer, "send_block_headers_response_ok");
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            peer_id = %peer,
-                                            error = ?e,
-                                            "send_block_headers_response_failed",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        SyncRequest::GetBlocks { from, to } => {
-                            debug!(
-                                peer_id = %peer,
-                                from = ?from.map(hex::encode),
-                                to = ?to.map(hex::encode),
-                                "recv_get_blocks",
-                            );
-                            if let Ok(idxer) = self.indexer.read() {
-                                if let Some(lg) = (*idxer).try_as_ref() {
-                                    let from = from
-                                        .or_else(|| {
-                                            idxer.get_last_block_metadata().map(|meta| meta.hash)
-                                        })
-                                        .unwrap_or_default(); // The hash of a non-existent block in the index
-                                    let (block_iter, metadata_iter) =
-                                        (lg.blocks_from(&from), idxer.metadata_from(&from));
+                                if let Ok(indexer) = self.indexer.read() {
+                                    let iter = match from {
+                                        Some(from) => indexer.metadata_from(&from),
+                                        None => indexer.metadata(),
+                                    };
                                     let halt = to
-                                        .and_then(|hash| idxer.get_block_metadata(&hash))
+                                        .and_then(|hash| indexer.get_block_metadata(&hash))
                                         .map(|meta| meta.prev_block_hash);
-                                    let blocks: Vec<Block> = block_iter
-                                        .zip(metadata_iter)
-                                        .take_while(|(_, meta)| Some(meta.hash) != halt)
-                                        .map(|(block, _)| block.into_owned())
+                                    let headers: Vec<_> = iter
+                                        .take_while(|meta| Some(meta.hash) != halt)
+                                        .map(|meta| meta.header())
                                         .collect();
-
                                     debug!(
                                         peer_id = %peer,
-                                        from = %hex::encode(from),
+                                        from = ?from.map(hex::encode),
                                         to = ?to.map(hex::encode),
-                                        blocks_len = blocks.len(),
-                                        "send_blocks_response",
+                                        headers_len = headers.len(),
+                                        "send_block_headers_response",
                                     );
-                                    match swarm
-                                        .behaviour_mut()
-                                        .sync
-                                        .send_response(channel, SyncResponse::Blocks(blocks))
-                                    {
+                                    match swarm.behaviour_mut().sync.send_response(
+                                        channel,
+                                        SyncResponse::BlockHeaders {
+                                            network_id: self.config.network_id(),
+                                            headers,
+                                        },
+                                    ) {
                                         Ok(()) => {
-                                            debug!(peer_id = %peer, "send_blocks_response_ok");
+                                            debug!(peer_id = %peer, "send_block_headers_response_ok");
                                         }
                                         Err(e) => {
                                             error!(
                                                 peer_id = %peer,
                                                 error = ?e,
-                                                "send_blocks_response_failed",
+                                                "send_block_headers_response_failed",
                                             );
                                         }
                                     }
                                 }
                             }
-                        }
-                    },
-                    request_response::Message::Response { response, .. } => match response {
-                        SyncResponse::BlockHeaders(headers) => {
-                            debug!(
-                                peer_id = %peer,
-                                headers_len = headers.len(),
-                                "recv_block_headers",
-                            );
-                            if headers.len() <= 1 {
-                                info!(peer_id = %peer, "sync_complete");
-                                *self.sync_target.write().unwrap() = None;
-                                return;
-                            }
-                            let from = headers.first().map(|h| h.hash()).map(hex::encode).unwrap();
-                            let to = headers.last().map(|h| h.hash()).map(hex::encode).unwrap();
-                            self.block_fetch_queue = headers;
-                            // This will start the block fetch process
-                            let request_id = swarm.behaviour_mut().sync.send_request(
-                                &peer,
-                                SyncRequest::GetBlocks {
-                                    from: Some([0; 32]),
-                                    to: None,
-                                },
-                            );
-                            info!(
-                                peer_id = %peer,
-                                request_id = %request_id,
-                                from = %from,
-                                to = %to,
-                                "send_get_blocks_initial",
-                            );
-                        }
-                        SyncResponse::Blocks(blocks) => {
-                            let sync_peer = *self.sync_target.read().unwrap();
-                            match sync_peer {
-                                Some(peer) => {
-                                    debug!(
-                                        peer_id = %peer,
-                                        blocks_len = blocks.len(),
-                                        "recv_blocks",
-                                    );
-                                    for block in blocks.iter().rev() {
-                                        match self.accept_block(block) {
-                                            Ok(BlockAcceptance::Accepted { tip_hash, height }) => {
-                                                info!(
-                                                    block_hash = %hex::encode(block.header().hash()),
-                                                    tip_hash = %hex::encode(tip_hash),
-                                                    height,
-                                                    peer_id = %peer,
-                                                    "sync_block_applied",
-                                                );
+                            SyncRequest::GetBlocks {
+                                network_id: _,
+                                from,
+                                to,
+                            } => {
+                                debug!(
+                                    peer_id = %peer,
+                                    from = ?from.map(hex::encode),
+                                    to = ?to.map(hex::encode),
+                                    "recv_get_blocks",
+                                );
+                                if let Ok(idxer) = self.indexer.read() {
+                                    if let Some(lg) = (*idxer).try_as_ref() {
+                                        let from = from
+                                            .or_else(|| {
+                                                idxer
+                                                    .get_last_block_metadata()
+                                                    .map(|meta| meta.hash)
+                                            })
+                                            .unwrap_or_default(); // The hash of a non-existent block in the index
+                                        let (block_iter, metadata_iter) =
+                                            (lg.blocks_from(&from), idxer.metadata_from(&from));
+                                        let halt = to
+                                            .and_then(|hash| idxer.get_block_metadata(&hash))
+                                            .map(|meta| meta.prev_block_hash);
+                                        let blocks: Vec<Block> = block_iter
+                                            .zip(metadata_iter)
+                                            .take_while(|(_, meta)| Some(meta.hash) != halt)
+                                            .map(|(block, _)| block.into_owned())
+                                            .collect();
+
+                                        debug!(
+                                            peer_id = %peer,
+                                            from = %hex::encode(from),
+                                            to = ?to.map(hex::encode),
+                                            blocks_len = blocks.len(),
+                                            "send_blocks_response",
+                                        );
+                                        match swarm.behaviour_mut().sync.send_response(
+                                            channel,
+                                            SyncResponse::Blocks {
+                                                network_id: self.config.network_id(),
+                                                blocks,
+                                            },
+                                        ) {
+                                            Ok(()) => {
+                                                debug!(peer_id = %peer, "send_blocks_response_ok");
                                             }
-                                            Ok(BlockAcceptance::Duplicate) => {}
-                                            Err(err) => {
-                                                let block_hash = block_hash_for_log(block);
+                                            Err(e) => {
                                                 error!(
-                                                    %block_hash,
                                                     peer_id = %peer,
-                                                    error = ?err,
-                                                    "sync_block_apply_failed",
+                                                    error = ?e,
+                                                    "send_blocks_response_failed",
                                                 );
-                                                *self.sync_target.write().unwrap() = None;
-                                                error!(peer_id = %peer, "sync_aborted");
-                                                return;
                                             }
                                         }
                                     }
-                                    // If there are no pending blocks, send a request to continue syncing
-                                    if self.block_fetch_queue.is_empty() {
-                                        let to = blocks.first().map(|block| block.header().hash());
-                                        let request_id = swarm.behaviour_mut().sync.send_request(
-                                            &peer,
-                                            SyncRequest::GetBlockHeaders { from: None, to },
-                                        );
-                                        debug!(
-                                            peer_id = %peer,
-                                            request_id = %request_id,
-                                            "send_get_block_headers_continue",
-                                        );
-                                        return;
-                                    }
-                                    // If there are pending blocks, send request the next chunk
-                                    if let Some(chunk) = self
-                                        .block_fetch_queue
-                                        .rchunks(self.config.block_chunk_size)
-                                        .next()
-                                    {
-                                        let from = chunk.first().map(|h| h.hash());
-                                        let to = chunk.last().map(|h| h.hash());
-                                        let request_id = swarm.behaviour_mut().sync.send_request(
-                                            &peer,
-                                            SyncRequest::GetBlocks { from, to },
-                                        );
-                                        debug!(
-                                            peer_id = %peer,
-                                            request_id = %request_id,
-                                            from = ?from.map(hex::encode),
-                                            to = ?to.map(hex::encode),
-                                            "send_get_blocks_chunk",
-                                        );
-                                        self.block_fetch_queue.truncate(
-                                            self.block_fetch_queue
-                                                .len()
-                                                .saturating_sub(self.config.block_chunk_size),
-                                        );
-                                    }
                                 }
-                                None => error!("sync_no_peer"),
                             }
                         }
-                    },
+                    }
+                    request_response::Message::Response { response, .. } => {
+                        if response.network_id() != self.config.network_id() {
+                            debug!(peer_id = %peer, "cross_profile_message");
+                            return;
+                        }
+                        match response {
+                            SyncResponse::BlockHeaders {
+                                network_id: _,
+                                headers,
+                            } => {
+                                debug!(
+                                    peer_id = %peer,
+                                    headers_len = headers.len(),
+                                    "recv_block_headers",
+                                );
+                                if headers.len() <= 1 {
+                                    info!(peer_id = %peer, "sync_complete");
+                                    *self.sync_target.write().unwrap() = None;
+                                    return;
+                                }
+                                let from =
+                                    headers.first().map(|h| h.hash()).map(hex::encode).unwrap();
+                                let to = headers.last().map(|h| h.hash()).map(hex::encode).unwrap();
+                                self.block_fetch_queue = headers;
+                                // This will start the block fetch process
+                                let request_id = swarm.behaviour_mut().sync.send_request(
+                                    &peer,
+                                    SyncRequest::GetBlocks {
+                                        network_id: self.config.network_id(),
+                                        from: Some([0; 32]),
+                                        to: None,
+                                    },
+                                );
+                                info!(
+                                    peer_id = %peer,
+                                    request_id = %request_id,
+                                    from = %from,
+                                    to = %to,
+                                    "send_get_blocks_initial",
+                                );
+                            }
+                            SyncResponse::Blocks {
+                                network_id: _,
+                                blocks,
+                            } => {
+                                let sync_peer = *self.sync_target.read().unwrap();
+                                match sync_peer {
+                                    Some(peer) => {
+                                        debug!(
+                                            peer_id = %peer,
+                                            blocks_len = blocks.len(),
+                                            "recv_blocks",
+                                        );
+                                        for block in blocks.iter().rev() {
+                                            match self.accept_block(block) {
+                                                Ok(BlockAcceptance::Accepted {
+                                                    tip_hash,
+                                                    height,
+                                                }) => {
+                                                    info!(
+                                                        block_hash = %hex::encode(block.header().hash()),
+                                                        tip_hash = %hex::encode(tip_hash),
+                                                        height,
+                                                        peer_id = %peer,
+                                                        "sync_block_applied",
+                                                    );
+                                                }
+                                                Ok(BlockAcceptance::Duplicate) => {}
+                                                Err(err) => {
+                                                    let block_hash = block_hash_for_log(block);
+                                                    error!(
+                                                        %block_hash,
+                                                        peer_id = %peer,
+                                                        error = ?err,
+                                                        "sync_block_apply_failed",
+                                                    );
+                                                    *self.sync_target.write().unwrap() = None;
+                                                    error!(peer_id = %peer, "sync_aborted");
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        // If there are no pending blocks, send a request to continue syncing
+                                        if self.block_fetch_queue.is_empty() {
+                                            let to =
+                                                blocks.first().map(|block| block.header().hash());
+                                            let request_id =
+                                                swarm.behaviour_mut().sync.send_request(
+                                                    &peer,
+                                                    SyncRequest::GetBlockHeaders {
+                                                        network_id: self.config.network_id(),
+                                                        from: None,
+                                                        to,
+                                                    },
+                                                );
+                                            debug!(
+                                                peer_id = %peer,
+                                                request_id = %request_id,
+                                                "send_get_block_headers_continue",
+                                            );
+                                            return;
+                                        }
+                                        // If there are pending blocks, send request the next chunk
+                                        if let Some(chunk) = self
+                                            .block_fetch_queue
+                                            .rchunks(self.config.block_chunk_size)
+                                            .next()
+                                        {
+                                            let from = chunk.first().map(|h| h.hash());
+                                            let to = chunk.last().map(|h| h.hash());
+                                            let request_id =
+                                                swarm.behaviour_mut().sync.send_request(
+                                                    &peer,
+                                                    SyncRequest::GetBlocks {
+                                                        network_id: self.config.network_id(),
+                                                        from,
+                                                        to,
+                                                    },
+                                                );
+                                            debug!(
+                                                peer_id = %peer,
+                                                request_id = %request_id,
+                                                from = ?from.map(hex::encode),
+                                                to = ?to.map(hex::encode),
+                                                "send_get_blocks_chunk",
+                                            );
+                                            self.block_fetch_queue.truncate(
+                                                self.block_fetch_queue
+                                                    .len()
+                                                    .saturating_sub(self.config.block_chunk_size),
+                                            );
+                                        }
+                                    }
+                                    None => error!("sync_no_peer"),
+                                }
+                            }
+                        }
+                    }
                 }
             }
             request_response::Event::ResponseSent {
@@ -1611,7 +1690,10 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         let mut mempool = self.mempool.write().map_err(|_| RpcError::LockError)?;
         match mempool.add(tx.clone(), &*idxer) {
             Ok(outcome) => {
-                let msg = GossipMessage::Transaction(tx);
+                let msg = GossipMessage::Transaction {
+                    network_id: self.config.network_id(),
+                    transaction: tx,
+                };
                 if let Err(err) = swarm
                     .behaviour_mut()
                     .gossipsub
@@ -1712,6 +1794,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 debug!("rpc_get_network_info");
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
                 let tip = idxer.get_last_block_metadata();
+                let profile = self.config.network_profile();
+                let experimental = profile.is_some();
                 Ok(RpcResponse::NetworkInfo(NodeInfo {
                     status: if self.needs_reindex {
                         NodeStatus::Quarantined
@@ -1722,14 +1806,51 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     tip_hash: tip.as_ref().map_or([0u8; 32], |meta| meta.hash),
                     tip_height: tip.as_ref().map_or(0, |meta| meta.height as u64),
                     available_supply: tip.as_ref().map_or(0, |meta| meta.available_supply),
+                    profile: profile.map(|profile| profile.name.clone()),
+                    network_id: profile.map(|profile| hex::encode(profile.network_id)),
+                    genesis_hash: profile.map(|profile| hex::encode(profile.genesis_hash)),
+                    initial_supply: profile.map(|profile| profile.initial_supply.to_string()),
+                    cumulative_work: if experimental {
+                        tip.as_ref().map(|meta| meta.cumulative_work.to_string())
+                    } else {
+                        None
+                    },
+                    tip_solved_difficulty: if experimental {
+                        tip.as_ref().map(|meta| meta.solved_difficulty)
+                    } else {
+                        None
+                    },
+                    tip_announced_difficulty: if experimental {
+                        tip.as_ref().map(|meta| meta.announced_difficulty)
+                    } else {
+                        None
+                    },
+                    locked_supply: if experimental {
+                        tip.as_ref().map(|meta| meta.locked_supply.to_string())
+                    } else {
+                        None
+                    },
+                    outside_pool: if experimental {
+                        tip.as_ref().map(|meta| meta.outside_pool.to_string())
+                    } else {
+                        None
+                    },
+                    historical_available_supply: if experimental {
+                        tip.as_ref()
+                            .map(|meta| meta.historical_available_supply.to_string())
+                    } else {
+                        None
+                    },
                     public_key: self.config.public_key(),
                     peers: swarm
                         .connected_peers()
                         .map(|peer_id| peer_id.to_base58())
                         .collect(),
-                    cummulative_difficulty: tip
-                        .as_ref()
-                        .map_or([0u8; 32], |meta| meta.cumulative_work.to_le_bytes()),
+                    cummulative_difficulty: tip.as_ref().map_or([0u8; 32], |meta| {
+                        meta.cumulative_work
+                            .to_u256()
+                            .map_or([0u8; 32], |work| work.to_le_bytes())
+                    }),
                 }))
             }
             RpcRequest::GetConfirmations { tx_hash } => {
@@ -1909,8 +2030,17 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                             "rpc_broadcast_block_accepted",
                         );
 
+                        if self.config.block_propagation_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(
+                                self.config.block_propagation_delay_ms,
+                            ))
+                            .await;
+                        }
                         // Broadcast new block via gossip
-                        let msg = GossipMessage::NewBlock(block);
+                        let msg = GossipMessage::NewBlock {
+                            network_id: self.config.network_id(),
+                            block,
+                        };
                         if let Err(err) = swarm
                             .behaviour_mut()
                             .gossipsub
@@ -1985,7 +2115,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             })?
             .build();
 
-        let topic = gossipsub::IdentTopic::new(self.config.network_name());
+        let topic = gossipsub::IdentTopic::new(self.config.gossipsub_topic());
         swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
         let listen_addr = match self.config.p2p_port {
             Some(port) => format!("/ip4/0.0.0.0/tcp/{}", port),
@@ -2004,7 +2134,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             tokio::select! {
                 event = swarm.select_next_some() => match event {
                     SwarmEvent::Behaviour(EuppBehaviourEvent::Mdns(event)) => {
-                        self.handle_mdns_event(event, &mut swarm, topic.clone());
+                        if self.config.mdns_enabled {
+                            self.handle_mdns_event(event, &mut swarm, topic.clone());
+                        }
                     },
                     SwarmEvent::Behaviour(EuppBehaviourEvent::Gossipsub(gossipsub::Event::Message { message, .. })) => {
                         if let Err(e) = self.handle_gossip_message(message, &mut swarm, topic.clone()).await {
@@ -2040,7 +2172,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethnum::U256;
     use helm_core::{
         BlockError, Version,
         ledger::{BlockMetadata, Ledger},
@@ -2244,8 +2375,18 @@ mod tests {
             prev_block_hash: prev,
             height,
             available_supply: 0,
+            outside_pool: 0,
             lead_output: OutputId::new(hash, 0),
-            cumulative_work: U256::from(height as u64 + 1),
+            cumulative_work: CumulativeWork::from(height as u64 + 1),
+            work_credit: CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
             merkle_root: [0; 32],
             cursor: None,
         }
