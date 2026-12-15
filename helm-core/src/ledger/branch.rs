@@ -647,4 +647,124 @@ mod tests {
             BranchViewError::MissingHistory
         );
     }
+
+    #[test]
+    fn branch_supply_script_after_replenishment_uses_context_and_creator_values() {
+        let profile = NetworkProfile::pilot();
+        let genesis = profile.genesis_block();
+        let genesis_meta = genesis_metadata(&profile, &genesis);
+        let genesis_lead = genesis_meta.lead_output;
+
+        // The script distinguishes parent context (outside_pool 900, height 2)
+        // from the Block that created the output (outside_pool 1000, height 1).
+        let mut script = Vec::new();
+        script.push(OP_PUSH_SUPPLY);
+        script.push(OP_PUSH_U32);
+        script.extend_from_slice(&900u32.to_le_bytes());
+        script.extend_from_slice(&[OP_EQUAL, OP_VERIFY]);
+        script.push(OP_SELF_SUPPLY);
+        script.push(OP_PUSH_U32);
+        script.extend_from_slice(&1_000u32.to_le_bytes());
+        script.extend_from_slice(&[OP_EQUAL, OP_VERIFY]);
+        script.push(OP_PUSH_HEIGHT);
+        script.extend_from_slice(&[OP_PUSH_BYTE, 2, OP_EQUAL, OP_VERIFY]);
+        script.push(OP_SELF_HEIGHT);
+        script.extend_from_slice(&[OP_PUSH_BYTE, 1, OP_EQUAL, OP_VERIFY, OP_RETURN]);
+        assert!(script.len() <= 32);
+        script.resize(32, OP_FALSE);
+        let script_hash: Hash = script.try_into().unwrap();
+        let script_output = Output::new_v2_with_commitment(500, &script_hash, &[0; 32]);
+        let fund_sk = [21u8; 32];
+        let fund_pk = crate::keypair(&fund_sk).verifying_key().to_bytes();
+        let fund_output = Output::new_v1(500, &fund_pk, &[0x11; 32]);
+
+        let block1 = mine_candidate(
+            profile.genesis_hash,
+            profile.initial_mask,
+            genesis_lead,
+            &[7; 32],
+            999_000,
+            [0; 32],
+            vec![script_output, fund_output],
+            vec![],
+        );
+        let mut ledger = MockLedger::default();
+        ledger.insert_block(genesis, genesis_meta);
+        let genesis_view =
+            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap();
+        let block1_meta = verify_candidate_block(&block1, &profile, &genesis_view, false)
+            .unwrap()
+            .metadata;
+        assert_eq!(block1_meta.height, 1);
+        assert_eq!(block1_meta.outside_pool, 1_000);
+        let block1_hash = block1_meta.hash;
+        let block1_lead = block1_meta.lead_output;
+        ledger.insert_block(block1.clone(), block1_meta);
+
+        // Block 2 returns 100 via a Fee, reducing outside_pool to 900 while
+        // historical Available Supply stays 1,000.
+        let fund_output_id = OutputId::new(block1.transactions[0].hash(), 2);
+        let fee_tx = signed_tx(
+            fund_output_id,
+            &fund_sk,
+            vec![Output::new_v1(400, &fund_pk, &[0x12; 32])],
+        );
+        let block2 = mine_candidate(
+            block1_hash,
+            [0; 32],
+            block1_lead,
+            &[7; 32],
+            999_100,
+            [0; 32],
+            vec![],
+            vec![fee_tx],
+        );
+        let block1_view = ReplayView::from_ledger(&ledger, &profile, &block1_hash).unwrap();
+        let block2_meta = verify_candidate_block(&block2, &profile, &block1_view, false)
+            .unwrap()
+            .metadata;
+        assert_eq!(block2_meta.height, 2);
+        assert_eq!(block2_meta.outside_pool, 900);
+        assert_eq!(block2_meta.historical_available_supply, 1_000);
+        assert_eq!(block2_meta.net_replenishment, 100);
+        let block2_hash = block2_meta.hash;
+        let block2_lead = block2_meta.lead_output;
+        ledger.insert_block(block2, block2_meta);
+
+        let script_output_id = OutputId::new(block1.transactions[0].hash(), 1);
+        let script_outputs = vec![Output::new_v1(400, &fund_pk, &[0x13; 32])];
+        let digest = sighash(&[script_output_id], &script_outputs);
+        let spend_script = Transaction::new(
+            vec![
+                crate::transaction::Input::builder()
+                    .with_output_id(script_output_id)
+                    .with_public_key([1; 32])
+                    .sign(&[1; 32], digest)
+                    .build()
+                    .unwrap(),
+            ],
+            script_outputs,
+        );
+        let candidate = mine_candidate(
+            block2_hash,
+            [0; 32],
+            block2_lead,
+            &[7; 32],
+            999_100,
+            [0; 32],
+            vec![Output::new_v1(100, &fund_pk, &[0x14; 32])],
+            vec![spend_script],
+        );
+        let block2_view = ReplayView::from_ledger(&ledger, &profile, &block2_hash).unwrap();
+        assert_eq!(block2_view.metadata().outside_pool, 900);
+        assert_eq!(block2_view.metadata().historical_available_supply, 1_000);
+        assert_eq!(
+            block2_view.get_block_from_output(&script_output_id),
+            Some(block1_hash)
+        );
+        let candidate_meta = verify_candidate_block(&candidate, &profile, &block2_view, false)
+            .unwrap()
+            .metadata;
+        assert_eq!(candidate_meta.height, 3);
+    }
 }

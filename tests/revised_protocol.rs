@@ -610,6 +610,28 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     assert_eq!(after_b1.0.outside_pool, "10000");
     assert_eq!(after_b1.0.historical_available_supply, "10000");
 
+    // Wrong parent LUTXO: a fully signed and mined candidate on Block 1 that
+    // spends the spent Genesis LUTXO is rejected without state change.
+    let wrong_parent = raw_signed_block(
+        block1.header().hash(),
+        mask4,
+        genesis_lead,
+        &miner_sk,
+        vec![
+            Output::new_v0(990_000, &mask4, &[0; 32]),
+            Output::new_v1(10_000, &miner_pk, &[0x23; 32]),
+        ],
+        Vec::new(),
+    );
+    let err = node
+        .client
+        .submit_block(wrong_parent)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid LUTXO placement"), "{err}");
+    assert_same_state(&after_b1, &snapshot(&node.client).await);
+
     // Historical LUTXO spend is rejected by standalone admission.
     let historical = signed_tx(
         &[9; 32],

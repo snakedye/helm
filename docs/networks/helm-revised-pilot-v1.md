@@ -283,3 +283,50 @@ HELM_MINING_LAZY=false
   value is not used as a Mask.
 - `HELM_MINING_LAZY`: defaults to `true`; set `false` for local mining when the
   Mempool is empty.
+
+The node miner makes no conditional payments; its successor Mask is inherited
+and its payout is the conservation remainder to the node key. Sponsorship and
+custom payout/Mask policies use `helm_core::miner::MiningTemplateRequest` and
+`prepare_mining_template`/`find_template_nonce`/`finalize_template_block`.
+Executable fixture helpers and script vectors live in
+`helm-experiment/src/sponsorship.rs` (`exact_offer`, `pool_offer`).
+
+### Sponsorship offers and template requests
+
+An offer is a funded Version 2 Script Output. Fund it by creating an ordinary
+output whose Output Data is the Script and whose Output Commitment is the
+requested value; then include that Output ID in
+`MiningTemplateRequest.ordinary_inputs` when preparing a template. The Script
+constraints run during template preparation and are revalidated at
+finalization and Block admission. Omit `ordinary_inputs` for a no-offer Block.
+
+Exact-Mask offer:
+
+- Output Data (32 bytes): `0028006280002422628081` followed by 21 `00` bytes
+  (`OP_FALSE OP_OUT_VERSION OP_FALSE OP_EQUAL OP_VERIFY OP_FALSE OP_OUT_DATA
+  OP_SELF_COMM OP_EQUAL OP_VERIFY OP_RETURN`, padded with `OP_FALSE`).
+- Output Commitment: the exact 32-byte requested successor Mask, for example
+  `0f00000000000000000000000000000000000000000000000000000000000000`.
+- Set `next_mask` to the requested Mask. A different Mask of equal Difficulty
+  fails the Script; consensus Mask bounds still apply.
+
+Pool-balance offer:
+
+- Output Data (32 bytes):
+  `0028006280002322766280810000000000000000000000000000000000000000`
+  (`OP_FALSE OP_OUT_VERSION OP_FALSE OP_EQUAL OP_VERIFY OP_FALSE OP_OUT_AMT
+  OP_SELF_COMM OP_READ_U64 OP_EQUAL OP_VERIFY OP_RETURN`, padded with
+  `OP_FALSE`).
+- Output Commitment: `requested_pool_amount: u64 big-endian || 24 zero bytes`.
+  For 950,000 units this is
+  `00000000000e7ef0000000000000000000000000000000000000000000000000`.
+- Set `next_pool_amount` to the committed amount. The Script constrains Output
+  0's amount (and Version 0) but allows any valid successor Mask.
+
+Compatible exact-Mask and pool-balance inputs can be included together; a
+conflicting offer fails template validation and is omitted; an offer not
+included in a Block remains unspent in the canonical UTXO set (subject to any
+other Transaction spending it). The `sponsorship` experiment scenario and its
+published commands in `docs/experiments/README.md` exercise baseline, exact,
+equal-Difficulty alternative, pool-balance, coordinated, bounds-invalid, and
+unclaimed plans.
