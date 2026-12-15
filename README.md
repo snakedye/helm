@@ -139,7 +139,8 @@ cargo run -p helm-cli -- http://127.0.0.1:3000 supply
 cargo run -p helm-cli -- http://127.0.0.1:3000 settlement <tx_hash>
 cargo run -p helm-cli -- http://127.0.0.1:3000 block latest
 ```
-- Run repeatable multi-node experiments with `helm-experiment`; see
+- Run repeatable multi-node experiments with the `helm-experiment` Docker image
+  or a native build. See
   [docs/experiments/README.md](./docs/experiments/README.md).
 
 ## Resources

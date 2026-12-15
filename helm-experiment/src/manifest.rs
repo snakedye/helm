@@ -76,6 +76,8 @@ pub struct Manifest {
     pub git_revision: String,
     pub node_binary: String,
     pub node_binary_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_image: Option<String>,
     pub profile_selection: String,
     pub profile: serde_json::Value,
     pub network_id: String,

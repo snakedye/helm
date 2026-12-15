@@ -1,6 +1,8 @@
 //! Process lifecycle, HTTP controller, smoke workload, and run execution.
 
-use crate::{HarnessError, RunConfig, ScenarioArg, dispute, manifest, pacing, sponsorship};
+use crate::{
+    BUNDLED_NODE_BIN, HarnessError, RunConfig, ScenarioArg, dispute, manifest, pacing, sponsorship,
+};
 use helm_core::{
     Block, Hash, Input, MAX_BLOCK_SIZE, NetworkProfile, Output, OutputId, SecretKey, Transaction,
     VirtualSize, keypair,
@@ -65,6 +67,9 @@ fn now_rfc3339() -> String {
 }
 
 fn git_revision() -> String {
+    if let Some(revision) = option_env!("HELM_EXPERIMENT_BUILD_REVISION") {
+        return revision.into();
+    }
     let head = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -3298,6 +3303,10 @@ fn run_one(
     );
     let network_namespace = format!("helm-exp-{run_id}");
     let revision = git_revision();
+    let node_revision = match BUNDLED_NODE_BIN {
+        Some(bundled_node) if bundled_node != config.node_bin => "unknown".into(),
+        _ => revision.clone(),
+    };
     let started_at = now_rfc3339();
 
     let profile_env = if config.profile_selection == "helm-revised-pilot-v1" {
@@ -3323,9 +3332,12 @@ fn run_one(
         scenario: config.scenario.as_str().into(),
         started_at,
         finished_at: None,
-        git_revision: revision.clone(),
+        git_revision: revision,
         node_binary: config.node_bin.clone(),
-        node_binary_revision: revision,
+        node_binary_revision: node_revision,
+        container_image: std::env::var("HELM_EXPERIMENT_IMAGE")
+            .ok()
+            .filter(|image| !image.trim().is_empty()),
         profile_selection: config.profile_selection.clone(),
         profile: config.profile_json.clone(),
         network_id: hex_encode(&config.profile.network_id),

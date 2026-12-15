@@ -13,6 +13,8 @@ pub mod manifest;
 pub mod pacing;
 pub mod sponsorship;
 
+const BUNDLED_NODE_BIN: Option<&str> = option_env!("HELM_EXPERIMENT_NODE_BIN");
+
 /// Harness error with a human-readable context message.
 #[derive(Debug)]
 pub struct HarnessError(String);
@@ -87,8 +89,8 @@ struct RunArgs {
     #[arg(long, default_value = "helm-revised-pilot-v1")]
     profile: String,
 
-    /// Path to the helm node binary.
-    #[arg(long)]
+    /// Path to the helm node binary (defaults to the bundled binary in Docker).
+    #[arg(long, required = BUNDLED_NODE_BIN.is_none(), default_value = BUNDLED_NODE_BIN)]
     node_bin: String,
 
     /// Number of local nodes (2..=8).
@@ -435,6 +437,28 @@ mod tests {
             "--out".into(),
             "/tmp/helm-experiment-config-test".into(),
         ]
+    }
+
+    #[test]
+    fn node_binary_is_required_unless_bundled() {
+        let mut args = base_args();
+        let index = args.iter().position(|arg| arg == "--node-bin").unwrap();
+        args.drain(index..index + 2);
+
+        match BUNDLED_NODE_BIN {
+            Some(path) => {
+                let Command::Run(run) = Cli::try_parse_from(args).unwrap().command;
+                assert_eq!(run.node_bin, path);
+            }
+            None => {
+                let error = Cli::try_parse_from(args).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::MissingRequiredArgument
+                );
+                assert!(error.to_string().contains("--node-bin <NODE_BIN>"));
+            }
+        }
     }
 
     #[test]

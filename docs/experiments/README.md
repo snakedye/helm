@@ -5,7 +5,44 @@ profiles, submits real signed Blocks through node admission, and retains raw
 manifests, JSONL observations comprising timestamps, candidate/canonical Blocks,
 Tip changes, errors and summaries for comparison.
 
-## Build
+## Run with Docker
+
+Build the experiment image from the repository root. The `experiment` target
+packages `helm-experiment` and `helm` from the same source tree.
+
+```bash
+revision=$(git rev-parse HEAD)
+if [ -n "$(git status --porcelain)" ]; then
+  revision="$revision-dirty"
+fi
+docker build --target experiment --build-arg "HELM_BUILD_REVISION=$revision" \
+  --tag helm-experiment:local .
+```
+
+Run the smoke scenario. Each invocation runs the harness and all its nodes in
+one container over loopback. The mounted directory keeps the artifacts on the
+host and `--user` lets your account own the resulting files.
+
+```bash
+mkdir -p target/experiments
+image=$(docker image inspect --format '{{.Id}}' helm-experiment:local)
+docker run --rm --init --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/target/experiments,dst=/runs" \
+  --env "HELM_EXPERIMENT_IMAGE=$image" \
+  "$image" run --scenario smoke --duration-secs 2 --seed 7 --out /runs/smoke
+```
+
+Read `target/experiments/smoke/comparison.md` for the three default repetitions.
+Choose a fresh `--out` for each invocation. The same command accepts any scenario
+and its flags below. For a custom Network Profile, add
+`--mount "type=bind,src=$PWD/profile.json,dst=/profile.json,readonly"` before the
+image argument and pass `--profile file:/profile.json` to the harness.
+
+For a published image, use its `repository@sha256:...` reference as `image` to
+pin the image and record that reference in each manifest. Wall-clock latency
+still depends on the host and runtime. Use the same setup when comparing timings.
+
+## Run natively
 
 ```bash
 cargo build --workspace
@@ -13,8 +50,6 @@ cargo build --workspace
 
 The harness binary is `./target/debug/helm-experiment`; `--node-bin` points to
 the `helm` binary built from the same revision.
-
-## Command
 
 ```bash
 ./target/debug/helm-experiment run \
@@ -26,10 +61,10 @@ the `helm` binary built from the same revision.
   --seed 7 \
   --repetitions 3 \
   --attempts-per-sec 4096 \
-  --out docs/experiments/smoke-pilot-2026-12-15
+  --out target/experiments/native-smoke
 ```
 
-Options:
+## Scenario options
 
 - `--scenario smoke|miner-monetary|fork-recovery|dispute-window|sponsorship`.
   `smoke` and `miner-monetary` are implemented; `miner-monetary` uses the
@@ -49,7 +84,8 @@ Options:
   revised experimental profile; the resolved canonical profile JSON and derived
   `network_id`/`genesis_hash` are recorded in every manifest. `legacy` and
   unknown profiles are rejected.
-- `--node-bin <path>` is the `helm` node binary.
+- `--node-bin <path>` is the `helm` node binary. The Docker image defaults to
+  its bundled binary.
 - `--nodes 2..8` (default `2`), `--duration-secs <u64>` (default `60`),
   `--seed <u64>` (default `1`), `--repetitions <u64>` (default `3`), and
   `--attempts-per-sec <u64>` (default `4096`).
@@ -165,6 +201,10 @@ Required fields: `run_id`, `scenario`, `started_at`, `finished_at`,
   `fee_threshold`, `strategy_version`.
 - Workload: `kind`, `duration_secs`, `attempts_per_sec`, `tx_count`,
   `block_target`, `drop_at_ms`, `details`.
+- The Docker image uses its embedded `HELM_BUILD_REVISION` build argument for
+  `git_revision` and `node_binary_revision` with the bundled node. Optional
+  `container_image` records the image identifier supplied through
+  `HELM_EXPERIMENT_IMAGE`.
 
 ### Observation schema (`observations.jsonl`)
 
