@@ -1150,10 +1150,6 @@ fn run_one(
                 .env("HELM_BLOCK_CHUNK_SIZE", "")
                 // Mask any ancestor `.env` mining/bootstrap/discovery settings.
                 .env("HELM_MINING_DIFFICULTY", "")
-                .env("HELM_MINING_NEXT_MASK", "")
-                .env("HELM_MINING_POOL_DRAW", "")
-                .env("HELM_MINING_SPONSOR_OUTPUTS", "")
-                .env("HELM_MINING_PAYOUTS", "")
                 .env("HELM_MINING_LAZY", "true")
                 .env("HELM_TEST_SLOW_HANDLER_MS", "")
                 .env("RUST_LOG", "info")

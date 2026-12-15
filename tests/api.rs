@@ -35,11 +35,6 @@ struct Node {
 
 impl Node {
     fn start(difficulty: &str, extra_env: &[(&str, &str)]) -> Self {
-        let next_mask = if difficulty == "64" {
-            "ff".repeat(32)
-        } else {
-            "3f00000000000000000000000000000000000000000000000000000000000000".to_string()
-        };
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -56,11 +51,13 @@ impl Node {
             )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
-            .env("HELM_MINING_NEXT_MASK", next_mask)
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
             .env("HELM_MIN_RELAY_FEE_RATE", "0")
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
+        if difficulty != "64" {
+            command.env("HELM_MINING_DIFFICULTY", difficulty);
+        }
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -352,9 +349,10 @@ fn api_plan_and_broadcast_flow() {
         .get(&format!("/addresses/{}", hex::encode(miner_address)))
         .json()
         .expect("address summary");
+    let expected_balance = NetworkProfile::pilot().reward(4) * 2;
     assert!(
-        summary.balance >= 40_000,
-        "miner should be funded, has {}",
+        summary.balance >= expected_balance,
+        "miner should be funded, has {} (expected at least {expected_balance})",
         summary.balance
     );
 

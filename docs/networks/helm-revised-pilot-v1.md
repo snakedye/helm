@@ -270,29 +270,16 @@ is not a legacy proof rule.
 
 ## Mining configuration
 
-No-offer mining (the default) uses:
+The node miner performs ordinary mining only: it inherits the successor Mask
+from the parent LUTXO, draws the full permitted Reward Curve allowance from the
+Mint Pool, and pays the conservation remainder to the node key.
 
 ```bash
-HELM_MINING_NEXT_MASK=0f00000000000000000000000000000000000000000000000000000000000000 \
-HELM_MINING_POOL_DRAW=max \
+HELM_MINING_DIFFICULTY=20 \
 HELM_MINING_LAZY=false
 ```
 
-Optional controls:
-
-- `HELM_MINING_NEXT_MASK`: exact 32-byte hex Mask; omitted inherits the parent
-  Mask.
-- `HELM_MINING_POOL_DRAW`: `max` (default), `none`, `75pct`, `50pct`, or a
-  literal `u64`. `none` draws nothing and returns Fees and ordinary Input value
-  to the Mint Pool.
+- `HELM_MINING_DIFFICULTY`: enables the revised node mining loop when set; the
+  value is not used as a Mask.
 - `HELM_MINING_LAZY`: defaults to `true`; set `false` for local mining when the
   Mempool is empty.
-- `HELM_MINING_SPONSOR_OUTPUTS`: comma-separated `txhash:index` offers;
-  omitted mines with no sponsorship offer.
-- `HELM_MINING_PAYOUTS`: JSON list of ordinary Outputs; default pays the
-  remainder to the node key. Omitted default is required for no-offer mining
-  unless an explicit list sums to the conservation remainder.
-
-Sponsorship funding, exact-Mask/pool-balance offers, compatible/conflicting
-offers, and unclaimed offers are documented in
-[`docs/guides/mining-sponsorship.md`](../guides/mining-sponsorship.md).
