@@ -705,7 +705,7 @@ impl Comparison {
         for rep in &self.repetitions {
             md.push_str(&format!(
                 "| {} | {} | `{}` | {} | {}/{}/{} | {} | {} |\n",
-                rep.repetition_index,
+                rep.repetition_index + 1,
                 rep.seed,
                 rep.status.as_str(),
                 rep.tip_changes,

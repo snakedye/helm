@@ -96,6 +96,7 @@ impl FileStore {
         }
         file.write_all(buf)?;
         file.flush()?;
+        file.sync_data()?;
         self.file_end.fetch_add(buf.len() as u64, Ordering::Release);
         buf.clear();
         Ok(())

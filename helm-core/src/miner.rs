@@ -255,7 +255,7 @@ pub fn prepare_mining_template(
     draft_tx
         .outputs
         .push(Output::new_v0(next_pool_amount, &next_mask, &[0; 32]));
-    draft_tx.outputs.extend(payout_outputs.drain(..));
+    draft_tx.outputs.append(&mut payout_outputs);
 
     // Sign the Nonce-zero draft over Sighash All for template validation.
     let draft_digest = sighash_for_tx(&draft_tx);
@@ -271,11 +271,27 @@ pub fn prepare_mining_template(
     for transaction in &extra_transactions {
         verify_transaction_for_mode(transaction, view, profile, TxValidationMode::Ordinary)
             .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
-        let fee = transaction
-            .fee(view)
-            .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
+        let total_input = transaction.inputs.iter().try_fold(0_u128, |total, input| {
+            let output = view.get_output(&input.output_id()).ok_or_else(|| {
+                TemplateError::InvalidTransaction("extra transaction input is missing".into())
+            })?;
+            total
+                .checked_add(output.amount() as u128)
+                .ok_or_else(|| TemplateError::InvalidTransaction("input total overflow".into()))
+        })?;
+        let total_output = transaction
+            .outputs
+            .iter()
+            .try_fold(0_u128, |total, output| {
+                total.checked_add(output.amount() as u128).ok_or_else(|| {
+                    TemplateError::InvalidTransaction("output total overflow".into())
+                })
+            })?;
+        let fee = total_input.checked_sub(total_output).ok_or_else(|| {
+            TemplateError::InvalidTransaction("extra transaction fee underflow".into())
+        })?;
         fees = fees
-            .checked_add(fee as u128)
+            .checked_add(fee)
             .ok_or_else(|| TemplateError::InvalidTransaction("fee total overflow".into()))?;
     }
 

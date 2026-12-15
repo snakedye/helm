@@ -104,6 +104,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_body_bytes: config.api_max_body_bytes,
         timeout_secs: config.api_timeout_secs,
     };
+    let api_addr = SocketAddr::from((api_config.bind, api_config.port));
+    let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
+    info!(address = %api_addr, "Starting HTTP API");
 
     // Create the EuppNode (do not block the current task yet)
     let node = HelmNode::new(config.clone(), ledger, mempool);
@@ -116,27 +119,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = node
         .run(move |rpc_client| {
             // Build the Axum router using the `api` module (routes wired to RpcClient).
-            // Wrap the RpcClient in an Arc and hand it to the router creator.
             let app = api::router(rpc_client.clone(), api_config.clone());
-
-            let addr = SocketAddr::from((api_config.bind, api_config.port));
-            info!(address = %addr, "Starting HTTP API");
 
             let rpc_client_clone = rpc_client.clone();
             let bootstrap_multiaddr = config.bootstrap_multiaddr.clone();
 
             // Spawn the HTTP server as a background task, and run the node in the main task.
             tokio::spawn(async move {
-                if let Some(multiaddr) = bootstrap_multiaddr.as_deref() {
-                    rpc_client_clone.dial(multiaddr).await.unwrap();
+                if let Some(multiaddr) = bootstrap_multiaddr.as_deref()
+                    && let Err(err) = rpc_client_clone.dial(multiaddr).await
+                {
+                    error!(?err, multiaddr, "bootstrap dial failed");
                 }
-                let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-                axum::serve(
-                    listener,
+                if let Err(err) = axum::serve(
+                    api_listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .await
-                .unwrap()
+                {
+                    error!(?err, "HTTP API server error");
+                }
             });
 
             if mining_enabled {

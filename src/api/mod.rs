@@ -312,8 +312,7 @@ fn cors_layer(config: &ApiConfig) -> CorsLayer {
 pub fn router(state: RpcClient, config: ApiConfig) -> Router {
     let limiter = Arc::new(Mutex::new(RateLimiter::new(config.rate_limit_per_min)));
 
-    #[allow(unused_mut)]
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/", get(root_handler))
         .route("/info", get(get_node_info))
         .route("/supply", get(get_supply))
@@ -359,18 +358,19 @@ pub fn router(state: RpcClient, config: ApiConfig) -> Router {
     // Deterministic slow handler for the timeout test. Debug builds only, and
     // only when explicitly enabled.
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var("HELM_TEST_SLOW_HANDLER_MS")
+    let router = match std::env::var("HELM_TEST_SLOW_HANDLER_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
-        router = router.route(
+        Some(ms) => router.route(
             "/__test/slow",
             get(move || async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 "slow"
             }),
-        );
-    }
+        ),
+        None => router,
+    };
 
     router
         .with_state(state)

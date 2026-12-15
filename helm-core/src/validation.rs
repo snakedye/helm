@@ -287,7 +287,10 @@ pub fn verify_candidate_block<L: Indexer>(
             version: header.version,
             hash,
             prev_block_hash: header.prev_block_hash,
-            height: parent.height + 1,
+            height: parent
+                .height
+                .checked_add(1)
+                .ok_or(BlockError::HeightOverflow)?,
             cumulative_work,
             work_credit,
             solved_difficulty,

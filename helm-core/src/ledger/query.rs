@@ -33,6 +33,12 @@ impl Query {
     }
 }
 
+impl Default for Query {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// An entry representing an output on the blockchain, including its unique ID and the output details.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputEntry {

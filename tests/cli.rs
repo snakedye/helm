@@ -286,7 +286,7 @@ fn field<'a>(output: &'a str, key: &str) -> &'a str {
     output
         .lines()
         .filter_map(|line| line.trim_start_matches('│').trim().strip_prefix(&prefix))
-        .last()
+        .next_back()
         .map(|value| value.trim().trim_start_matches("0x"))
         .unwrap_or_else(|| panic!("no `{key}` field in helm-cli output:\n{output}"))
 }

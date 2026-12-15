@@ -344,14 +344,14 @@ impl TryInto<u64> for StackValue<'_> {
         match self {
             StackValue::U8(b) => Ok(b as u64),
             StackValue::U32(int) => Ok(int as u64),
-            StackValue::U64(int) => Ok(int as u64),
+            StackValue::U64(int) => Ok(int),
             _ => Err(self),
         }
     }
 }
 
 impl<'a> StackValue<'a> {
-    fn to_owned(&self) -> OwnedStackValue {
+    fn clone_value(&self) -> OwnedStackValue {
         match self {
             StackValue::U8(value) => OwnedStackValue::U8(*value),
             StackValue::U32(value) => OwnedStackValue::U32(*value),
@@ -833,7 +833,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
         }
         Ok(stack
             .pop(top)
-            .map_or_else(OwnedStackValue::default, |(value, _)| value.to_owned()))
+            .map_or_else(OwnedStackValue::default, |(value, _)| value.clone_value()))
     }
 }
 
@@ -848,7 +848,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use op::r#const::*;
-    use std::{borrow::Cow, collections::HashMap, u64};
+    use std::{borrow::Cow, collections::HashMap};
 
     // A mock indexer for testing purposes.
     #[derive(Default, Clone)]
@@ -1291,27 +1291,29 @@ mod tests {
 
     #[test]
     fn test_op_supply_height() {
-        let mut indexer = MockLedger::default();
-        indexer.block_meta = Some(BlockMetadata {
-            version: Version::ZERO,
-            hash: [0; 32],
-            prev_block_hash: [0; 32],
-            height: 50,
-            outside_pool: 100_000,
-            merkle_root: [0; 32],
-            cumulative_work: crate::CumulativeWork::ZERO,
-            work_credit: crate::CumulativeWork::ZERO,
-            solved_difficulty: 0,
-            announced_difficulty: 0,
-            locked_supply: 0,
-            historical_available_supply: 0,
-            net_issuance: 0,
-            net_replenishment: 0,
-            fees: 0,
-            ordinary_mining_inputs: 0,
-            lead_output: OutputId::new([0; 32], 0),
-            cursor: None,
-        });
+        let indexer = MockLedger {
+            block_meta: Some(BlockMetadata {
+                version: Version::ZERO,
+                hash: [0; 32],
+                prev_block_hash: [0; 32],
+                height: 50,
+                outside_pool: 100_000,
+                merkle_root: [0; 32],
+                cumulative_work: crate::CumulativeWork::ZERO,
+                work_credit: crate::CumulativeWork::ZERO,
+                solved_difficulty: 0,
+                announced_difficulty: 0,
+                locked_supply: 0,
+                historical_available_supply: 0,
+                net_issuance: 0,
+                net_replenishment: 0,
+                fees: 0,
+                ordinary_mining_inputs: 0,
+                lead_output: OutputId::new([0; 32], 0),
+                cursor: None,
+            }),
+            ..Default::default()
+        };
         let transaction = default_transaction();
         let vm = create_vm(&indexer, 0, &transaction);
 
@@ -1335,27 +1337,29 @@ mod tests {
 
     #[test]
     fn test_op_self_supply() {
-        let mut indexer = MockLedger::default();
-        indexer.block_meta = Some(BlockMetadata {
-            version: Version::ZERO,
-            hash: [0; 32],
-            prev_block_hash: [0; 32],
-            height: 50,
-            outside_pool: 100_000,
-            merkle_root: [0; 32],
-            cumulative_work: crate::CumulativeWork::ZERO,
-            work_credit: crate::CumulativeWork::ZERO,
-            solved_difficulty: 0,
-            announced_difficulty: 0,
-            locked_supply: 0,
-            historical_available_supply: 0,
-            net_issuance: 0,
-            net_replenishment: 0,
-            fees: 0,
-            ordinary_mining_inputs: 0,
-            lead_output: OutputId::new([0; 32], 0),
-            cursor: None,
-        });
+        let mut indexer = MockLedger {
+            block_meta: Some(BlockMetadata {
+                version: Version::ZERO,
+                hash: [0; 32],
+                prev_block_hash: [0; 32],
+                height: 50,
+                outside_pool: 100_000,
+                merkle_root: [0; 32],
+                cumulative_work: crate::CumulativeWork::ZERO,
+                work_credit: crate::CumulativeWork::ZERO,
+                solved_difficulty: 0,
+                announced_difficulty: 0,
+                locked_supply: 0,
+                historical_available_supply: 0,
+                net_issuance: 0,
+                net_replenishment: 0,
+                fees: 0,
+                ordinary_mining_inputs: 0,
+                lead_output: OutputId::new([0; 32], 0),
+                cursor: None,
+            }),
+            ..Default::default()
+        };
 
         let output_id = OutputId::new(TransactionHash::default(), 0);
         let input = Input::builder()
@@ -1420,9 +1424,11 @@ mod tests {
             lead_output: OutputId::new([0; 32], 0),
             cursor: None,
         };
-        let mut indexer = MockLedger::default();
-        indexer.block_meta = Some(current);
-        indexer.creator_meta = Some(creator);
+        let indexer = MockLedger {
+            block_meta: Some(current),
+            creator_meta: Some(creator),
+            ..Default::default()
+        };
         let transaction = default_transaction();
 
         let vm = create_vm(&indexer, 0, &transaction);
@@ -1494,7 +1500,7 @@ mod tests {
         let indexer = MockLedger::default();
         let vm = create_vm(&indexer, 0, &transaction);
         let code = check_sig_script();
-        assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(0)));
+        assert_eq!(vm.run(code), Ok(OwnedStackValue::U8(0)));
     }
 
     #[test]
@@ -1522,7 +1528,7 @@ mod tests {
         let indexer = MockLedger::default();
         let vm = create_vm(&indexer, 0, &transaction);
         let code = check_sig_script();
-        assert_eq!(vm.run(&code).unwrap_err().code, OP_ERR);
+        assert_eq!(vm.run(code).unwrap_err().code, OP_ERR);
     }
 
     #[test]
@@ -1530,7 +1536,7 @@ mod tests {
         let tx_hash = TransactionHash::default();
         let output_id = OutputId::new(tx_hash, 0);
         let data = [5u8; 32];
-        let commitment = blake2::Blake2s256::digest(data).try_into().unwrap();
+        let commitment = blake2::Blake2s256::digest(data).into();
         let output = Output {
             version: Version::ONE,
             amount: 100,
@@ -1743,7 +1749,7 @@ mod tests {
         let vm = create_vm(&indexer, 0, &transaction);
         let script = p2pkh();
 
-        assert_eq!(vm.run(&script).unwrap_err().code, OP_ERR);
+        assert_eq!(vm.run(script).unwrap_err().code, OP_ERR);
     }
 
     #[test]

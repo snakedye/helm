@@ -8,7 +8,7 @@
 /// Opcode constants are collected in this submodule so they are grouped and
 /// can be managed independently of the `Op` type.
 pub mod r#const {
-    //! Raw opcode byte values.
+    // Raw opcode byte values.
 
     // Stack Manipulation
     pub const OP_FALSE: u8 = 0x00; // Pushes the byte 0 (decoded as `OP_PUSH_BYTE 0`).

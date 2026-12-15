@@ -9,14 +9,11 @@ roots and proofs.
 
 use std::error::Error;
 
-use crate::{
-    Version,
-    transaction::{OutputId, TransactionError},
-};
+use crate::{Version, transaction::TransactionError};
 
 use super::{
     Hash, VirtualSize, deserialize_arr, serialize_to_hex,
-    transaction::{Output, Transaction, TransactionHash},
+    transaction::{Transaction, TransactionHash},
 };
 use blake2::{Blake2s256, Digest};
 use const_hex as hex;
@@ -72,8 +69,6 @@ pub enum BlockError {
     ChallengeError,
     /// The Block Version is not supported by this validator.
     UnsupportedBlockVersion(u8),
-    /// The supply in the block is outside the allowed range.
-    SupplyError { min_expected: u64, actual: u64 },
     /// An error occurred in one of the block's transactions.
     TransactionError(super::transaction::TransactionError),
     /// An error occurred while indexing the block.
@@ -98,6 +93,8 @@ pub enum BlockError {
     MaskIncreaseTooLarge,
     /// Cumulative Work or a work credit cannot be represented.
     WorkOverflow,
+    /// Block height would exceed the representable range.
+    HeightOverflow,
 }
 
 impl PartialEq for BlockError {
@@ -144,14 +141,6 @@ impl std::fmt::Display for BlockError {
             BlockError::UnsupportedBlockVersion(version) => {
                 write!(f, "Unsupported block version: {version}")
             }
-            BlockError::SupplyError {
-                min_expected,
-                actual,
-            } => write!(
-                f,
-                "The block supply ({}) is lower than expected ({})",
-                actual, min_expected
-            ),
             BlockError::TransactionError(err) => err.fmt(f),
             BlockError::Other(err) => err.fmt(f),
             BlockError::GenesisMismatch => write!(f, "Genesis block does not match pinned profile"),
@@ -166,6 +155,7 @@ impl std::fmt::Display for BlockError {
                 write!(f, "Successor Mask increases Difficulty too much")
             }
             BlockError::WorkOverflow => write!(f, "Cumulative Work overflow"),
+            BlockError::HeightOverflow => write!(f, "Block height overflow"),
         }
     }
 }
@@ -182,9 +172,9 @@ impl BlockHeader {
     pub fn hash(&self) -> Hash {
         let mut hasher = Blake2s256::new();
 
-        hasher.update(&[self.version.inner()]);
-        hasher.update(&self.prev_block_hash);
-        hasher.update(&self.merkle_root);
+        hasher.update([self.version.inner()]);
+        hasher.update(self.prev_block_hash);
+        hasher.update(self.merkle_root);
 
         hasher.finalize().into()
     }
@@ -221,19 +211,6 @@ impl Block {
         } else {
             Ok(())
         }
-    }
-
-    /// Returns the lead (mint) Output if present.
-    pub fn lead_output(&self) -> Option<&Output> {
-        self.transactions.first().and_then(|tx| tx.outputs.first())
-    }
-
-    /// Returns the previous lead (mint) Output if present.
-    pub fn prev_lead_output(&self) -> Option<&OutputId> {
-        self.transactions
-            .first()
-            .and_then(|tx| tx.inputs.first())
-            .map(|input| &input.output_id)
     }
 
     fn transaction_hashes(&self) -> Vec<TransactionHash> {
@@ -319,8 +296,8 @@ pub(crate) fn merkle_root(
             let (a, b) = hashes.split_at(hashes.len().div_euclid(2));
             let ((found_a, merkle_root_a), (found_b, merkle_root_b)) =
                 (merkle_root(a, proof), merkle_root(b, proof));
-            hasher.update(&merkle_root_a);
-            hasher.update(&merkle_root_b);
+            hasher.update(merkle_root_a);
+            hasher.update(merkle_root_b);
             if found_a {
                 proof.push(Leaf::new_with_dir(merkle_root_b, Direction::Right));
             } else if found_b {
@@ -360,7 +337,7 @@ fn verify_proof(root: &Hash, proof: &[Leaf]) -> Option<()> {
 mod tests {
     use super::*;
     use crate::Version;
-    use crate::transaction::{Input, Output};
+    use crate::transaction::{Input, Output, OutputId};
 
     fn lead_tx(nonce: &Hash) -> Transaction {
         let input = Input::builder()
@@ -442,8 +419,8 @@ mod tests {
         let positive = (0..=ZERO_OUTPUT_VSIZE)
             .find(|&positive| {
                 transaction_bytes >= positive * POSITIVE_OUTPUT_VSIZE
-                    && (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE) % ZERO_OUTPUT_VSIZE
-                        == 0
+                    && (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE)
+                        .is_multiple_of(ZERO_OUTPUT_VSIZE)
             })
             .expect("target virtual size is representable");
         let total_outputs =

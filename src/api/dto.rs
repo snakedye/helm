@@ -41,8 +41,3 @@ pub struct ApiErrorBody {
     pub details: Option<serde_json::Value>,
     pub request_id: String,
 }
-
-/// Marker inserted by handlers whose error status intentionally carries a
-/// structured success body (for example `GET /info` when quarantined).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StructuredBody;

@@ -57,19 +57,14 @@ pub enum TxStatus {
 }
 
 /// Input selection order used when planning a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionStrategy {
+    #[default]
     LargestFirst,
     SmallestFirst,
     All,
-}
-
-impl Default for SelectionStrategy {
-    fn default() -> Self {
-        Self::LargestFirst
-    }
 }
 
 /// Status of a transaction, including the block that contains it when known.
@@ -649,20 +644,6 @@ impl GossipMessage {
 /// Requests sent directly to a peer for synchronization purposes.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SyncRequest {
-    /// Request a chunk of blocks in a given range.
-    GetBlocks {
-        network_id: Hash,
-        from: Option<Hash>,
-        to: Option<Hash>,
-    },
-
-    /// Request the header of blocks in a given range.
-    GetBlockHeaders {
-        network_id: Hash,
-        from: Option<Hash>,
-        to: Option<Hash>,
-    },
-
     /// Fetch a single full Block by hash (used for missing-parent recovery).
     GetBlockByHash { network_id: Hash, hash: Hash },
 }
@@ -671,9 +652,7 @@ impl SyncRequest {
     /// Profile tag carried by every request.
     pub fn network_id(&self) -> Hash {
         match self {
-            Self::GetBlocks { network_id, .. }
-            | Self::GetBlockHeaders { network_id, .. }
-            | Self::GetBlockByHash { network_id, .. } => *network_id,
+            Self::GetBlockByHash { network_id, .. } => *network_id,
         }
     }
 }
@@ -681,18 +660,6 @@ impl SyncRequest {
 /// Responses sent directly back to a peer for a [`SyncRequest`].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SyncResponse {
-    /// A chunk of blocks in response to `GetBlocks`.
-    Blocks {
-        network_id: Hash,
-        blocks: Vec<Block>,
-    },
-
-    /// A chunk of block headers in response to `GetBlockHeaders`.
-    BlockHeaders {
-        network_id: Hash,
-        headers: Vec<BlockHeader>,
-    },
-
     /// A single Block body (or `None` if unavailable).
     Block {
         network_id: Hash,
@@ -704,9 +671,7 @@ impl SyncResponse {
     /// Profile tag carried by every response.
     pub fn network_id(&self) -> Hash {
         match self {
-            Self::Blocks { network_id, .. }
-            | Self::BlockHeaders { network_id, .. }
-            | Self::Block { network_id, .. } => *network_id,
+            Self::Block { network_id, .. } => *network_id,
         }
     }
 }
@@ -870,7 +835,7 @@ pub enum RpcError {
     /// A shared lock (e.g. ledger or mempool) could not be acquired.
     LockError,
     /// Unexpected response from the RPC server.
-    UnexpectedResponse(RpcResponse),
+    UnexpectedResponse(Box<RpcResponse>),
     /// The request was malformed.
     BadRequest(String),
     /// A hex path parameter was malformed.
@@ -1176,13 +1141,9 @@ mod tests {
         assert_eq!(request.network_id(), [4; 32]);
         let encoded = postcard::to_allocvec(&request).unwrap();
         let decoded: SyncRequest = postcard::from_bytes(&encoded).unwrap();
-        match decoded {
-            SyncRequest::GetBlockByHash { network_id, hash } => {
-                assert_eq!(network_id, [4; 32]);
-                assert_eq!(hash, [5; 32]);
-            }
-            other => panic!("unexpected request: {other:?}"),
-        }
+        let SyncRequest::GetBlockByHash { network_id, hash } = decoded;
+        assert_eq!(network_id, [4; 32]);
+        assert_eq!(hash, [5; 32]);
 
         let response = SyncResponse::Block {
             network_id: [4; 32],
@@ -1191,13 +1152,9 @@ mod tests {
         assert_eq!(response.network_id(), [4; 32]);
         let encoded = postcard::to_allocvec(&response).unwrap();
         let decoded: SyncResponse = postcard::from_bytes(&encoded).unwrap();
-        match decoded {
-            SyncResponse::Block { network_id, block } => {
-                assert_eq!(network_id, [4; 32]);
-                assert!(block.is_none());
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
+        let SyncResponse::Block { network_id, block } = decoded;
+        assert_eq!(network_id, [4; 32]);
+        assert!(block.is_none());
     }
 
     #[test]

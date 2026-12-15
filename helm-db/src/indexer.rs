@@ -2,7 +2,6 @@ use std::{
     borrow::{Borrow, Cow},
     collections::{HashMap, HashSet},
     path::Path,
-    usize,
 };
 
 use helm_core::{
@@ -377,8 +376,7 @@ impl RedbIndexer {
                     table
                         .get(CANONICAL_TIP_KEY)
                         .map_err(|err| StorageError::Database(err.to_string()))?
-                        .map(|tip| tip.value().try_into().ok())
-                        .flatten(),
+                        .and_then(|tip| tip.value().try_into().ok()),
                 ))
             }
             Some(_) => Err(StorageError::ProfileMismatch(format!(
@@ -678,9 +676,7 @@ where
 
     fn map_branch_error(err: BranchViewError) -> BlockError {
         match err {
-            BranchViewError::MissingGenesis | BranchViewError::MissingHistory => {
-                BlockError::MissingParentHistory
-            }
+            BranchViewError::MissingHistory => BlockError::MissingParentHistory,
             BranchViewError::GenesisMismatch => BlockError::GenesisMismatch,
             BranchViewError::InvalidBlock(err) => err,
         }
@@ -1147,7 +1143,7 @@ where
             ledger::Query::Addresses(addresses) => addresses
                 .iter()
                 .filter_map(|address| address_table.get(address).ok())
-                .flat_map(|values| values)
+                .flatten()
                 .filter_map(|value| value.ok())
                 .map(|output_id| output_id.value())
                 .filter_map(|output_id| {
@@ -1159,7 +1155,7 @@ where
                 })
                 .collect(),
             ledger::Query::TransactionID(tx_hash) => utxo_table
-                .range(OutputId::new(*tx_hash, 0)..OutputId::new(*tx_hash, 255))
+                .range(OutputId::new(*tx_hash, 0)..=OutputId::new(*tx_hash, 255))
                 .map(|iter| {
                     iter.filter_map(|output| output.ok())
                         .map(|(output_id, output)| (output_id.value(), output.value()).into())
@@ -1218,7 +1214,7 @@ where
             .get(tx_hash)
             .ok()
             .into_iter()
-            .flat_map(|values| values)
+            .flatten()
             .filter_map(|value| value.ok().map(|guard| guard.value()))
             .collect();
         hashes.sort();
@@ -1244,10 +1240,10 @@ where
 {
     fn get_block(&'_ self, hash: &Hash) -> Option<Cow<'_, Block>> {
         let mut iter = self.metadata_from(hash);
-        if let Some(metadata) = iter.next() {
-            if let (Some(cursor), Some(fs)) = (metadata.cursor, self.fs.try_as_ref()) {
-                return fs.get(cursor.pos as u64, cursor.len).ok().map(Cow::Owned);
-            }
+        if let Some(metadata) = iter.next()
+            && let (Some(cursor), Some(fs)) = (metadata.cursor, self.fs.try_as_ref())
+        {
+            return fs.get(cursor.pos as u64, cursor.len).ok().map(Cow::Owned);
         }
         self.blocks.get(hash).map(Cow::Borrowed)
     }

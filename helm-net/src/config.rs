@@ -13,9 +13,6 @@ use const_hex as hex;
 use helm_core::{NetworkProfile, PublicKey};
 use libp2p::identity::ed25519::{Keypair, SecretKey};
 
-/// Default number of blocks to fetch in a single synchronization chunk when not provided.
-const DEFAULT_BLOCK_CHUNK_SIZE: usize = 16;
-
 /// Error type for config parsing issues.
 #[derive(Debug)]
 pub struct ConfigError {
@@ -128,9 +125,6 @@ pub struct Config {
     /// Environment variable: `HELM_MINING_LAZY`
     pub lazy: bool,
 
-    /// The number of blocks to fetch in a single synchronization chunk.
-    pub block_chunk_size: usize,
-
     /// Optional path to the indexing database (used by `helm-db`).
     ///
     /// Environment variable: `HELM_INDEX_DB_PATH`
@@ -212,7 +206,6 @@ impl Default for Config {
             secret_key: Default::default(),
             difficulty: None,
             lazy: true,
-            block_chunk_size: DEFAULT_BLOCK_CHUNK_SIZE,
             index_db_path: None,
             block_file_path: None,
             network_name: String::new(),
@@ -239,7 +232,6 @@ impl fmt::Debug for Config {
             .field("secret_key", &"<redacted>")
             .field("difficulty", &self.difficulty)
             .field("lazy", &self.lazy)
-            .field("block_chunk_size", &self.block_chunk_size)
             .field("index_db_path", &self.index_db_path)
             .field("block_file_path", &self.block_file_path)
             .field("network_name", &self.network_name)
@@ -276,7 +268,6 @@ impl Config {
     /// - `HELM_SECRET_KEY` - required hex-encoded 32-byte ed25519 secret key
     /// - `HELM_MINING_DIFFICULTY` - optional switch that enables the revised mining loop; successor Mask is inherited from the parent Mask
     /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
-    /// - `HELM_BLOCK_CHUNK_SIZE` - optional usize, defaults to 16
     /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
     /// - `HELM_BLOCK_FILE` - required path to the full block store
     /// - `HELM_NETWORK_NAME` - required network name / gossipsub topic
@@ -322,15 +313,6 @@ impl Config {
             })
             .transpose()?
             .unwrap_or(true);
-
-        let block_chunk_size = env_var("HELM_BLOCK_CHUNK_SIZE")
-            .map(|s| {
-                s.parse::<usize>().map_err(|e| {
-                    ConfigError::new("HELM_BLOCK_CHUNK_SIZE", format!("invalid usize: {e}"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(DEFAULT_BLOCK_CHUNK_SIZE);
 
         let index_db_path = env_var("HELM_INDEX_DB_PATH");
         let block_file_path = Some(require_block_file_path(env_var("HELM_BLOCK_FILE"))?);
@@ -423,7 +405,6 @@ impl Config {
             secret_key,
             difficulty: mining_difficulty,
             lazy,
-            block_chunk_size,
             index_db_path,
             block_file_path,
             network_name,
@@ -453,10 +434,9 @@ impl Config {
         kp.public().to_bytes()
     }
 
-    /// Convenience: return the effective block chunk size (already present on the struct,
-    /// but this method exists for symmetry/clarity).
-    pub fn block_chunk_size(&self) -> usize {
-        self.block_chunk_size
+    /// Whether mDNS discovery should be active for this configuration.
+    pub fn mdns_active(&self) -> bool {
+        self.mdns_enabled && !self.peer_discovery_explicit
     }
 
     /// Optional path to the indexing database (if configured).

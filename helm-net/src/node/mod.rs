@@ -3,7 +3,7 @@ pub mod mempool;
 
 use const_hex as hex;
 use helm_core::{
-    ledger::{BlockMetadata, Indexer, IndexerExt, Ledger, LedgerExt, OutputEntry, Query},
+    ledger::{BlockMetadata, Indexer, Ledger, OutputEntry, Query},
     *,
 };
 use mempool::*;
@@ -19,7 +19,7 @@ use tracing::{debug, error, info};
 use crate::{config::Config, node::behavior::*, protocol::*};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Represents the synchronization state advertised by a peer.
@@ -94,7 +94,7 @@ impl SyncHandle {
     pub fn is_syncing(&self) -> bool {
         self.0
             .upgrade()
-            .map_or(false, |lock| lock.read().unwrap().is_some())
+            .is_some_and(|lock| lock.read().unwrap().is_some())
     }
 }
 
@@ -118,7 +118,7 @@ impl RpcClient {
     pub async fn get_node_info(&self) -> Result<NodeInfo, RpcError> {
         match self.request(RpcRequest::GetNetworkInfo).await? {
             RpcResponse::NetworkInfo(info) => Ok(info),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -134,7 +134,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::Confirmations(conf) => Ok(conf),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -142,7 +142,7 @@ impl RpcClient {
     pub async fn get_outputs(&self, query: Query) -> Result<Vec<OutputEntry>, RpcError> {
         match self.request(RpcRequest::GetOutputs { query }).await? {
             RpcResponse::Outputs(outputs) => Ok(outputs),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -153,7 +153,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::TransactionAccepted(outcome) => Ok(outcome),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -166,7 +166,7 @@ impl RpcClient {
     pub async fn submit_block(&self, block: Block) -> Result<BlockSubmission, RpcError> {
         match self.request(RpcRequest::BroadcastBlock { block }).await? {
             RpcResponse::BlockSubmitted(outcome) => Ok(outcome),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -179,7 +179,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::Ok => Ok(()),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -187,7 +187,7 @@ impl RpcClient {
     pub async fn get_block_by_hash(&self, hash: Hash) -> Result<BlockSummary, RpcError> {
         match self.request(RpcRequest::GetBlockByHash { hash }).await? {
             RpcResponse::BlockSummary(summary) => Ok(summary),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -195,7 +195,7 @@ impl RpcClient {
     pub async fn get_block_body(&self, hash: Hash) -> Result<Block, RpcError> {
         match self.request(RpcRequest::GetBlockBody { hash }).await? {
             RpcResponse::BlockBody(block) => Ok(block),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -209,7 +209,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::TransactionSettlement(settlement) => Ok(settlement),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -217,7 +217,7 @@ impl RpcClient {
     pub async fn get_supply(&self) -> Result<SupplyInfo, RpcError> {
         match self.request(RpcRequest::GetSupply).await? {
             RpcResponse::Supply(supply) => Ok(supply),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -231,7 +231,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::BlockSummary(summary) => Ok(summary),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -239,7 +239,7 @@ impl RpcClient {
     pub async fn get_mempool(&self) -> Result<Vec<MempoolEntry>, RpcError> {
         match self.request(RpcRequest::GetMempool).await? {
             RpcResponse::Transactions(txs) => Ok(txs),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -250,7 +250,7 @@ impl RpcClient {
     ) -> Result<TransactionDetails, RpcError> {
         match self.request(RpcRequest::GetTransaction { tx_hash }).await? {
             RpcResponse::TransactionDetails(details) => Ok(details),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -264,7 +264,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::TransactionStatus(status) => Ok(status),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -278,7 +278,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::TxOutputs(outputs) => Ok(outputs),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -286,7 +286,7 @@ impl RpcClient {
     pub async fn get_latest_block(&self) -> Result<BlockSummary, RpcError> {
         match self.request(RpcRequest::GetLatestBlock).await? {
             RpcResponse::LatestBlock(summary) => Ok(summary),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -300,7 +300,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::MempoolEntry(entry) => Ok(entry),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -311,7 +311,7 @@ impl RpcClient {
     ) -> Result<ValidationResult, RpcError> {
         match self.request(RpcRequest::ValidateTransaction { tx }).await? {
             RpcResponse::Validation(result) => Ok(result),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -325,7 +325,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::TransactionPlan(plan) => Ok(plan),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -336,7 +336,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::FeeEstimate(estimate) => Ok(estimate),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -344,7 +344,7 @@ impl RpcClient {
     pub async fn get_mempool_stats(&self) -> Result<MempoolStats, RpcError> {
         match self.request(RpcRequest::GetMempoolStats).await? {
             RpcResponse::MempoolStats(stats) => Ok(stats),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -355,7 +355,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::AddressSummary(summary) => Ok(summary),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 
@@ -373,7 +373,7 @@ impl RpcClient {
             .await?
         {
             RpcResponse::Utxos(outputs) => Ok(outputs),
-            resp => Err(RpcError::UnexpectedResponse(resp)),
+            resp => Err(RpcError::UnexpectedResponse(Box::new(resp))),
         }
     }
 }
@@ -457,73 +457,66 @@ where
     let mut orphan: Option<(Hash, u32, Option<u64>)> = None;
     let mut ambiguous = false;
 
-    if let Some(block_hash) = mapped_block {
-        if let Some(block_metadata) = indexer.get_block_metadata(&block_hash) {
-            if let Some(tip) = tip.as_ref() {
-                if block_metadata.height <= tip.height {
-                    let canonical_hash =
-                        canonical_hash_at_height(indexer, tip, block_metadata.height)?;
+    if let Some(block_hash) = mapped_block
+        && let Some(block_metadata) = indexer.get_block_metadata(&block_hash)
+        && let Some(tip) = tip.as_ref()
+    {
+        if block_metadata.height <= tip.height {
+            let canonical_hash = canonical_hash_at_height(indexer, tip, block_metadata.height)?;
 
-                    if canonical_hash == block_hash {
-                        let vsize = ledger
-                            .and_then(|ledger| ledger.get_block(&block_hash))
-                            .and_then(|block| {
-                                find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
+            if canonical_hash == block_hash {
+                let vsize = ledger
+                    .and_then(|ledger| ledger.get_block(&block_hash))
+                    .and_then(|block| {
+                        find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
+                    });
+                return Ok(TransactionStatus {
+                    tx_hash,
+                    status: TxStatus::Confirmed,
+                    confirmations: tip.height.saturating_sub(block_metadata.height) as u64 + 1,
+                    block_hash: Some(block_hash),
+                    height: Some(block_metadata.height),
+                    fee: None,
+                    vsize,
+                });
+            }
+
+            // The last-writer block is not canonical. A full node can
+            // check the canonical block at the same height; a pruned
+            // node cannot, and waits until after the mempool check to
+            // report the ambiguity.
+            match ledger {
+                Some(ledger) => match ledger.get_block(&canonical_hash) {
+                    Some(block) => {
+                        if let Some(tx) = find_transaction(&block, &tx_hash) {
+                            return Ok(TransactionStatus {
+                                tx_hash,
+                                status: TxStatus::Confirmed,
+                                confirmations: tip.height.saturating_sub(block_metadata.height)
+                                    as u64
+                                    + 1,
+                                block_hash: Some(canonical_hash),
+                                height: Some(block_metadata.height),
+                                fee: None,
+                                vsize: Some(tx.vsize() as u64),
                             });
-                        return Ok(TransactionStatus {
-                            tx_hash,
-                            status: TxStatus::Confirmed,
-                            confirmations: tip.height.saturating_sub(block_metadata.height) as u64
-                                + 1,
-                            block_hash: Some(block_hash),
-                            height: Some(block_metadata.height),
-                            fee: None,
-                            vsize,
-                        });
-                    }
+                        }
 
-                    // The last-writer block is not canonical. A full node can
-                    // check the canonical block at the same height; a pruned
-                    // node cannot, and waits until after the mempool check to
-                    // report the ambiguity.
-                    match ledger {
-                        Some(ledger) => match ledger.get_block(&canonical_hash) {
-                            Some(block) => {
-                                if let Some(tx) = find_transaction(&block, &tx_hash) {
-                                    return Ok(TransactionStatus {
-                                        tx_hash,
-                                        status: TxStatus::Confirmed,
-                                        confirmations: tip
-                                            .height
-                                            .saturating_sub(block_metadata.height)
-                                            as u64
-                                            + 1,
-                                        block_hash: Some(canonical_hash),
-                                        height: Some(block_metadata.height),
-                                        fee: None,
-                                        vsize: Some(tx.vsize() as u64),
-                                    });
-                                }
-
-                                let vsize = ledger.get_block(&block_hash).and_then(|block| {
-                                    find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
-                                });
-                                orphan = Some((block_hash, block_metadata.height, vsize));
-                            }
-                            None => ambiguous = true,
-                        },
-                        None => ambiguous = true,
-                    }
-                } else {
-                    // A block above the tip can never be canonical.
-                    let vsize = ledger
-                        .and_then(|ledger| ledger.get_block(&block_hash))
-                        .and_then(|block| {
+                        let vsize = ledger.get_block(&block_hash).and_then(|block| {
                             find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64)
                         });
-                    orphan = Some((block_hash, block_metadata.height, vsize));
-                }
+                        orphan = Some((block_hash, block_metadata.height, vsize));
+                    }
+                    None => ambiguous = true,
+                },
+                None => ambiguous = true,
             }
+        } else {
+            // A block above the tip can never be canonical.
+            let vsize = ledger
+                .and_then(|ledger| ledger.get_block(&block_hash))
+                .and_then(|block| find_transaction(&block, &tx_hash).map(|tx| tx.vsize() as u64));
+            orphan = Some((block_hash, block_metadata.height, vsize));
         }
     }
 
@@ -591,29 +584,29 @@ where
     let mapped = indexer.get_block_from_transaction(&tx_hash);
     let mut orphan: Option<(Hash, u32)> = None;
 
-    if let (Some(tip), Some(block_hash)) = (tip.as_ref(), mapped) {
-        if let Some(metadata) = indexer.get_block_metadata(&block_hash) {
-            if is_canonical(indexer, tip, block_hash, metadata.height)? {
-                let confirmations = tip.height.saturating_sub(metadata.height) as u64 + 1;
-                let suffix = tip
-                    .cumulative_work
-                    .checked_sub(&metadata.cumulative_work)
-                    .map_err(|err| RpcError::BadRequest(err.to_string()))?;
-                let credited_work = suffix
-                    .checked_add(&metadata.work_credit)
-                    .map_err(|err| RpcError::BadRequest(err.to_string()))?
-                    .to_string();
-                return Ok(TransactionSettlement {
-                    tx_hash,
-                    canonical: true,
-                    block_hash: Some(block_hash),
-                    confirmations,
-                    credited_work,
-                    included_height: Some(metadata.height),
-                });
-            }
-            orphan = Some((block_hash, metadata.height));
+    if let (Some(tip), Some(block_hash)) = (tip.as_ref(), mapped)
+        && let Some(metadata) = indexer.get_block_metadata(&block_hash)
+    {
+        if is_canonical(indexer, tip, block_hash, metadata.height)? {
+            let confirmations = tip.height.saturating_sub(metadata.height) as u64 + 1;
+            let suffix = tip
+                .cumulative_work
+                .checked_sub(&metadata.cumulative_work)
+                .map_err(|err| RpcError::BadRequest(err.to_string()))?;
+            let credited_work = suffix
+                .checked_add(&metadata.work_credit)
+                .map_err(|err| RpcError::BadRequest(err.to_string()))?
+                .to_string();
+            return Ok(TransactionSettlement {
+                tx_hash,
+                canonical: true,
+                block_hash: Some(block_hash),
+                confirmations,
+                credited_work,
+                included_height: Some(metadata.height),
+            });
         }
+        orphan = Some((block_hash, metadata.height));
     }
 
     if mempool.get(&tx_hash).is_some() {
@@ -745,20 +738,6 @@ where
             pending: false,
         })
         .collect();
-
-    // `Query::TransactionID` ranges over indices 0..255 and excludes 255.
-    let last = OutputId::new(tx_hash, 255);
-    if let Some(output) = indexer.get_output(&last) {
-        if output.version() != Version::ZERO {
-            entries.push(WalletOutputEntry {
-                id: last,
-                output,
-                spent_in_mempool: mempool.spender(&last).is_some(),
-                pending: false,
-            });
-        }
-    }
-
     entries.sort_by_key(|entry| entry.id);
     entries
 }
@@ -936,15 +915,25 @@ where
             )
         })
         .collect();
-    let recipient_total: u64 = request.recipients.iter().map(|p| p.amount).sum();
+    let recipient_total = request.recipients.iter().try_fold(0u64, |total, payment| {
+        total
+            .checked_add(payment.amount)
+            .ok_or_else(|| RpcError::BadRequest("recipient amount overflow".into()))
+    })?;
     let recipient_vsize: u64 = recipient_outputs
         .iter()
         .map(|output| output.vsize() as u64)
         .sum();
 
-    let available: u64 = candidates.iter().map(|entry| entry.output.amount()).sum();
+    let available = candidates.iter().try_fold(0u64, |total, entry| {
+        total
+            .checked_add(entry.output.amount())
+            .ok_or_else(|| RpcError::BadRequest("available amount overflow".into()))
+    })?;
     let all_no_change_vsize = candidates.len() as u64 * V1_INPUT_VSIZE + recipient_vsize;
-    let required = recipient_total.saturating_add(ceil_rate(fee_rate, all_no_change_vsize));
+    let required = recipient_total
+        .checked_add(ceil_rate(fee_rate, all_no_change_vsize))
+        .ok_or_else(|| RpcError::BadRequest("required amount overflow".into()))?;
 
     let build = |selected: &[WalletOutputEntry], total_input: u64| -> Option<TransactionPlan> {
         let vsize_no_change = selected.len() as u64 * V1_INPUT_VSIZE + recipient_vsize;
@@ -962,10 +951,11 @@ where
             )
         };
 
-        let (outputs, fee, vsize, change) = if total_input
-            >= recipient_total.saturating_add(fee_with_change)
+        let (outputs, fee, vsize, change) = if let Some(threshold) =
+            recipient_total.checked_add(fee_with_change)
+            && total_input >= threshold
         {
-            let change = total_input - recipient_total - fee_with_change;
+            let change = total_input - threshold;
             if request.recipients.len() < PLAN_CAP && change > ceil_rate(fee_rate, V1_OUTPUT_VSIZE)
             {
                 let mut outputs = recipient_outputs.clone();
@@ -979,7 +969,9 @@ where
             } else {
                 no_change()
             }
-        } else if total_input >= recipient_total.saturating_add(fee_no_change) {
+        } else if let Some(threshold) = recipient_total.checked_add(fee_no_change)
+            && total_input >= threshold
+        {
             no_change()
         } else {
             return None;
@@ -1031,7 +1023,9 @@ where
             let mut total_input = 0u64;
             for candidate in &candidates {
                 selected.push(candidate.clone());
-                total_input = total_input.saturating_add(candidate.output.amount());
+                total_input = total_input
+                    .checked_add(candidate.output.amount())
+                    .ok_or_else(|| RpcError::BadRequest("selected input total overflow".into()))?;
                 if selected.len() > PLAN_CAP {
                     return Err(RpcError::TooManyInputs {
                         count: selected.len(),
@@ -1076,26 +1070,33 @@ fn address_summary<I: Indexer>(
     indexer: &I,
     mempool: &impl Mempool,
     address: Hash,
-) -> AddressSummary {
+) -> Result<AddressSummary, RpcError> {
     let entries = address_utxos(indexer, mempool, address, 0);
-    let balance: u64 = entries.iter().map(|entry| entry.output.amount()).sum();
-    let spendable_balance: u64 = entries
+    let balance = entries.iter().try_fold(0u64, |total, entry| {
+        total
+            .checked_add(entry.output.amount())
+            .ok_or_else(|| RpcError::BadRequest("address balance overflow".into()))
+    })?;
+    let spendable_balance = entries
         .iter()
         .filter(|entry| !entry.spent_in_mempool)
-        .map(|entry| entry.output.amount())
-        .sum();
+        .try_fold(0u64, |total, entry| {
+            total
+                .checked_add(entry.output.amount())
+                .ok_or_else(|| RpcError::BadRequest("address balance overflow".into()))
+        })?;
     let pending_spend_count = entries
         .iter()
         .filter(|entry| entry.spent_in_mempool)
         .count();
 
-    AddressSummary {
+    Ok(AddressSummary {
         address,
         balance,
         spendable_balance,
         utxo_count: entries.len(),
         pending_spend_count,
-    }
+    })
 }
 
 /// Outcome of passing a block through the shared acceptance path.
@@ -1138,6 +1139,9 @@ pub struct HelmNode<I, M: Mempool> {
     /// Block hashes already requested from the active sync peer.
     requested_sync_blocks: HashSet<Hash>,
 
+    /// Blocks accepted locally waiting for the configured outbound gossip delay.
+    delayed_block_gossip: Vec<(Instant, Block)>,
+
     /// Advertised Tip hash that started the active sync, used to reconcile
     /// reported work with recomputed accepted work on completion.
     sync_goal_hash: Option<Hash>,
@@ -1155,6 +1159,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             mempool: Arc::new(RwLock::new(mempool)),
             pending_sync_blocks: HashMap::new(),
             requested_sync_blocks: HashSet::new(),
+            delayed_block_gossip: Vec::new(),
             sync_goal_hash: None,
             peers_sync_state: HashMap::new(),
             sync_target: Arc::new(RwLock::new(None)),
@@ -1200,16 +1205,21 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         let block_hash = block.header().hash();
         let mut indexer = self.indexer.write().map_err(|_| RpcError::LockError)?;
 
-        if indexer.get_block_metadata(&block_hash).is_some() {
-            let tip_hash = indexer.get_tip().unwrap_or(block_hash);
-            let height = indexer
-                .get_block_metadata(&tip_hash)
-                .map_or(0, |metadata| metadata.height);
+        if let Some(metadata) = indexer.get_block_metadata(&block_hash) {
+            let tip_metadata = indexer.get_last_block_metadata();
+            let tip_hash = tip_metadata.as_ref().map_or(block_hash, |tip| tip.hash);
+            let height = tip_metadata
+                .as_ref()
+                .map_or(metadata.height, |tip| tip.height);
+            let canonical = match tip_metadata.as_deref() {
+                Some(tip) => is_canonical(&*indexer, tip, block_hash, metadata.height)?,
+                None => false,
+            };
             return Ok(BlockAcceptance::Duplicate {
                 block_hash,
                 tip_hash,
                 height,
-                canonical: tip_hash == block_hash,
+                canonical,
             });
         }
 
@@ -1238,11 +1248,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             .map(|tip| tip.height)
             .unwrap_or(metadata.height);
 
-        if canonical {
-            if let Ok(mut mempool) = self.mempool.write() {
-                mempool.remove_transactions(block.transactions.iter().map(Transaction::hash));
-                mempool.prune_invalid(&*indexer, &profile);
-            }
+        if canonical && let Ok(mut mempool) = self.mempool.write() {
+            mempool.remove_transactions(block.transactions.iter().map(Transaction::hash));
+            mempool.prune_invalid(&*indexer, &profile);
         }
         drop(indexer);
 
@@ -1454,6 +1462,18 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             .is_some()
     }
 
+    fn requested_sync_block_hash(&self, block: &Block) -> Result<Hash, &'static str> {
+        if block.version != Version::ONE {
+            return Err("invalid_sync_block_version");
+        }
+        block.check_size().map_err(|_| "invalid_sync_block_size")?;
+        let hash = block.header().hash();
+        if !self.requested_sync_blocks.contains(&hash) {
+            return Err("unexpected_sync_block_response");
+        }
+        Ok(hash)
+    }
+
     /// Processes a `SyncResponse::Block`, buffers out-of-order Blocks, drains
     /// Blocks whose ancestry is known through shared admission, and requests
     /// missing parents until the branch reaches a known ancestor.
@@ -1473,7 +1493,13 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             self.abort_sync(peer, "missing_block_response");
             return;
         };
-        let block_hash = block.header().hash();
+        let block_hash = match self.requested_sync_block_hash(&block) {
+            Ok(hash) => hash,
+            Err(reason) => {
+                self.abort_sync(peer, reason);
+                return;
+            }
+        };
         self.requested_sync_blocks.remove(&block_hash);
         if !self.block_metadata_known(&block_hash) {
             self.pending_sync_blocks.insert(block_hash, block);
@@ -1706,25 +1732,24 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     .read()
                     .ok()
                     .filter(|idxer| idxer.try_as_ref().is_some())
+                    && let Some(meta) = lg.get_last_block_metadata()
                 {
-                    if let Some(meta) = lg.get_last_block_metadata() {
-                        let msg = GossipMessage::ChainTip {
-                            network_id: self.config.network_id(),
-                            hash: meta.hash,
-                            cumulative_work: meta.cumulative_work.clone(),
-                        };
+                    let msg = GossipMessage::ChainTip {
+                        network_id: self.config.network_id(),
+                        hash: meta.hash,
+                        cumulative_work: meta.cumulative_work.clone(),
+                    };
 
-                        if let Err(err) = swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
-                        {
-                            debug!(
-                                peer_id = ?message.source,
-                                error = ?err,
-                                "gossip_chain_tip_publish_failed",
-                            );
-                        }
+                    if let Err(err) = swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
+                    {
+                        debug!(
+                            peer_id = ?message.source,
+                            error = ?err,
+                            "gossip_chain_tip_publish_failed",
+                        );
                     }
                 }
             }
@@ -1747,10 +1772,10 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                             tip_hash: hash,
                         },
                     );
-                    if !self.is_syncing() {
-                        if let Some((peer_id, state)) = self.find_sync_target() {
-                            self.initiate_sync(swarm, peer_id, &state);
-                        }
+                    if !self.is_syncing()
+                        && let Some((peer_id, state)) = self.find_sync_target()
+                    {
+                        self.initiate_sync(swarm, peer_id, &state);
                     }
                 }
             }
@@ -1815,131 +1840,14 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 } => {
                     if request.network_id() != self.config.network_id() {
                         debug!(peer_id = %peer, "cross_profile_message");
-                        let response = match &request {
-                            SyncRequest::GetBlocks { .. } => SyncResponse::Blocks {
-                                network_id: self.config.network_id(),
-                                blocks: Vec::new(),
-                            },
-                            SyncRequest::GetBlockHeaders { .. } => SyncResponse::BlockHeaders {
-                                network_id: self.config.network_id(),
-                                headers: Vec::new(),
-                            },
-                            SyncRequest::GetBlockByHash { .. } => SyncResponse::Block {
-                                network_id: self.config.network_id(),
-                                block: None,
-                            },
+                        let response = SyncResponse::Block {
+                            network_id: self.config.network_id(),
+                            block: None,
                         };
                         let _ = swarm.behaviour_mut().sync.send_response(channel, response);
                         return;
                     }
                     match request {
-                        SyncRequest::GetBlockHeaders {
-                            network_id: _,
-                            from,
-                            to,
-                        } => {
-                            debug!(
-                                peer_id = %peer,
-                                from = ?from.map(hex::encode),
-                                to = ?to.map(hex::encode),
-                                "recv_get_block_headers",
-                            );
-                            if let Ok(indexer) = self.indexer.read() {
-                                let iter = match from {
-                                    Some(from) => indexer.metadata_from(&from),
-                                    None => indexer.metadata(),
-                                };
-                                let halt = to
-                                    .and_then(|hash| indexer.get_block_metadata(&hash))
-                                    .map(|meta| meta.prev_block_hash);
-                                let headers: Vec<_> = iter
-                                    .take_while(|meta| Some(meta.hash) != halt)
-                                    .map(|meta| meta.header())
-                                    .collect();
-                                debug!(
-                                    peer_id = %peer,
-                                    from = ?from.map(hex::encode),
-                                    to = ?to.map(hex::encode),
-                                    headers_len = headers.len(),
-                                    "send_block_headers_response",
-                                );
-                                match swarm.behaviour_mut().sync.send_response(
-                                    channel,
-                                    SyncResponse::BlockHeaders {
-                                        network_id: self.config.network_id(),
-                                        headers,
-                                    },
-                                ) {
-                                    Ok(()) => {
-                                        debug!(peer_id = %peer, "send_block_headers_response_ok");
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            peer_id = %peer,
-                                            error = ?e,
-                                            "send_block_headers_response_failed",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        SyncRequest::GetBlocks {
-                            network_id: _,
-                            from,
-                            to,
-                        } => {
-                            debug!(
-                                peer_id = %peer,
-                                from = ?from.map(hex::encode),
-                                to = ?to.map(hex::encode),
-                                "recv_get_blocks",
-                            );
-                            if let Ok(idxer) = self.indexer.read() {
-                                if let Some(lg) = (*idxer).try_as_ref() {
-                                    let from = from
-                                        .or_else(|| {
-                                            idxer.get_last_block_metadata().map(|meta| meta.hash)
-                                        })
-                                        .unwrap_or_default();
-                                    let (block_iter, metadata_iter) =
-                                        (lg.blocks_from(&from), idxer.metadata_from(&from));
-                                    let halt = to
-                                        .and_then(|hash| idxer.get_block_metadata(&hash))
-                                        .map(|meta| meta.prev_block_hash);
-                                    let blocks: Vec<Block> = block_iter
-                                        .zip(metadata_iter)
-                                        .take_while(|(_, meta)| Some(meta.hash) != halt)
-                                        .map(|(block, _)| block.into_owned())
-                                        .collect();
-
-                                    debug!(
-                                        peer_id = %peer,
-                                        from = %hex::encode(from),
-                                        to = ?to.map(hex::encode),
-                                        blocks_len = blocks.len(),
-                                        "send_blocks_response",
-                                    );
-                                    match swarm.behaviour_mut().sync.send_response(
-                                        channel,
-                                        SyncResponse::Blocks {
-                                            network_id: self.config.network_id(),
-                                            blocks,
-                                        },
-                                    ) {
-                                        Ok(()) => {
-                                            debug!(peer_id = %peer, "send_blocks_response_ok");
-                                        }
-                                        Err(e) => {
-                                            error!(
-                                                peer_id = %peer,
-                                                error = ?e,
-                                                "send_blocks_response_failed",
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         SyncRequest::GetBlockByHash {
                             network_id: _,
                             hash,
@@ -1987,34 +1895,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                             block,
                         } => {
                             self.handle_sync_block_response(swarm, peer, block);
-                        }
-                        SyncResponse::Blocks {
-                            network_id: _,
-                            blocks,
-                        } => {
-                            if *self.sync_target.read().unwrap() == Some(peer) {
-                                self.abort_sync(peer, "unexpected_blocks_response");
-                                return;
-                            }
-                            debug!(
-                                peer_id = %peer,
-                                blocks_len = blocks.len(),
-                                "unused_blocks_response",
-                            );
-                        }
-                        SyncResponse::BlockHeaders {
-                            network_id: _,
-                            headers,
-                        } => {
-                            if *self.sync_target.read().unwrap() == Some(peer) {
-                                self.abort_sync(peer, "unexpected_block_headers_response");
-                                return;
-                            }
-                            debug!(
-                                peer_id = %peer,
-                                headers_len = headers.len(),
-                                "unused_block_headers_response",
-                            );
                         }
                     }
                 }
@@ -2119,6 +1999,67 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     }
                 }
             }
+        }
+    }
+
+    fn publish_block_gossip_now(
+        swarm: &mut Swarm<EuppBehaviour>,
+        network_id: Hash,
+        topic: &gossipsub::IdentTopic,
+        block: Block,
+    ) {
+        let block_hash = block.header().hash();
+        let msg = GossipMessage::NewBlock { network_id, block };
+        if let Err(err) = swarm
+            .behaviour_mut()
+            .gossipsub
+            .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
+        {
+            debug!(
+                block_hash = %hex::encode(block_hash),
+                error = ?err,
+                "gossip_block_publish_failed",
+            );
+        }
+    }
+
+    fn publish_block_gossip(
+        &mut self,
+        swarm: &mut Swarm<EuppBehaviour>,
+        topic: &gossipsub::IdentTopic,
+        block: Block,
+    ) {
+        let delay_ms = self.config.block_propagation_delay_ms;
+        if delay_ms > 0 {
+            self.delayed_block_gossip
+                .push((Instant::now() + Duration::from_millis(delay_ms), block));
+            return;
+        }
+        Self::publish_block_gossip_now(swarm, self.config.network_id(), topic, block);
+    }
+
+    fn flush_delayed_block_gossip(
+        &mut self,
+        swarm: &mut Swarm<EuppBehaviour>,
+        topic: &gossipsub::IdentTopic,
+    ) {
+        if self.delayed_block_gossip.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        let mut pending = Vec::with_capacity(self.delayed_block_gossip.len());
+        for (due, block) in self.delayed_block_gossip.drain(..) {
+            if due <= now {
+                ready.push(block);
+            } else {
+                pending.push((due, block));
+            }
+        }
+        self.delayed_block_gossip = pending;
+        let network_id = self.config.network_id();
+        for block in ready {
+            Self::publish_block_gossip_now(swarm, network_id, topic, block);
         }
     }
 
@@ -2402,7 +2343,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let mp = self.mempool.read().map_err(|_| RpcError::LockError)?;
                 Ok(RpcResponse::AddressSummary(address_summary(
                     &*idxer, &*mp, address,
-                )))
+                )?))
             }
             RpcRequest::GetAddressUtxos {
                 address,
@@ -2432,28 +2373,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                             "rpc_broadcast_block_accepted",
                         );
 
-                        if self.config.block_propagation_delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(
-                                self.config.block_propagation_delay_ms,
-                            ))
-                            .await;
-                        }
-                        // Broadcast new block via gossip
-                        let msg = GossipMessage::NewBlock {
-                            network_id: self.config.network_id(),
-                            block,
-                        };
-                        if let Err(err) = swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
-                        {
-                            debug!(
-                                %block_hash_hex,
-                                error = ?err,
-                                "gossip_block_publish_failed",
-                            );
-                        }
+                        // Schedule outbound gossip without blocking the event loop.
+                        self.publish_block_gossip(swarm, &topic, block);
                         Ok(RpcResponse::BlockSubmitted(BlockSubmission {
                             block_hash,
                             status: BlockSubmissionStatus::Accepted,
@@ -2473,21 +2394,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                             height,
                             "rpc_broadcast_block_retained",
                         );
-                        let msg = GossipMessage::NewBlock {
-                            network_id: self.config.network_id(),
-                            block,
-                        };
-                        if let Err(err) = swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic.clone(), postcard::to_allocvec(&msg).unwrap())
-                        {
-                            debug!(
-                                block_hash = %hex::encode(block_hash),
-                                error = ?err,
-                                "gossip_block_publish_failed",
-                            );
-                        }
+                        self.publish_block_gossip(swarm, &topic, block);
                         Ok(RpcResponse::BlockSubmitted(BlockSubmission {
                             block_hash,
                             status: BlockSubmissionStatus::Accepted,
@@ -2542,7 +2449,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         F: FnOnce(RpcClient),
         I: Indexer + TryAsRef<dyn Ledger>,
     {
-        let mdns_enabled = self.config.mdns_enabled;
+        let mdns_enabled = self.config.mdns_active();
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -2589,11 +2496,12 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         let mut sync_check_interval = tokio::time::interval(Duration::from_secs(5)); // Periodic sync check
 
         loop {
+            let delayed_deadline = self.delayed_block_gossip.iter().map(|(due, _)| *due).min();
             // Main event loop
             tokio::select! {
                 event = swarm.select_next_some() => match event {
                     SwarmEvent::Behaviour(EuppBehaviourEvent::Mdns(event)) => {
-                        if self.config.mdns_enabled {
+                        if self.config.mdns_active() {
                             self.handle_mdns_event(event, &mut swarm, topic.clone());
                         }
                     },
@@ -2626,6 +2534,19 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                         &mut swarm,
                         topic.clone(),
                     );
+                }
+                _ = async {
+                    match delayed_deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep(
+                                deadline.saturating_duration_since(Instant::now()),
+                            )
+                            .await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.flush_delayed_block_gossip(&mut swarm, &topic);
                 }
             }
         }
@@ -2683,7 +2604,7 @@ mod tests {
             self.utxos
                 .iter()
                 .filter(|(id, _)| match query {
-                    Query::TransactionID(tx_hash) => id.tx_hash == *tx_hash && id.index < 255,
+                    Query::TransactionID(tx_hash) => id.tx_hash == *tx_hash,
                     Query::Addresses(_) => true,
                 })
                 .map(|(id, output)| OutputEntry {
@@ -2856,8 +2777,8 @@ mod tests {
         let positive = (0..=ZERO_OUTPUT_VSIZE)
             .find(|&positive| {
                 transaction_bytes >= positive * POSITIVE_OUTPUT_VSIZE
-                    && (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE) % ZERO_OUTPUT_VSIZE
-                        == 0
+                    && (transaction_bytes - positive * POSITIVE_OUTPUT_VSIZE)
+                        .is_multiple_of(ZERO_OUTPUT_VSIZE)
             })
             .expect("target virtual size is representable");
         let total_outputs =
@@ -3038,6 +2959,16 @@ mod tests {
     }
 
     #[test]
+    fn plan_rejects_overflowing_fee_threshold_without_panicking() {
+        let indexer = indexer_with([v1(OutputId::new([1; 32], 0), u64::MAX, 1)]);
+        let req = request(vec![address(1)], vec![payment(2, u64::MAX - 1)]);
+        assert!(matches!(
+            plan_transaction(&indexer, &StubMempool::default(), &req),
+            Err(RpcError::BadRequest(_))
+        ));
+    }
+
+    #[test]
     fn plan_rejects_too_many_outputs() {
         let indexer = indexer_with([v1(OutputId::new([1; 32], 0), 100_000, 1)]);
         let recipients = (0..256).map(|_| payment(2, 1)).collect();
@@ -3111,7 +3042,8 @@ mod tests {
         let b = OutputId::new([2; 32], 0);
         let c = OutputId::new([3; 32], 0);
         let indexer = indexer_with([v1(a, 1_000, 1), v1(b, 2_000, 1), v1(c, 3_000, 1)]);
-        let summary = address_summary(&indexer, &StubMempool::with_spent(vec![a]), address(1));
+        let summary =
+            address_summary(&indexer, &StubMempool::with_spent(vec![a]), address(1)).unwrap();
         assert_eq!(summary.balance, 6_000);
         assert_eq!(summary.spendable_balance, 5_000);
         assert_eq!(summary.utxo_count, 3);
@@ -3464,6 +3396,76 @@ mod tests {
         assert!(node.pending_sync_blocks.is_empty());
         assert!(node.requested_sync_blocks.is_empty());
         assert!(!node.peers_sync_state.contains_key(&peer));
+    }
+
+    #[test]
+    fn duplicate_historical_block_reports_canonical_from_chain() {
+        let genesis = Block::new(Version::ONE, [0; 32]);
+        let genesis_hash = genesis.header().hash();
+        let block1 = Block::new(Version::ONE, genesis_hash);
+        let block1_hash = block1.header().hash();
+        let block2 = Block::new(Version::ONE, block1_hash);
+        let block2_hash = block2.header().hash();
+
+        let mut indexer = MockIndexer::default();
+        for (hash, prev, height) in [
+            (genesis_hash, [0; 32], 0),
+            (block1_hash, genesis_hash, 1),
+            (block2_hash, block1_hash, 2),
+        ] {
+            let mut meta = metadata(hash, prev, height);
+            meta.cumulative_work = CumulativeWork::from(height as u64);
+            indexer.metadata.insert(hash, meta);
+        }
+        indexer.tip = Some(block2_hash);
+
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut node = HelmNode::new(config, indexer, StubMempool::default());
+        match node.accept_block(&block1).unwrap() {
+            BlockAcceptance::Duplicate {
+                block_hash,
+                tip_hash,
+                height,
+                canonical,
+            } => {
+                assert_eq!(block_hash, block1_hash);
+                assert_eq!(tip_hash, block2_hash);
+                assert_eq!(height, 2);
+                assert!(canonical);
+            }
+            other => panic!("expected duplicate acceptance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_response_must_match_requested_hash_and_valid_block() {
+        let config = Config {
+            network_name: "test".into(),
+            ..Config::default()
+        };
+        let mut node = HelmNode::new(config, MockIndexer::default(), StubMempool::default());
+        let requested = Block::new(Version::ONE, [1; 32]);
+        let requested_hash = requested.header().hash();
+        node.requested_sync_blocks.insert(requested_hash);
+
+        assert_eq!(
+            node.requested_sync_block_hash(&requested),
+            Ok(requested_hash)
+        );
+        let wrong = Block::new(Version::ONE, [2; 32]);
+        assert_eq!(
+            node.requested_sync_block_hash(&wrong),
+            Err("unexpected_sync_block_response")
+        );
+        let mut bad_version = requested.clone();
+        bad_version.version = Version::TWO;
+        assert_eq!(
+            node.requested_sync_block_hash(&bad_version),
+            Err("invalid_sync_block_version")
+        );
     }
 
     #[test]

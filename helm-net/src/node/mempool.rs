@@ -264,10 +264,10 @@ impl Mempool for SimpleMempool {
     ) -> Vec<TransactionHash> {
         let mut removed = Vec::new();
         for input in inputs {
-            if let Some(hash) = self.spends.get(&input).copied() {
-                if self.remove_one(&hash).is_some() {
-                    removed.push(hash);
-                }
+            if let Some(hash) = self.spends.get(&input).copied()
+                && self.remove_one(&hash).is_some()
+            {
+                removed.push(hash);
             }
         }
         removed.sort();

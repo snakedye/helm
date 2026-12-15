@@ -99,12 +99,6 @@ impl BlockMetadata {
             merkle_root: self.merkle_root,
         }
     }
-    /// Return the locked supply on the blockchain.
-    pub fn locked_supply(&self, indexer: &impl Indexer) -> u64 {
-        indexer
-            .get_output(&self.lead_output)
-            .map_or(0, |utxo| utxo.amount)
-    }
 }
 
 /// An Indexer provides optimized views of the blockchain state.
@@ -238,7 +232,7 @@ where
     }
 
     fn query_outputs(&self, query: &Query) -> Vec<OutputEntry> {
-        self.deref().query_outputs(query).into()
+        self.deref().query_outputs(query)
     }
 
     fn get_block_from_output(&self, output_id: &OutputId) -> Option<Hash> {

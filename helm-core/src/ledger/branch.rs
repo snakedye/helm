@@ -15,8 +15,6 @@ use crate::{
 /// Errors from constructing a [`ReplayView`].
 #[derive(Debug, PartialEq)]
 pub enum BranchViewError {
-    /// No Genesis Block body was found in the Ledger.
-    MissingGenesis,
     /// A required ancestor Block body is missing from the Ledger.
     MissingHistory,
     /// The replayed chain does not start at the profile's pinned Genesis.
@@ -28,7 +26,6 @@ pub enum BranchViewError {
 impl fmt::Display for BranchViewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingGenesis => write!(f, "missing Genesis block body"),
             Self::MissingHistory => write!(f, "missing ancestor block history"),
             Self::GenesisMismatch => write!(f, "replayed chain does not match pinned Genesis"),
             Self::InvalidBlock(err) => write!(f, "invalid stored block during replay: {err}"),
@@ -110,10 +107,10 @@ impl ReplayView {
                 .map_err(BranchViewError::InvalidBlock)?;
             let block_hash = validated.hash;
             let metadata = validated.metadata;
-            view.apply_block(&block, block_hash, metadata.clone())
+            view.apply_block(&block, block_hash)
                 .map_err(BranchViewError::InvalidBlock)?;
+            view.metadata = Some(metadata.clone());
             view.metadata_by_hash.insert(block_hash, metadata);
-            view.metadata = view.metadata_by_hash.get(&block_hash).cloned();
             view.parent_hash = block_hash;
         }
 
@@ -135,12 +132,7 @@ impl ReplayView {
             .expect("a replayed view always has parent metadata")
     }
 
-    fn apply_block(
-        &mut self,
-        block: &Block,
-        block_hash: Hash,
-        _metadata: BlockMetadata,
-    ) -> Result<(), BlockError> {
+    fn apply_block(&mut self, block: &Block, block_hash: Hash) -> Result<(), BlockError> {
         for transaction in &block.transactions {
             for input in &transaction.inputs {
                 let output_id = input.output_id();
@@ -275,6 +267,7 @@ mod tests {
         Transaction::new(vec![input], outputs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mine_candidate(
         parent_hash: Hash,
         parent_mask: Hash,

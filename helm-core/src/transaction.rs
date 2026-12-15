@@ -181,6 +181,11 @@ pub struct Input {
 
 /// A builder for creating [`Input`].
 pub struct InputBuilder(Input);
+impl Default for InputBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl InputBuilder {
     /// Creates a new `InputBuilder` with default values.
     ///
@@ -270,9 +275,9 @@ impl fmt::Debug for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Input")
             .field("output_id", &self.output_id)
-            .field("public_key", &hex::encode(&self.public_key))
+            .field("public_key", &hex::encode(self.public_key))
             .field("witness", &hex::encode(&self.witness))
-            .field("signature", &hex::encode(&self.signature))
+            .field("signature", &hex::encode(self.signature))
             .finish()
     }
 }
@@ -318,7 +323,7 @@ impl VirtualSize for OutputId {
 impl fmt::Debug for OutputId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutputId")
-            .field("tx_hash", &hex::encode_prefixed(&self.tx_hash))
+            .field("tx_hash", &hex::encode_prefixed(self.tx_hash))
             .field("index", &self.index)
             .finish()
     }
@@ -326,7 +331,7 @@ impl fmt::Debug for OutputId {
 
 impl fmt::Display for OutputId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}[{}]", hex::encode_prefixed(&self.tx_hash), self.index)
+        write!(f, "{}[{}]", hex::encode_prefixed(self.tx_hash), self.index)
     }
 }
 
@@ -363,8 +368,8 @@ impl fmt::Debug for Output {
         f.debug_struct("Output")
             .field("version", &self.version.inner())
             .field("amount", &self.amount)
-            .field("data", &hex::encode(&self.data))
-            .field("commitment", &hex::encode(&self.commitment))
+            .field("data", &hex::encode(self.data))
+            .field("commitment", &hex::encode(self.commitment))
             .finish()
     }
 }
@@ -599,19 +604,19 @@ impl Transaction {
         let mut hasher = Blake2s256::new();
         // Fixed-width counts keep the Transaction Hash identical across
         // 32-bit and 64-bit targets.
-        hasher.update(&(self.inputs.len() as u64).to_be_bytes());
+        hasher.update((self.inputs.len() as u64).to_be_bytes());
         for input in &self.inputs {
-            hasher.update(&input.output_id.tx_hash);
-            hasher.update(&input.output_id.index.to_be_bytes());
+            hasher.update(input.output_id.tx_hash);
+            hasher.update(input.output_id.index.to_be_bytes());
             hasher.update(&input.witness);
-            hasher.update(&input.public_key);
+            hasher.update(input.public_key);
         }
-        hasher.update(&(self.outputs.len() as u64).to_be_bytes());
+        hasher.update((self.outputs.len() as u64).to_be_bytes());
         for output in &self.outputs {
-            hasher.update(&[output.version.inner()]);
-            hasher.update(&output.amount.to_be_bytes());
-            hasher.update(&output.data);
-            hasher.update(&output.commitment);
+            hasher.update([output.version.inner()]);
+            hasher.update(output.amount.to_be_bytes());
+            hasher.update(output.data);
+            hasher.update(output.commitment);
         }
 
         hasher.finalize().into()
@@ -665,9 +670,7 @@ impl Transaction {
             add_amount(&mut total_input_amount, output.amount)?;
         }
         let total_output_amount = sum_amounts(self.outputs.iter().map(|output| output.amount))?;
-        let fee = total_input_amount
-            .checked_sub(total_output_amount)
-            .unwrap_or(0);
+        let fee = total_input_amount.saturating_sub(total_output_amount);
         amount_u64(fee)
     }
 }
@@ -680,8 +683,8 @@ pub fn sighash<'a>(
     let mut hasher = Blake2s256::new();
     // hasher.update(&inputs.len().to_be_bytes());
     for input in inputs {
-        hasher.update(&input.tx_hash);
-        hasher.update(&input.index.to_be_bytes());
+        hasher.update(input.tx_hash);
+        hasher.update(input.index.to_be_bytes());
     }
     // hasher.update(&outputs.len().to_be_bytes());
     for Output {
@@ -691,10 +694,10 @@ pub fn sighash<'a>(
         commitment,
     } in outputs
     {
-        hasher.update(&[version.inner()]);
-        hasher.update(&amount.to_be_bytes());
-        hasher.update(&data);
-        hasher.update(&commitment);
+        hasher.update([version.inner()]);
+        hasher.update(amount.to_be_bytes());
+        hasher.update(data);
+        hasher.update(commitment);
     }
     hasher.finalize().into()
 }
@@ -738,7 +741,7 @@ mod tests {
 
         /// Set block metadata with a specific lead output (for coinbase tests).
         fn with_lead_output(mut self, lead_output: OutputId) -> Self {
-            let meta = self.block_meta.get_or_insert_with(|| BlockMetadata {
+            let meta = self.block_meta.get_or_insert(BlockMetadata {
                 version: Version::ZERO,
                 hash: [0; 32],
                 prev_block_hash: [0; 32],
@@ -834,13 +837,13 @@ mod tests {
         let s1 = sighash(&[output_id], &outputs);
 
         let mut hasher = Blake2s256::new();
-        hasher.update(&txid);
-        hasher.update(&output_id.index.to_be_bytes());
+        hasher.update(txid);
+        hasher.update(output_id.index.to_be_bytes());
         for o in &outputs {
-            hasher.update(&[o.version.inner()]);
-            hasher.update(&o.amount.to_be_bytes());
-            hasher.update(&o.data);
-            hasher.update(&o.commitment);
+            hasher.update([o.version.inner()]);
+            hasher.update(o.amount.to_be_bytes());
+            hasher.update(o.data);
+            hasher.update(o.commitment);
         }
         let expected: [u8; 32] = hasher.finalize().as_slice().try_into().unwrap();
 
@@ -860,24 +863,24 @@ mod tests {
         let output = Output::new_v1(10, &[0; 32], &[3u8; 32]);
         let tx = Transaction {
             inputs: vec![input.clone()],
-            outputs: vec![output.clone()],
+            outputs: vec![output],
         };
 
         let tx_hash = tx.hash();
 
         let mut hasher = Blake2s256::new();
-        hasher.update(&(tx.inputs.len() as u64).to_be_bytes());
+        hasher.update((tx.inputs.len() as u64).to_be_bytes());
         for inp in &tx.inputs {
-            hasher.update(&inp.output_id.tx_hash);
-            hasher.update(&inp.output_id.index.to_be_bytes());
-            hasher.update(&inp.public_key);
+            hasher.update(inp.output_id.tx_hash);
+            hasher.update(inp.output_id.index.to_be_bytes());
+            hasher.update(inp.public_key);
         }
-        hasher.update(&(tx.outputs.len() as u64).to_be_bytes());
+        hasher.update((tx.outputs.len() as u64).to_be_bytes());
         for out in &tx.outputs {
-            hasher.update(&[out.version.inner()]);
-            hasher.update(&out.amount.to_be_bytes());
-            hasher.update(&out.data);
-            hasher.update(&out.commitment);
+            hasher.update([out.version.inner()]);
+            hasher.update(out.amount.to_be_bytes());
+            hasher.update(out.data);
+            hasher.update(out.commitment);
         }
         let expected: [u8; 32] = hasher.finalize().as_slice().try_into().unwrap();
 
@@ -1219,7 +1222,7 @@ mod tests {
 
         // Build a V2 UTXO whose data contains a p2pkh script
         let mut script_data = [0u8; 32];
-        script_data.as_mut_slice().write_all(&p2pkh()).unwrap();
+        script_data.as_mut_slice().write_all(p2pkh()).unwrap();
 
         let utxo_id = OutputId::new([1u8; 32], 0);
         let amount = 50;

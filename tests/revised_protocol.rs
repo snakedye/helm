@@ -20,7 +20,9 @@ use std::{
     fs,
     net::TcpListener,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -43,6 +45,27 @@ fn free_port() -> u16 {
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
         .expect("reserve a local port")
+}
+
+fn run_node_expect_failure(command: &mut Command) -> std::process::Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn helm");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.try_wait().expect("wait for helm").is_some() {
+            return child.wait_with_output().expect("collect helm output");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().expect("collect timed out helm");
+            panic!(
+                "helm did not exit within timeout: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 async fn start_node_at(
@@ -87,7 +110,10 @@ async fn start_node_at(
             })
             .await;
     });
-    let client = rx.await.expect("node callback ran");
+    let client = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+        .await
+        .expect("node callback timed out")
+        .expect("node callback ran");
     client.get_node_info().await.expect("node ready");
     RunningNode { client, task, port }
 }
@@ -175,6 +201,7 @@ fn alternate_equal_mask(mask: &Hash) -> Hash {
     alt
 }
 
+#[allow(clippy::too_many_arguments)]
 fn custom_profile(
     name: &str,
     initial_supply: u64,
@@ -960,7 +987,6 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
     .unwrap();
     let nonce = miner::find_template_nonce(&prepared, 0..2_000_000).unwrap();
     let b2 = miner::finalize_template_block(prepared, nonce, &b1.header().hash()).unwrap();
-    let b2_tx_hash = b2.transactions[0].hash();
     let b2_output0 = b2.transactions[0].outputs[0];
     assert_eq!(b2_output0.amount(), pool_target);
     assert_eq!(b2.transactions[0].inputs.len(), 3);
@@ -985,7 +1011,6 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
     let ids: HashSet<OutputId> = outputs.iter().map(|entry| entry.id).collect();
     assert!(!ids.contains(&exact_offer_id));
     assert!(!ids.contains(&pool_offer_id));
-    let _ = b2_tx_hash;
 
     // A Version 1 Output 0 candidate is rejected with no state change.
     let mut v1_lead = b2.clone();
@@ -1617,7 +1642,8 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     let temp = tempfile::tempdir().unwrap();
 
     // Real node process rejects the removed legacy profile selection.
-    let output = Command::new(env!("CARGO_BIN_EXE_helm"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
+    command
         .current_dir(temp.path())
         .env_clear()
         .env("HELM_INDEX_DB_PATH", temp.path().join("legacy.db"))
@@ -1625,9 +1651,8 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
         .env("HELM_NETWORK_NAME", "helm-revised-legacy-reject")
         .env("HELM_NETWORK_PROFILE", "legacy")
         .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
-        .env("HELM_API_PORT", free_port().to_string())
-        .output()
-        .expect("spawn helm");
+        .env("HELM_API_PORT", free_port().to_string());
+    let output = run_node_expect_failure(&mut command);
     assert!(!output.status.success());
     let text = format!(
         "{}{}",
@@ -1654,7 +1679,8 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     );
     let profile_path = temp.path().join("alternate.json");
     fs::write(&profile_path, alternate.to_json_pretty().unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_helm"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
+    command
         .current_dir(temp.path())
         .env_clear()
         .env("HELM_INDEX_DB_PATH", &db_path)
@@ -1665,9 +1691,8 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
             format!("file:{}", profile_path.display()),
         )
         .env("HELM_SECRET_KEY", hex::encode([2u8; 32]))
-        .env("HELM_API_PORT", free_port().to_string())
-        .output()
-        .expect("spawn helm");
+        .env("HELM_API_PORT", free_port().to_string());
+    let output = run_node_expect_failure(&mut command);
     assert!(!output.status.success());
     let text = format!(
         "{}{}",
@@ -1738,7 +1763,9 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     );
     store.insert(&block1);
     assert!(node_a.client.submit_block(block1).await.unwrap().canonical);
-    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    // Wait beyond the node's 5-second periodic ChainTip exchange so the
+    // cross-profile rejection path is actually exercised before asserting.
+    tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
     let b_info = node_b.client.get_node_info().await.unwrap();
     assert_eq!(b_info.tip_hash, other_profile.genesis_hash);
     assert_eq!(b_info.cumulative_work, "0");

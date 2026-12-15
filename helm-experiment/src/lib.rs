@@ -329,6 +329,11 @@ fn build_config(args: RunArgs) -> Result<RunConfig, HarnessError> {
     if args.attempts_per_sec == 0 {
         return Err(HarnessError::msg("--attempts-per-sec must be at least 1"));
     }
+    if args.drop_at_ms.is_some() && args.scenario != ScenarioArg::ForkRecovery {
+        return Err(HarnessError::msg(
+            "--drop-at-ms is only supported with --scenario fork-recovery",
+        ));
+    }
     let node_bin = if Path::new(&args.node_bin).exists() {
         let absolute =
             std::fs::canonicalize(&args.node_bin).unwrap_or_else(|_| PathBuf::from(&args.node_bin));
@@ -372,6 +377,12 @@ fn build_config(args: RunArgs) -> Result<RunConfig, HarnessError> {
             .map(|spec| parse_miner_spec(spec))
             .collect::<Result<Vec<_>, _>>()?
     };
+    let total_weight: u32 = miners.iter().map(|miner| miner.weight_bps as u32).sum();
+    if total_weight != 10_000 {
+        return Err(HarnessError::msg(format!(
+            "miner weights must sum to 10000 basis points (got {total_weight})"
+        )));
+    }
     let delays_ms = parse_delays(&args.delay_ms, args.nodes)?;
     Ok(RunConfig {
         scenario: args.scenario,
@@ -467,7 +478,7 @@ mod tests {
         let mask = "0f".to_string() + &"00".repeat(31);
         args.extend([
             "--miner".into(),
-            format!("alice:6000:0.25:{mask}:max:1000"),
+            format!("alice:10000:0.25:{mask}:max:1000"),
             "--delay-ms".into(),
             "node=1=250".into(),
         ]);
@@ -486,7 +497,7 @@ mod tests {
         assert_eq!(config.delays_ms, vec![0, 250]);
         assert_eq!(config.miners.len(), 1);
         assert_eq!(config.miners[0].id, "alice");
-        assert_eq!(config.miners[0].weight_bps, 6000);
+        assert_eq!(config.miners[0].weight_bps, 10_000);
         assert_eq!(config.miners[0].fee_threshold, Some(1000));
         assert!((config.miners[0].cost_rate - 0.25).abs() < 1e-12);
         assert_eq!(config.fee_demand, 0);
@@ -506,6 +517,22 @@ mod tests {
         let mut invalid_mode = base_args();
         invalid_mode.extend(["--sponsor-mode".into(), "unknown".into()]);
         assert!(parse_run_args(&invalid_mode).is_err());
+        let mut partial_weights = base_args();
+        partial_weights.extend(["--miner".into(), format!("alice:6000:0.25:{mask}:max")]);
+        assert!(
+            parse_run_args(&partial_weights)
+                .unwrap_err()
+                .to_string()
+                .contains("sum to 10000")
+        );
+        let mut drop_without_fork = base_args();
+        drop_without_fork.extend(["--drop-at-ms".into(), "1000".into()]);
+        assert!(
+            parse_run_args(&drop_without_fork)
+                .unwrap_err()
+                .to_string()
+                .contains("fork-recovery")
+        );
         assert_eq!(
             config.profile.network_id,
             NetworkProfile::pilot().network_id

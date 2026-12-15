@@ -47,12 +47,14 @@ impl Node {
             .env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"))
             .env(
                 "HELM_NETWORK_NAME",
-                format!("helm-api-e2e-{}", std::process::id()),
+                format!("helm-api-e2e-{}-{port}", std::process::id()),
             )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
             .env("HELM_MIN_RELAY_FEE_RATE", "0")
+            .env("HELM_MDNS", "false")
+            .env("HELM_PEER_DISCOVERY", "explicit")
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
         if difficulty != "64" {

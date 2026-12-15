@@ -207,7 +207,11 @@ impl CumulativeWork {
     }
 
     fn parse_decimal(input: &str) -> Result<Self, WorkError> {
-        if input.is_empty() {
+        // Consensus work is bounded by u32::MAX descendants each crediting at
+        // most 2^256 (< 2^288, 87 decimal digits). Cap peer-supplied decimal
+        // strings before the O(n^2) limb conversion to prevent CPU DoS.
+        const MAX_DECIMAL_DIGITS: usize = 128;
+        if input.is_empty() || input.len() > MAX_DECIMAL_DIGITS {
             return Err(WorkError::InvalidDecimal);
         }
         if input.len() > 1 && input.starts_with('0') {
@@ -438,6 +442,19 @@ mod tests {
                 "accepted invalid decimal {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_decimal_string_is_rejected_before_limb_conversion() {
+        let oversized = "9".repeat(129);
+        assert_eq!(
+            oversized.parse::<CumulativeWork>(),
+            Err(WorkError::InvalidDecimal)
+        );
+        assert!(serde_json::from_str::<CumulativeWork>(&format!("\"{oversized}\"")).is_err());
+
+        let max = "9".repeat(128);
+        assert!(max.parse::<CumulativeWork>().is_ok());
     }
 
     #[test]

@@ -395,6 +395,7 @@ fn miner_monetary_scenario_paces_strategy_payouts_and_recycling() {
     assert!(summary["blocks_accepted"].as_u64().unwrap() >= 3);
     assert_eq!(summary["blocks_rejected"], 0);
     assert!(summary["tx_submitted"].as_u64().unwrap() >= 1);
+    assert!(summary["tx_confirmed"].as_u64().unwrap() >= 1);
     let payouts = summary["scenario_metrics"]["miner_payouts"]
         .as_object()
         .unwrap();

@@ -46,6 +46,7 @@ openssl rand -hex 32
 2. Export the required settings and run:
 ```sh
 export HELM_SECRET_KEY=<your-64-hex>
+export HELM_NETWORK_NAME=helm-local
 export HELM_BLOCK_FILE=./var/node/blocks.dat
 export HELM_INDEX_DB_PATH=./var/node/index.db
 cargo run -p helm --release

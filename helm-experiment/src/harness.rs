@@ -892,7 +892,7 @@ fn run_smoke(
         events,
     )?;
     let final_hash = hex_encode(&block3.header().hash());
-    let (_, final_block_file) = save_block(run_dir, &block3)?;
+    let final_block_file = format!("blocks/{final_hash}.json");
 
     for node in &manifest.nodes {
         let info = wait_tip(client, &node.api_url, &final_hash, Duration::from_secs(20))?;
@@ -1228,7 +1228,7 @@ fn run_miner_monetary(
             clock
         })
         .collect();
-    let contributor_sk = derive_secret(seed ^ 0x434f_4e54_5249_42, 0);
+    let contributor_sk = derive_secret(seed ^ 0x0043_4f4e_5452_4942, 0);
     let contributor_pk = keypair(&contributor_sk).verifying_key().to_bytes();
     let mut contributor_outputs: HashMap<Hash, OutputId> = HashMap::new();
     let mut dropped = false;
@@ -1514,6 +1514,21 @@ fn run_miner_monetary(
                     }
                     node_chain_tips[node_index] = block_hash;
                     accepted_blocks.insert(block_hash, (Instant::now(), now_ms, node_index));
+                    let confirmed_height = block_height_from_response(&response);
+                    for transaction in block.transactions.iter().skip(1) {
+                        events.emit_at(
+                            now_ms,
+                            &miner_cfg.id,
+                            "tx_confirmed",
+                            serde_json::json!({
+                                "kind": "fee_demand",
+                                "tx_hash": hex_encode(&transaction.hash()),
+                                "block_hash": hex_encode(&block_hash),
+                                "height": confirmed_height,
+                                "canonical": true,
+                            }),
+                        )?;
+                    }
                     // Non-blocking propagation probe: query the other nodes once.
                     for other in &manifest.nodes {
                         if other.index == node_index {
@@ -2184,7 +2199,7 @@ fn run_sponsorship(
         )?;
     }
     if let Some(alt) = find_offer("alternative")
-        && let Some(exact) = find_offer("exact")
+        && find_offer("exact").is_some()
     {
         let err = try_sponsor_template(
             profile,
@@ -2213,7 +2228,6 @@ fn run_sponsorship(
                 "note": "rejected at requested Mask A; accepted later when chosen Mask B is used",
             }),
         )?;
-        let _ = exact;
     }
     if let Some(pool) = find_offer("pool")
         && let Some(conflict) = find_offer("pool_conflict")
@@ -3419,7 +3433,6 @@ fn run_one(
                 .env("HELM_API_MAX_BODY_BYTES", "1048576")
                 .env("HELM_API_TIMEOUT_SECS", "30")
                 .env("HELM_MIN_RELAY_FEE_RATE", "0")
-                .env("HELM_BLOCK_CHUNK_SIZE", "")
                 // Mask any ancestor `.env` mining/bootstrap/discovery settings.
                 .env("HELM_MINING_DIFFICULTY", "")
                 .env("HELM_MINING_LAZY", "true")
