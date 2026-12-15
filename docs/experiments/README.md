@@ -67,14 +67,14 @@ the `helm` binary built from the same revision.
 ## Scenario options
 
 - `--scenario smoke|miner-monetary|fork-recovery|dispute-window|sponsorship`.
-  `smoke` and `miner-monetary` are implemented; `miner-monetary` uses the
-  utility strategy `R(d') - cost_rate * 2^d'`, seeded logical pacing, real
-  signed Blocks, mempool Fee inclusion, optional `--fee-demand` workload
+  All five scenarios are implemented. `miner-monetary` uses the utility
+  strategy `R(d') - cost_rate * 2^d'`, seeded logical pacing, real signed
+  Blocks, mempool Fee inclusion, optional `--fee-demand` workload
   Transactions, and optional `--contribution` ordinary Mint Pool inputs.
-  `fork-recovery` is also implemented: it records the 90% rate drop, inherited
-  Difficulty, first post-drop Block and lower-Difficulty recovery (or explicit
-  `no_recovery`), branch switches, validation latency, and winning-branch
-  convergence. `dispute-window` uses the D3 fixture to publish update/settlement
+  `fork-recovery` records the 90% rate drop, inherited Difficulty, first
+  post-drop Block and lower-Difficulty recovery (or explicit `no_recovery`),
+  branch switches, validation latency, and winning-branch convergence.
+  `dispute-window` uses the D3 fixture to publish update/settlement
   transactions through node Mempool/admission and records expiry, watchtower
   response/miss, and Fee conditions. `sponsorship` funds Version 2
   exact-Mask/pool-balance offers, records claimed/rejected/unclaimed outcomes,
@@ -263,6 +263,10 @@ fields are recorded where applicable for latency statistics.
    `blocks/<hash>.json` bodies. `summary.json` is derived from the raw JSONL.
 
 ## Published comparisons
+
+The cross-comparison synthesis, adverse outcomes, launch constraints, and
+epic #81 checklist mapping are in
+[`docs/reports/revised-network-findings.md`](../reports/revised-network-findings.md).
 
 - [`miner-monetary-2026-12-15/`](miner-monetary-2026-12-15/README.md): #96
   comparison 1 (miner size/weight, cost, starting Mask, delay, Fee demand) and
