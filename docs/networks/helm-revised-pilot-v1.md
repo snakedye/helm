@@ -1,0 +1,256 @@
+# HELM Revised Pilot Network `helm-revised-pilot-v1`
+
+This document publishes the consensus parameters, pinned Genesis, network
+identity, Reward Curve, script-visible supply semantics, and target experiment
+workload for the revised HELM experimental network. These rules apply only when
+`HELM_NETWORK_PROFILE` selects an experimental profile; legacy startup and
+legacy consensus behavior remain independent.
+
+## Profile parameters
+
+```json
+{
+  "name": "helm-revised-pilot-v1",
+  "initial_supply": 1000000,
+  "initial_mask": "0f00000000000000000000000000000000000000000000000000000000000000",
+  "max_difficulty": 16,
+  "max_increase": 2,
+  "reward_cap": 100000,
+  "reward_num": 61,
+  "reward_den": 64,
+  "descendant_block_version": 1,
+  "supply_semantics": "outside_mint_pool"
+}
+```
+
+Profile JSON contains consensus inputs only. Unknown fields and derived
+identity fields are rejected. Validation requires:
+
+- `initial_supply > 0`.
+- `initial_mask` is exactly 32 hex-decoded bytes.
+- `mask_difficulty(initial_mask) <= max_difficulty` and
+  `max_difficulty <= 256` (the pilot initial Mask has Difficulty 4).
+- `max_increase <= max_difficulty` and `max_increase <= 256`.
+- `reward_cap > 0` and `0 < reward_num < reward_den`.
+- `descendant_block_version == 1`.
+- `supply_semantics == "outside_mint_pool"`.
+- The stored `genesis_hash` and `network_id` match the derived values.
+
+## Reward Curve
+
+For Difficulty `d`:
+
+```text
+gap_0 = reward_cap
+gap_{d+1} = floor(gap_d * reward_num / reward_den)
+R(d) = reward_cap - gap_d
+```
+
+`R(0) = 0`; issuance rises strictly until reaching the cap. Pilot values:
+
+| d | 0 | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | 128 | 188 | 256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `R(d)` | 0 | 4688 | 9156 | 17474 | 31896 | 43798 | 53620 | 68415 | 78490 | 90027 | 95380 | 99797 | 100000 | 100000 |
+
+The pilot reaches `100000` at Difficulty 188 and stays capped through 256.
+
+## Genesis and network identity
+
+The pinned Genesis Block is:
+
+- `version = 1`, `prev_block_hash = 32 zero bytes`.
+- One zero-input Transaction with one Version 0 Output.
+- Output fields: `amount = 1_000_000`, `data = initial_mask`,
+  `commitment = 32 zero bytes` (zero Nonce).
+
+Published vectors:
+
+- Genesis Transaction Hash:
+  `ec641ac1d33c6e76a9fbaa21954ef0760531e46db93cc116e80f5d4e79efeaf6`
+- Genesis Block Header hash (`genesis_hash`):
+  `a8d58ddd62444c14a036b3a1d33d97b4f7e82f6abb808835905ccbf51aa36afc`
+- Derived `network_id`:
+  `1dc7e959721e15baab59554736bcb39341512a958c1256af31647210ee0c0296`
+
+Genesis metadata: Height 0, Cumulative Work 0, work credit 0, solved
+Difficulty 0, announced successor Difficulty `mask_difficulty(initial_mask) = 4`,
+Locked Supply 1,000,000, outside pool 0, historical Available Supply 0.
+
+Canonical profile bytes are:
+
+```text
+domain = UTF-8 "helm.revised.network-profile.v1" (no length prefix)
+name_len: u16 big-endian || profile_name UTF-8
+initial_supply: u64 big-endian
+initial_mask: 32 bytes
+max_difficulty: u16 big-endian
+max_increase: u16 big-endian
+reward_cap: u64 big-endian
+reward_num: u16 big-endian
+reward_den: u16 big-endian
+descendant_block_version: u8 = 1
+supply_semantics: u8 = 1 (outside_mint_pool)
+genesis_hash: 32 bytes
+```
+
+`network_id = Blake2s256(canonical_bytes())`. Every consensus parameter and the
+derived Genesis hash are bound into the identity, so alternate curves,
+ceilings, or increase bounds get a distinct `network_id` even when they share
+the same Genesis. `NetworkProfile::verify_profile` recomputes both derived
+fields and rejects mismatches.
+
+## Cumulative Work encoding and storage compatibility
+
+Exact `CumulativeWork` stores normalized little-endian `u64` limbs, with zero
+represented by an empty limb list. Arithmetic supports adding `2^d` for every
+allowed Difficulty `0..=256` and exact checked subtraction. Ordering is exact
+numeric comparison. Serde, peer announcements, and client serialization encode
+the canonical lowercase decimal string; `to_be_bytes` produces minimal
+big-endian bytes with zero as the empty byte string, and `from_be_bytes`
+accepts canonical or zero-padded input.
+
+Genesis has `work_credit = 0` and `cumulative_work = 0`. Each validated
+descendant credits exactly `2^d`, where `d` is the Difficulty of the Mask it
+solved, and adds that credit to its parent branch's cumulative work.
+
+Legacy v1 storage keeps the exact old `block_index` postcard layout through
+`LegacyBlockMetadataV1` (`version, hash, prev_block_hash, height,
+available_supply, lead_output, cumulative_work: U256, merkle_root, cursor`).
+Conversion to current `BlockMetadata` maps the legacy U256 losslessly and fills
+new experimental-only fields with deterministic placeholders (`work_credit =
+0`, `outside_pool = 0`). Conversion back preserves legacy fields exactly and
+rejects work totals that exceed `U256`. The legacy codec keeps reading stored
+historical metadata unchanged. Experimental v2 storage records exact
+`CumulativeWork`; startup reconciliation rebuilds and verifies v2 metadata from
+stored Blocks and the winning branch replay, while legacy v1 metadata remains
+under legacy behavior.
+
+## LUTXO placement and covenant
+
+On experimental profiles, Output Version 0 is reserved for the LUTXO
+transition. In every non-Genesis Block, only `tx[0].inputs[0]` may spend the
+parent's live LUTXO and only `tx[0].outputs[0]` may create the successor
+Version 0 Output. The LUTXO Input is authorized by the fixed four-byte covenant
+`00 29 30 85` (`OP_FALSE OP_LOCK_VERSION OP_SIGHASH_ALL OP_VERIFYSIG`) and a
+Sighash All signature verified against the Input's Public Key. Every other
+Input and Output in the Block is ordinary; historical LUTXOs, misplaced
+Version 0 spends/outputs, and Version 0 use in standalone transaction or
+Mempool validation are rejected. These stricter rules take effect only when
+`HELM_NETWORK_PROFILE` selects an experimental profile; legacy validation keeps
+its existing Version 0 path and Tip-based mining exemption.
+
+## Accounting and script-visible supply
+
+The revised profile tracks three distinct quantities:
+
+- **Locked Supply `S`**: the amount held by the current LUTXO (the live Mint
+  Pool).
+- **Value outside the Mint Pool `O`**: `initial_supply - S`. This is the
+  present value outside the pool and is what `OP_PUSH_SUPPLY` and
+  `OP_SELF_SUPPLY` expose on experimental profiles.
+- **Historical Available Supply**: cumulative net issuance
+  `sum over Blocks max(0, S - S')` from Genesis. It can exceed the initial
+  supply when Fees or ordinary inputs replenish the pool and value is released
+  again. It is never exposed by the supply opcodes.
+
+`OP_PUSH_HEIGHT` and `OP_PUSH_SUPPLY` read the validation context Block (the
+candidate parent during candidate Block validation; the canonical Tip for
+standalone/Mempool validation). `OP_SELF_HEIGHT` and `OP_SELF_SUPPLY` read the
+Block that created the spent Output on the same branch. Legacy profiles keep
+the old `available_supply` behavior for these opcodes.
+
+Recycling example (initial supply 1,000,000):
+
+| Event | Locked Supply S | Outside pool | Historical Available Supply | Net issuance | Net replenishment |
+|---|---:|---:|---:|---:|---:|
+| Genesis | 1,000,000 | 0 | 0 | 0 | 0 |
+| Release 10,000 | 990,000 | 10,000 | 10,000 | 10,000 | 0 |
+| Release 40,000 | 950,000 | 50,000 | 50,000 | 40,000 | 0 |
+| Return 5,000 Fees | 955,000 | 45,000 | 50,000 | 0 | 5,000 |
+| Contribute 15,000 ordinary Inputs | 970,000 | 30,000 | 50,000 | 0 | 15,000 |
+| Release 20,000 | 950,000 | 50,000 | 70,000 | 20,000 | 0 |
+
+At the final Tip, `OP_PUSH_SUPPLY` reads `50000`, while historical Available
+Supply is `70000`. The recycling event therefore cannot be confused with fresh
+issuance by a Script.
+
+## Target workload and pacing assumptions
+
+- 2–4 local loopback nodes, 60 logical-second pilot runs, 3 seeded repetitions
+  with distinct recorded seeds.
+- Aggregate logical attempt rate: 4096 attempts/sec baseline.
+- After a 90% hash-rate drop: ~410 attempts/sec.
+- Expected logical block time `2^d / rate`: at pilot ceiling `d = 16`, about
+  16 s at baseline and about 160 s after the drop.
+- Pilot Difficulty ceiling 16; starting Mask Difficulty 4; maximum per-Block
+  increase 2; masks allow decreases down to Difficulty 0.
+
+Wall-clock timings vary with the host; experiment pacing uses the logical clock
+in the harness and records actual validation/propagation timings separately.
+
+## Running an experimental node
+
+Experimental startup requires fresh storage and a full block store:
+
+```bash
+HELM_NETWORK_PROFILE=helm-revised-pilot-v1 \
+HELM_NETWORK_NAME=helm-exp-pilot \
+HELM_INDEX_DB_PATH=./var/pilot/node-0/index.db \
+HELM_BLOCK_FILE=./var/pilot/node-0/blocks.dat \
+HELM_SECRET_KEY=0000000000000000000000000000000000000000000000000000000000000001 \
+HELM_API_PORT=3000 \
+HELM_P2P_PORT=4000 \
+HELM_MDNS=false \
+HELM_PEER_DISCOVERY=explicit \
+./target/debug/helm
+```
+
+A custom profile is selected with
+`HELM_NETWORK_PROFILE=file:<path-to-profile.json>`. Check identity through
+`GET /info`:
+
+```bash
+curl -s http://127.0.0.1:3000/info
+```
+
+Experimental `/info` reports `profile`, `network_id`, `genesis_hash`,
+`initial_supply`, `cumulative_work`, `tip_solved_difficulty`,
+`tip_announced_difficulty`, `locked_supply`, `outside_pool`, and
+`historical_available_supply` with exact decimal strings for monetary/work
+values.
+
+Legacy startup is checked by omitting `HELM_NETWORK_PROFILE` (or setting it to
+`legacy`) and using fresh legacy storage. Its old table layout, metadata,
+quarantine behavior, and API shapes remain in effect; opening v2 experimental
+storage under legacy is rejected with `storage_profile_mismatch`.
+
+Block Version dispatch is explicit on every profile: Version 0 and Version 1
+keep their documented rules, and any other version returns
+`BlockError::UnsupportedBlockVersion` before validation effects. The check
+applies to newly validated or replayed Blocks; historical stored legacy Blocks
+remain readable without being revalidated on storage open.
+
+## Mining configuration
+
+No-offer mining (the default) uses:
+
+```bash
+HELM_MINING_NEXT_MASK=0f00000000000000000000000000000000000000000000000000000000000000 \
+HELM_MINING_POOL_DRAW=max \
+HELM_MINING_PAYOUTS='[]'
+```
+
+Optional controls:
+
+- `HELM_MINING_NEXT_MASK`: exact 32-byte hex Mask; omitted inherits the parent
+  Mask.
+- `HELM_MINING_POOL_DRAW`: `max` (default), `none`, `75pct`, `50pct`, or a
+  literal `u64`.
+- `HELM_MINING_SPONSOR_OUTPUTS`: comma-separated `txhash:index` offers;
+  omitted mines with no sponsorship offer.
+- `HELM_MINING_PAYOUTS`: JSON list of ordinary Outputs; default pays the
+  remainder to the node key.
+
+Sponsorship funding, exact-Mask/pool-balance offers, compatible/conflicting
+offers, and unclaimed offers are documented in
+[`docs/guides/mining-sponsorship.md`](../guides/mining-sponsorship.md).

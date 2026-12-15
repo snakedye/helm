@@ -9,7 +9,6 @@
 //!   network info, UTXOs, mempool contents, broadcasting transactions/blocks, and
 //!   fetching block summaries.
 
-use ethnum::U256;
 use helm_core::{
     ledger::{BlockMetadata, OutputEntry, Query},
     *,
@@ -367,6 +366,36 @@ pub struct NodeInfo {
     pub tip_height: u64,
     /// The currently available supply of coins.
     pub available_supply: u64,
+    /// Experimental profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Experimental profile network identity (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    /// Experimental profile pinned Genesis header hash (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_hash: Option<String>,
+    /// Experimental initial supply as a decimal string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_supply: Option<String>,
+    /// Exact Cumulative Work advertised on experimental profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_work: Option<String>,
+    /// Difficulty solved by the Tip Block on experimental profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_solved_difficulty: Option<u16>,
+    /// Difficulty announced for the next Block on experimental profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_announced_difficulty: Option<u16>,
+    /// Locked Supply decimal string on experimental profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_supply: Option<String>,
+    /// Value outside the Mint Pool decimal string on experimental profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_pool: Option<String>,
+    /// Historical Available Supply decimal string on experimental profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_available_supply: Option<String>,
     #[serde(
         serialize_with = "serialize_to_hex",
         deserialize_with = "deserialize_arr"
@@ -477,18 +506,37 @@ where
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum GossipMessage {
     /// Broadcast a transaction to peers.
-    Transaction(Transaction),
+    Transaction {
+        network_id: Hash,
+        transaction: Transaction,
+    },
 
     /// A new block has been mined.
-    NewBlock(Block),
+    NewBlock { network_id: Hash, block: Block },
 
     /// Broadcast a request asking peers to advertise their current chain tip.
     /// Nodes receiving this message should respond by publishing a `ChainTip`
     /// message over gossipsub (not via request-response).
-    GetChainTip,
+    GetChainTip { network_id: Hash },
 
-    /// Advertise the peer's current chain tip: latest block hash and difficulty.
-    ChainTip { hash: Hash, cumulative_work: U256 },
+    /// Advertise the peer's current chain tip: latest block hash and exact work.
+    ChainTip {
+        network_id: Hash,
+        hash: Hash,
+        cumulative_work: CumulativeWork,
+    },
+}
+
+impl GossipMessage {
+    /// Profile tag carried by every message.
+    pub fn network_id(&self) -> Hash {
+        match self {
+            Self::Transaction { network_id, .. }
+            | Self::NewBlock { network_id, .. }
+            | Self::GetChainTip { network_id }
+            | Self::ChainTip { network_id, .. } => *network_id,
+        }
+    }
 }
 
 /// Requests sent directly to a peer for synchronization purposes.
@@ -496,25 +544,53 @@ pub enum GossipMessage {
 pub enum SyncRequest {
     /// Request a chunk of blocks in a given range.
     GetBlocks {
+        network_id: Hash,
         from: Option<Hash>,
         to: Option<Hash>,
     },
 
     /// Request the header of blocks in a given range.
     GetBlockHeaders {
+        network_id: Hash,
         from: Option<Hash>,
         to: Option<Hash>,
     },
+}
+
+impl SyncRequest {
+    /// Profile tag carried by every request.
+    pub fn network_id(&self) -> Hash {
+        match self {
+            Self::GetBlocks { network_id, .. } | Self::GetBlockHeaders { network_id, .. } => {
+                *network_id
+            }
+        }
+    }
 }
 
 /// Responses sent directly back to a peer for a [`SyncRequest`].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SyncResponse {
     /// A chunk of blocks in response to `GetBlocks`.
-    Blocks(Vec<Block>),
+    Blocks {
+        network_id: Hash,
+        blocks: Vec<Block>,
+    },
 
     /// A chunk of block headers in response to `GetBlockHeaders`.
-    BlockHeaders(Vec<BlockHeader>),
+    BlockHeaders {
+        network_id: Hash,
+        headers: Vec<BlockHeader>,
+    },
+}
+
+impl SyncResponse {
+    /// Profile tag carried by every response.
+    pub fn network_id(&self) -> Hash {
+        match self {
+            Self::Blocks { network_id, .. } | Self::BlockHeaders { network_id, .. } => *network_id,
+        }
+    }
 }
 
 /// RPC requests sent directly to a peer.
@@ -797,6 +873,37 @@ mod tests {
         assert_eq!(request.recipients[0].data, [0u8; 32]);
         assert_eq!(request.strategy, SelectionStrategy::LargestFirst);
         assert!(request.inputs.is_empty());
+    }
+
+    #[test]
+    fn chain_tip_roundtrips_exact_work_as_decimal_string() {
+        let mut work = CumulativeWork::ZERO;
+        work.add_pow2(256).unwrap();
+        let expected =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        assert_eq!(serde_json::to_value(&work).unwrap(), expected);
+
+        let message = GossipMessage::ChainTip {
+            network_id: [7; 32],
+            hash: [1; 32],
+            cumulative_work: work.clone(),
+        };
+        assert_eq!(message.network_id(), [7; 32]);
+        let encoded = postcard::to_allocvec(&message).unwrap();
+        let decoded: GossipMessage = postcard::from_bytes(&encoded).unwrap();
+        match decoded {
+            GossipMessage::ChainTip {
+                network_id,
+                hash,
+                cumulative_work,
+            } => {
+                assert_eq!(network_id, [7; 32]);
+                assert_eq!(hash, [1; 32]);
+                assert_eq!(cumulative_work, work);
+                assert_eq!(cumulative_work.to_string(), expected);
+            }
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
     }
 
     #[test]

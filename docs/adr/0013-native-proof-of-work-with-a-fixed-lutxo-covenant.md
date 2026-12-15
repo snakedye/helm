@@ -23,6 +23,34 @@ OP_FALSE  OP_LOCK_VERSION  OP_SIGHASH_ALL  OP_VERIFYSIG
 
 The validator selects these bytes by **Output Version** when it authorizes the parent LUTXO spend. The VM uses the same parent UTXO view that resolved that spend. The two LUTXO payload fields continue to carry the next **Mask** and the **Nonce**, and any supplied **Witness** stays input data. Each successor inherits the same **Spending Condition** by being version 0. The Script uses existing instructions and transaction introspection. [LUTXO layout](../../helm-core/src/transaction.rs#L336) · [ADR 0002](0002-lead-utxo-positional-mining-transactions.md)
 
+### Experimental accounting revision
+
+On revised experimental profiles (selected by `NetworkProfile`), the earlier
+bounded supply inequality is replaced by exact Mint Pool conservation and a
+solved-Difficulty issuance ceiling. Let `S` and `S'` be the parent and successor
+LUTXO amounts, `A` and `P` the ordinary (non-LUTXO) Mining Transaction Input
+and Output totals, `F` the validated non-mining **Fees**, and `d` the solved
+Difficulty from the parent Mask. Block validation requires, with checked
+widened arithmetic:
+
+```text
+S' + P = S + A + F
+S' >= max(0, S - R(d))
+```
+
+`R(d)` is the profile's exact integer Reward Curve with `R(0) = 0`. A
+Difficulty-0 Block may therefore pay Fees (`S' = S`, `P = A + F`) but cannot
+net-draw from the pool; an empty pool may roll over with zero inputs and
+payouts. Replenishment via validated Fees or ordinary inputs increases `S'`
+without increasing historical issuance. `net_issuance = max(0, S - S')`,
+`net_replenishment = max(0, S' - S)`, and historical Available Supply is the
+exact cumulative sum of `net_issuance` (which can exceed the initial supply
+after recycling). `Locked Supply` is the live LUTXO amount, while `Value Outside
+the Mint Pool` is `initial_supply - Locked Supply` and is what the experimental
+supply opcodes expose. Invalid ordinary Transactions, missing/unauthorized
+Inputs, and repeated spends are rejected before they can contribute value to
+`F`, `A`, or `P`.
+
 ### Block validation
 
 1. Resolve the candidate's parent by its **Block Header** hash. Require `tx[0].inputs[0]` to reference that parent's LUTXO and resolve to a version 0 **Output**. Reserve Output Version 0 for that single spend and for `tx[0].outputs[0]`. Reject every other version 0 spend or creation during transaction validation, including spends of historical LUTXOs retained by the Indexer. The pinned **Genesis Block** creates the first LUTXO at the same output position. [ADR 0002](0002-lead-utxo-positional-mining-transactions.md) · [Indexer retention](../../helm-db/src/indexer.rs#L274)
@@ -48,6 +76,19 @@ This replaces ADR 0002's Tip-based balance exemption with candidate-scoped valid
 
 - The Covenant extends the existing signature Script with a fixed check of one **Output** per non-genesis **Block**. Its bytes live in the node's consensus implementation. Changing what the Script accepts requires coordinated activation. Miners still choose the next **Mask** and can choose valid payout **Outputs** within the native bounds.
 - Test on a network with a distinct pinned **Genesis Block**, network name and fresh storage. Require Block Version 1 for its descendants so they always use body-bound work. Output Version 0 continues to select the LUTXO **Spending Condition**. Existing serialized structures suffice. The stricter version 0 eligibility changes consensus, so applying it to an existing history would require an explicit activation rule. [ADR 0005 deployment options](0005-bind-proof-of-work-to-block-contents.md#consequences)
+
+### Block Version dispatch
+
+Block Version dispatch is explicit on all profiles. Version 0 keeps the legacy
+Mining Solution rule, Version 1 keeps the body-bound Mining Root rule, and every
+other version returns `BlockError::UnsupportedBlockVersion` before validation
+effects or Indexer lookups. The check applies to newly validated and replayed
+Blocks on both legacy and experimental profiles. Stored historical legacy Blocks
+remain readable and are not revalidated merely by opening storage; re-sync or
+replay rejects unsupported versions. Experimental profiles accept only the
+pinned Genesis and Version 1 descendants. The experimental accounting and LUTXO
+rules in the revised protocol design replace the bounded supply equations below
+on those fresh networks; the legacy profile keeps its existing rules.
 
 ## Validation before adoption
 

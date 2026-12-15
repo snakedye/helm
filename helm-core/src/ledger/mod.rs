@@ -3,17 +3,18 @@ with a blockchain ledger. It includes definitions for block metadata, iterators 
 the blockchain, and traits for indexing and accessing blockchain data.
 */
 
+pub mod branch;
 mod iter;
 mod query;
+pub use branch::{BranchViewError, ReplayView};
 pub use iter::{BlockIter, BlockMetadataIter};
 
 use std::borrow::Cow;
 
-use ethnum::U256;
 pub use query::{OutputEntry, Query};
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockHeader, Version};
+use crate::{BlockHeader, CumulativeWork, Version};
 
 use super::{
     Hash,
@@ -36,20 +37,52 @@ pub struct BlockMetadata {
     /// The vertical position in the chain (Genesis = 0)
     pub height: u32,
 
-    /// The MAS Metric: Sum of all rewards from Genesis to this block.
-    pub available_supply: u64,
+    /// The exact cumulative work on this branch.
+    pub cumulative_work: CumulativeWork,
+
+    /// The exact work credited to this Block; Genesis contributes zero.
+    pub work_credit: CumulativeWork,
+
+    /// Difficulty solved by this Block (parent Mask Difficulty; Genesis 0).
+    pub solved_difficulty: u16,
+
+    /// Difficulty announced for the successor (successor LUTXO Mask
+    /// Difficulty; Genesis = initial Mask Difficulty).
+    pub announced_difficulty: u16,
+
+    /// Amount held by this Block's LUTXO (the live Mint Pool).
+    pub locked_supply: u64,
+
+    /// Branch-relative value outside the Mint Pool: `initial_supply - locked_supply`.
+    pub outside_pool: u64,
+
+    /// Historical cumulative net issuance from Genesis; may exceed initial supply.
+    pub historical_available_supply: u128,
+
+    /// Positive issuance in this Block: `max(0, S - S')`.
+    pub net_issuance: u64,
+
+    /// Positive value returned to the pool in this Block: `max(0, S' - S)`.
+    pub net_replenishment: u64,
+
+    /// Validated non-mining Fees collected in this Block.
+    pub fees: u128,
+
+    /// Ordinary Mining Transaction Input total `A`.
+    pub ordinary_mining_inputs: u128,
 
     /// The `OutputId` of the lead output
     pub lead_output: OutputId,
-
-    /// The cumulative work on this blockchain.
-    pub cumulative_work: U256,
 
     /// The merkle root of the transaction tree.
     pub merkle_root: Hash,
 
     /// The position of the block in the ledger.
     pub cursor: Option<Cursor>,
+
+    /// Legacy compatibility metric: sum of Mint Pool decreases on legacy
+    /// profiles; on experimental profiles `min(historical_available_supply, u64::MAX)`.
+    pub available_supply: u64,
 }
 
 /// The position of the block in the ledger.
@@ -238,8 +271,18 @@ mod tests {
                     prev_block_hash: block.prev_block_hash,
                     merkle_root: [0; 32],
                     height: 0,
-                    cumulative_work: U256::MIN,
+                    cumulative_work: CumulativeWork::ZERO,
+                    work_credit: CumulativeWork::ZERO,
+                    solved_difficulty: 0,
+                    announced_difficulty: 0,
+                    locked_supply: 0,
+                    historical_available_supply: 0,
+                    net_issuance: 0,
+                    net_replenishment: 0,
+                    fees: 0,
+                    ordinary_mining_inputs: 0,
                     available_supply: 0,
+                    outside_pool: 0,
                     cursor: None,
                     lead_output,
                 },
@@ -301,8 +344,18 @@ mod tests {
             prev_block_hash: [0; 32],
             height: 0,
             available_supply: 0,
+            outside_pool: 0,
             merkle_root: [0; 32],
-            cumulative_work: U256::MIN,
+            cumulative_work: CumulativeWork::ZERO,
+            work_credit: CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
             lead_output: OutputId::new([0; 32], 0),
             cursor: None,
         };

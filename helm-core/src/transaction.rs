@@ -31,7 +31,7 @@ pub type TransactionHash = Hash;
 pub(crate) const MAX_WITNESS_SIZE: usize = 1024;
 
 /// Maximum allowed number of inputs or outputs in a transaction.
-const MAX_ALLOWED: usize = 256;
+pub(crate) const MAX_ALLOWED: usize = 256;
 
 /// Error type for transaction validation.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -65,6 +65,12 @@ pub enum TransactionError {
     TooManyInputs,
     /// Number of outputs exceeds maximum allowed.
     TooManyOutputs,
+    /// Output Version 0 is reserved for the LUTXO transition, not ordinary use.
+    ReservedVersionZero,
+    /// A Version 0 Input or Output appeared outside the permitted LUTXO position.
+    LutxoPlacement,
+    /// The LUTXO Input failed its fixed covenant or Sighash All authorization.
+    UnauthorizedLutxo,
 }
 
 impl fmt::Display for TransactionError {
@@ -135,6 +141,15 @@ impl fmt::Display for TransactionError {
             }
             TransactionError::InvalidVersion(version) => {
                 write!(f, "Output version {} is invalid", version)
+            }
+            TransactionError::ReservedVersionZero => {
+                write!(f, "Version 0 output is reserved for the LUTXO transition")
+            }
+            TransactionError::LutxoPlacement => {
+                write!(f, "Version 0 output is misplaced for the LUTXO transition")
+            }
+            TransactionError::UnauthorizedLutxo => {
+                write!(f, "LUTXO spend failed its fixed covenant or signature")
             }
         }
     }
@@ -771,7 +786,6 @@ mod tests {
     };
     use blake2::Blake2s256;
     use ed25519_dalek::Signer;
-    use ethnum::U256;
     use std::{borrow::Cow, collections::HashMap};
 
     // A mock indexer for testing transaction logic without a real blockchain.
@@ -795,8 +809,18 @@ mod tests {
                 prev_block_hash: [0; 32],
                 height: 0,
                 available_supply: 0,
+                outside_pool: 0,
                 lead_output,
-                cumulative_work: U256::MIN,
+                cumulative_work: crate::CumulativeWork::ZERO,
+                work_credit: crate::CumulativeWork::ZERO,
+                solved_difficulty: 0,
+                announced_difficulty: 0,
+                locked_supply: 0,
+                historical_available_supply: 0,
+                net_issuance: 0,
+                net_replenishment: 0,
+                fees: 0,
+                ordinary_mining_inputs: 0,
                 merkle_root: [0; 32],
                 cursor: None,
             });
@@ -812,8 +836,18 @@ mod tests {
                 prev_block_hash: [0; 32],
                 height: 1,
                 available_supply: 0,
+                outside_pool: 0,
                 lead_output: OutputId::new([0xFF; 32], 0), // won't match any real input
-                cumulative_work: U256::MIN,
+                cumulative_work: crate::CumulativeWork::ZERO,
+                work_credit: crate::CumulativeWork::ZERO,
+                solved_difficulty: 0,
+                announced_difficulty: 0,
+                locked_supply: 0,
+                historical_available_supply: 0,
+                net_issuance: 0,
+                net_replenishment: 0,
+                fees: 0,
+                ordinary_mining_inputs: 0,
                 merkle_root: [0; 32],
                 cursor: None,
             });

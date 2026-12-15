@@ -30,17 +30,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create a config
     let config = Config::from_env()?;
+    let profile = config.network_profile().cloned();
+    if profile.is_some() && config.block_file_path().is_none() {
+        return Err(
+            "experimental_network_requires_block_store: HELM_BLOCK_FILE is required".into(),
+        );
+    }
     let public_key = config.public_key();
 
     // Create a ledger
     // Index every output, not just the node's own wallet. Address queries are
     // how wallets find their UTXOs; restricting the index to the node's key
     // makes those outputs invisible to clients.
-    let mut indexer = config
-        .index_db_path()
-        .map(RedbIndexer::from)
-        .unwrap_or_default()
-        .with_scanner(|_| true);
+    let indexer = match (&profile, config.index_db_path()) {
+        (Some(profile), Some(path)) => RedbIndexer::open_experimental(path, profile)?,
+        (Some(profile), None) => RedbIndexer::in_memory_experimental(profile)?,
+        (None, Some(path)) => RedbIndexer::open_legacy(path)?,
+        (None, None) => RedbIndexer::default(),
+    };
+    let mut indexer = indexer.with_scanner(|_| true);
 
     // Store the public key in the recovery table
     indexer.store("public_key", public_key)?;
@@ -53,24 +61,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Build coinbase (genesis) block
-    let mask = [0_u8; 32];
+    if let Some(profile) = &profile {
+        let genesis_block = profile.genesis_block();
+        let genesis_block_hash = genesis_block.header().hash();
+        if indexer.get_tip().is_none() {
+            indexer.add_block(&genesis_block).map_err(|err| {
+                format!(
+                    "failed to add pinned experimental genesis {}: {err}",
+                    const_hex::encode(genesis_block_hash)
+                )
+            })?;
+            info!(
+                hash = %const_hex::encode(genesis_block_hash),
+                network_id = %const_hex::encode(profile.network_id),
+                profile = %profile.name,
+                "Added pinned experimental genesis block",
+            );
+        } else {
+            if indexer.get_block_metadata(&profile.genesis_hash).is_none() {
+                return Err(format!(
+                    "storage_profile_mismatch: stored ledger does not contain pinned genesis {} for profile {}",
+                    const_hex::encode(profile.genesis_hash),
+                    profile.name
+                )
+                .into());
+            }
+            info!(
+                hash = %const_hex::encode(profile.genesis_hash),
+                network_id = %const_hex::encode(profile.network_id),
+                profile = %profile.name,
+                "Resumed experimental ledger",
+            );
+        }
+    } else if indexer.get_tip().is_none() {
+        // Build coinbase (genesis) block
+        let mask = [0_u8; 32];
 
-    let coinbase_tx = Transaction {
-        inputs: vec![], // coinbase has no inputs
-        outputs: vec![Output::new_v0(u64::MAX, &mask, &[0; 32])],
-    };
-    let mut genesis_block = Block::new(Version::ZERO, [0u8; 32]);
-    genesis_block.transactions.push(coinbase_tx);
-    let genesis_block_hash = genesis_block.header().hash();
+        let coinbase_tx = Transaction {
+            inputs: vec![], // coinbase has no inputs
+            outputs: vec![Output::new_v0(u64::MAX, &mask, &[0; 32])],
+        };
+        let mut genesis_block = Block::new(Version::ZERO, [0u8; 32]);
+        genesis_block.transactions.push(coinbase_tx);
+        let genesis_block_hash = genesis_block.header().hash();
 
-    // Add genesis block to ledger. Genesis bootstrap runs before the node
-    // exists; all runtime block paths go through HelmNode::accept_block.
-    if indexer.add_block(&genesis_block).is_ok() {
-        info!(
-            hash = %const_hex::encode(genesis_block_hash),
-            "Added genesis block",
-        );
+        // Add genesis block to ledger. Genesis bootstrap runs before the node
+        // exists; all runtime block paths go through HelmNode::accept_block.
+        if indexer.add_block(&genesis_block).is_ok() {
+            info!(
+                hash = %const_hex::encode(genesis_block_hash),
+                "Added genesis block",
+            );
+        }
+    } else {
+        info!("Resumed legacy ledger");
     }
 
     // Select the node store
