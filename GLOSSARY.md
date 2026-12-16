@@ -258,12 +258,15 @@ The exact sum over a chain of `2^Difficulty` per **Block**; the **Genesis Block*
 _Avoid_: chain weight, total difficulty
 
 **Network Profile**:
-The named set of revised consensus parameters: initial supply, initial **Mask**, upper **Difficulty** bound, per-Block increase cap, **Reward Curve** parameters, descendant **Block** version, and script-visible supply semantics. A profile derives and verifies its own **Genesis Block** and **Network Identity**.
+The set of revised consensus parameters: initial supply, initial **Mask**, upper **Difficulty** bound, per-Block increase cap, **Reward Curve** parameters, and descendant **Block** version. A profile derives and verifies its own **Genesis Block** and **Network Identity**.
 _Avoid_: network config, chain params
 
 **Network Identity**:
 The derived `network_id`, `Blake2s256` over the canonical bytes of the **Network Profile** including the derived **Genesis Block** Header hash. Distinct consensus parameters produce distinct identities and peers reject cross-profile messages.
 _Avoid_: chain id, magic number
+
+**Network Name**:
+The peer gossip namespace configured through `HELM_NETWORK_NAME`. Nodes append the **Network Identity** to form the gossip topic. A given **Network Profile** can be used under multiple Network Names.
 
 ### Scripting and validation
 

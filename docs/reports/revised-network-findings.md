@@ -50,12 +50,12 @@ The implementation lives primarily in
 
 | Item | Published or enforced value | Evidence |
 |---|---|---|
-| Network name / profile | `helm-revised-pilot-v1`; unset selection defaults to pilot, `file:<path>` supported, `legacy`/unknown rejected | `helm-core/src/network.rs`, `helm-net/src/config.rs`, `docs/networks/helm-revised-pilot-v1.md` |
+| Network Profile | `helm-revised-pilot-v1`, defined in Rust | `helm-core/src/network.rs`, `helm-net/src/config.rs`, `docs/networks/helm-revised-pilot-v1.md` |
 | Initial supply / Mask | `1,000,000`; initial Mask Difficulty 4 (`0f00…`) | `docs/networks/helm-revised-pilot-v1.md` |
 | Difficulty limits | `max_difficulty = 16`, `max_increase = 2`; decreases to 0 allowed | `helm-core/src/network.rs`, `helm-core/src/validation.rs` |
 | Reward Curve | `gap_{d+1} = floor(gap_d * 61 / 64)`, cap `100,000`, `R(0) = 0`; reaches cap at Difficulty 188 | `helm-core/src/network.rs` tests, published table |
-| Genesis hash | `a8d58ddd62444c14a036b3a1d33d97b4f7e82f6abb808835905ccbf51aa36afc` | `pilot_profile_matches_published_json_and_vectors` |
-| Network identity | `1dc7e959721e15baab59554736bcb39341512a958c1256af31647210ee0c0296` | `pilot_profile_matches_published_json_and_vectors` |
+| Genesis hash | `a8d58ddd62444c14a036b3a1d33d97b4f7e82f6abb808835905ccbf51aa36afc` | `pilot_profile_round_trips_and_matches_published_vectors` |
+| Network identity in recorded runs | `1dc7e959721e15baab59554736bcb39341512a958c1256af31647210ee0c0296` (version 1 encoding) | Recorded experiment manifests |
 | Supply semantics | `OP_PUSH_SUPPLY`/`OP_SELF_SUPPLY` expose branch-relative value outside the Mint Pool; historical Available Supply is a separate metric | `helm-core/src/vm/mod.rs`, `tests/revised_protocol.rs` recycling test |
 | Cumulative Work | Arbitrary-precision exact arithmetic and decimal-string wire encoding; Genesis work 0; descendant credit `2^d` | `helm-core/src/work.rs`, `docs/networks/helm-revised-pilot-v1.md` |
 | Storage | Revised v2 tables with schema version 3 and profile identity; legacy/mismatched storage refused without modification | `helm-db/src/indexer.rs`, `docs/networks/helm-revised-pilot-v1.md` |
@@ -75,36 +75,25 @@ Key test evidence:
 | Peer sync | [`tests/peer_sync.rs`](../../tests/peer_sync.rs): 2 tests; `helm-net` node tests | Exact-work target selection, missing-parent fetch/buffering, equal-work opposite delivery keeps Tips, extension converges Tip/UTXO/supply, explicit-peer isolation, cross-profile rejection |
 | Mining and sponsorship | `helm-core/src/miner.rs` tests; `signed_admission_enforces_sponsorship_fixtures` | Prepare/finalize/stale/unsolved Nonce checks, prebuilt nonce-dependent rejection, miner re-signing, Appendix B exact-Mask and pool-balance vectors, compatible/conflicting/unclaimed offers |
 | Wallet API/CLI | [`tests/api.rs`](../../tests/api.rs), [`tests/cli.rs`](../../tests/cli.rs), `helm-net/src/node/mod.rs` tests | Consistent canonical `/info`, `/supply`, settlement confirmations/work, orphan/pending/unknown cases, block body/submission routes, branch switch, exact decimal strings, CLI `info`/`supply`/`settlement`/`block` |
-| Dispute fixture | [`tests/dispute_window.rs`](../../tests/dispute_window.rs): 3 tests; `helm-experiment/src/dispute.rs` unit tests | Fixed D3 vector, update/settlement/co-operative-close rules, expiry thresholds, Mempool Fee-rate replacement, same-Block funding unavailable, fork-tip settlement verdict |
-| Harness | [`tests/experiment.rs`](../../tests/experiment.rs): 9 tests; `helm-experiment` unit tests | Manifest/JSONL schema, isolated lifecycle and cleanup, concurrent-run isolation, scenario smoke assertions, no stale processes, ancestor `.env` masking |
+| Dispute fixture | Archived D3 fixture and integration tests | Fixed D3 vector, update/settlement/co-operative-close rules, expiry thresholds, Mempool Fee-rate replacement, same-Block funding unavailable, fork-tip settlement verdict |
+| Harness | Archived harness tests | Manifest/JSONL schema, isolated lifecycle and cleanup, concurrent-run isolation, scenario smoke assertions, no stale processes, ancestor `.env` masking |
 
 The scope revision removed node sponsor/payout configuration and the old
 sponsorship guide. Sponsorship and payout policies are exercised through
 `helm_core::miner` template requests and experiment controllers; that is the
 supported interface for the revised runtime.
 
-### Reproducing the runs
+### Recorded runs
 
-Each experiment's committed README is the authoritative procedure, command
-matrix, result table, and uncertainty statement. Raw manifests, JSONL
-observations, summaries, Block bodies, logs, and node storage are retained beside
-each README under `docs/experiments/<run-id>/` and are excluded from git as
-regenerable bulky artifacts by `.gitignore`; the commands regenerate them.
-Manifests record profile JSON, `network_id`, `genesis_hash`, seeds, node/miner
-configuration, workload, and status.
+The [experiment archive](../experiments/README.md) records the procedures,
+results, and uncertainties. The experiment runner and its fixtures were removed
+from the workspace. Raw run artifacts were generated locally and remain excluded
+from git. Manifests recorded the profile, Network Identity, Genesis hash, seeds,
+node and miner settings, workload, and status.
 
-- Native: build `helm` and `helm-experiment`, then run the `helm-experiment run`
-  commands in each published README or
-  [`docs/experiments/README.md`](../experiments/README.md).
-- Containerized: commit `7aa97c4` adds the `experiment` Docker target and
-  `docs/experiments/README.md` Docker instructions. The image embeds
-  `HELM_BUILD_REVISION` and accepts `HELM_EXPERIMENT_IMAGE` so manifests record
-  the revision and optional image identifier. Use the same host/runtime setup
-  when comparing wall-clock latency.
-- The published comparisons were produced from native debug binaries with
-  manifest revision `788b986a3aeca5b6148c553e662b8973458822e2-dirty`. Reruns
-  reproduce logical/deterministic fields given the same seeds and commands;
-  wall-clock timestamps and HTTP/propagation latencies vary.
+The published comparisons used native debug binaries and recorded source
+revision `788b986a3aeca5b6148c553e662b8973458822e2-dirty`. Wall-clock
+timestamps and HTTP and propagation latencies varied across runs.
 
 ## Five comparisons
 
@@ -425,7 +414,5 @@ The remaining work is measurement and policy, not a new consensus change:
 run longer multi-host comparisons, replace the scripted sponsorship fixture
 with strategic multi-sponsor offers, drive dispute and fork recovery with live
 competing branches, and calibrate the pilot profile's ceiling/curve against
-observed propagation and post-drop liveness. Operational guidance is in
-[`docs/experiments/README.md`](../experiments/README.md), including the Docker
-runner for repeatable images. No production launch should be inferred from the
-bounded pilot results in this report.
+observed propagation and post-drop liveness. The [experiment archive](../experiments/README.md) records the conditions
+for these bounded pilot runs.

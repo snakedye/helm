@@ -1,5 +1,7 @@
 # Revised Protocol Requirements Verification Checklist
 
+The experiment sections record the former harness, which has been removed from the workspace.
+
 Date: 2026-12-15
 Scope: revised-only protocol on `helm-revision` for epic #81 and its 19 leaf
 issues (#61, #68, #72, #85–#100).
@@ -13,7 +15,7 @@ and every leaf-issue acceptance criterion with the revised-only Scope Revision:
 every node runs a revised Network Profile, legacy profiles and legacy v1 storage
 are rejected, only Block Version 1 is admitted/replayed, API/CLI have no legacy
 aliases, node mining is ordinary mining only, and sponsorship/payout/Mask
-choices use `helm_core::miner` templates plus `helm-experiment` controllers.
+choices use `helm_core::miner` templates plus `helm-revised-experiments` controllers.
 
 Requirements superseded by the Scope Revision are marked **Superseded** with
 the replacement behavior and its test/documentation evidence. No requirement
@@ -62,7 +64,7 @@ is left unclassified.
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Exact Reward Curve with deterministic rounding, zero issuance at Difficulty 0, literal expected values at representative/boundary Difficulties, valid Mask/Difficulty ranges. | Met | `helm-core/src/network.rs` `reward`, `pilot_profile_matches_published_json_and_vectors`, `pilot_reward_curve_matches_published_vectors`, `profile_validation_rejects_each_invalid_bound`, `profile_json_rejects_unknown_fields_and_invalid_json`; published table/bounds in `docs/networks/helm-revised-pilot-v1.md`. |
+| Exact Reward Curve with deterministic rounding, zero issuance at Difficulty 0, literal expected values at representative/boundary Difficulties, valid Mask/Difficulty ranges. | Met | `helm-core/src/network.rs` `reward`, `pilot_profile_round_trips_and_matches_published_vectors`, `pilot_reward_curve_matches_published_vectors`, `profile_validation_rejects_each_invalid_bound`, `profile_json_rejects_unknown_fields_and_invalid_json`; published table/bounds in `docs/networks/helm-revised-pilot-v1.md`. |
 | Publish pilot Genesis construction and network identity inputs; alternate profile yields distinct identity. | Met | Vectors in `docs/networks/helm-revised-pilot-v1.md`; `canonical_bytes_encode_fields_in_documented_order`, `verify_profile_rejects_mismatched_derived_fields`, `alternate_profiles_get_distinct_identity_and_curve`. |
 | Define branch-relative current/self Height and supply Opcodes, choose outside-pool semantics, include distinct recycling example. | Met | `docs/networks/helm-revised-pilot-v1.md` Accounting section; `helm-core/src/vm/mod.rs` `test_op_supply_height_branch_context_and_recycling_values`; `tests/revised_protocol.rs::signed_admission_replays_recycling_lifecycle_metrics` (final 950,000 / 50,000 / 70,000); `helm-core/src/ledger/branch.rs` replenishment context test. |
 | Record Locked Supply, historical Available Supply, outside pool distinctly; specify exact historical accumulation that can exceed initial supply. | Met | `BlockMetadata` fields and formulas in `helm-core/src/validation.rs`; `GLOSSARY.md` definitions; validation `conservation_vectors_and_metrics`, `fee_replenishment_and_partial_multiple_payouts_are_accepted`; integration recycling lifecycle metrics; report Mint Pool comparison `c2-fee-recycle-mixed` shows historical > outside pool. |
@@ -88,9 +90,9 @@ is left unclassified.
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Deterministically build exact published Genesis with sole v0 LUTXO; reject substitute and second Genesis. | Met | `helm-core/src/network.rs::pilot_profile_matches_published_json_and_vectors`; `helm-core/src/validation.rs::pinned_genesis_accepts_and_mismatch_or_second_rejected`; `helm-db/src/indexer.rs::fresh_storage_initializes_revised_identity_and_resumes`; `tests/revised_protocol.rs::signed_admission_rejects_invalid_candidates_without_state_change`. |
-| Two independent nodes produce same Genesis hash/network identity; reject cross-profile peer data and mismatched storage including non-Genesis parameter differences. | Met | `helm-core/src/network.rs::alternate_profiles_get_distinct_identity_and_curve`; `helm-net/src/config.rs::default_and_explicit_pilot_configuration_match`, `peer_topic_always_includes_network_identity`; `helm-db/src/indexer.rs::fresh_storage_initializes_revised_identity_and_resumes` (mismatched `max_increase` rejected unchanged); `tests/revised_protocol.rs::rejected_startup_profile_storage_and_cross_profile_peer_data`; `tests/peer_sync.rs::peers_sync_competing_branches_and_isolate_explicit_runs`. |
-| Matching storage restart resumes same Ledger; document isolated startup/identity commands; verify legacy startup independently. | Met / **Superseded for legacy** | `helm-db/src/indexer.rs::fresh_storage_initializes_revised_identity_and_resumes`; booted-node restart in `tests/revised_protocol.rs::signed_branch_switch_scripts_mempool_replay_and_restart`; commands in `docs/networks/helm-revised-pilot-v1.md`; legacy startup is rejected (`helm-net/src/config.rs::profile_selection_rejects_legacy_and_unknown_names`, real node process rejection in `tests/revised_protocol.rs::rejected_startup_profile_storage_and_cross_profile_peer_data`), and legacy v1 storage is rejected unchanged (`helm-db/src/indexer.rs::legacy_v1_storage_is_rejected_without_modification`). |
+| Deterministically build exact published Genesis with sole v0 LUTXO; reject substitute and second Genesis. | Met | `helm-core/src/network.rs::pilot_profile_round_trips_and_matches_published_vectors`; `helm-core/src/validation.rs::pinned_genesis_accepts_and_mismatch_or_second_rejected`; `helm-db/src/indexer.rs::fresh_storage_initializes_revised_identity_and_resumes`; `tests/revised_protocol.rs::signed_admission_rejects_invalid_candidates_without_state_change`. |
+| Two independent nodes produce same Genesis hash/network identity; reject cross-profile peer data and mismatched storage including non-Genesis parameter differences. | Met | `helm-core/src/network.rs::alternate_profiles_get_distinct_identity_and_curve`; `helm-net/src/config.rs::default_configuration_uses_the_published_pilot`, `peer_topic_always_includes_network_identity`; `helm-db/src/indexer.rs::fresh_storage_initializes_revised_identity_and_resumes` (mismatched `max_increase` rejected unchanged); `tests/revised_protocol.rs::rejected_startup_profile_storage_and_cross_profile_peer_data`; `tests/peer_sync.rs::peers_sync_competing_branches_and_isolate_explicit_runs`. |
+| Matching storage restart resumes the Ledger. Verify startup with mismatched and legacy storage. | Met | `helm-db/src/indexer.rs::fresh_storage_initializes_revised_identity_and_resumes`, booted-node restart in `tests/revised_protocol.rs::signed_branch_switch_scripts_mempool_replay_and_restart`, compiled-profile startup mismatch in `tests/revised_protocol.rs::rejected_startup_profile_storage_and_cross_profile_peer_data`, and legacy v1 storage rejection in `helm-db/src/indexer.rs::legacy_v1_storage_is_rejected_without_modification`. See `docs/networks/helm-revised-pilot-v1.md` for startup and identity commands. |
 
 ### #89 — Validate candidate Block against read-only parent branch view
 
@@ -144,22 +146,22 @@ is left unclassified.
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Command starts/stops isolated run without stale processes/mixed storage, waits readiness, uses explicit rates/weights/delays/duration/seeds. | Met | `helm-experiment` CLI/lifecycle; `tests/experiment.rs::smoke_harness_isolates_repetitions_and_cleans_up`, `concurrent_smoke_runs_do_not_discover_or_mix_runs`, `failed_node_run_fails_fast_reaps_children_and_records_error_event`, `ancestor_dotenv_does_not_enable_mining_or_external_bootstrap`; `helm-experiment/src/harness.rs` child drop tests. |
-| Manifest records network identity, revision, parameters, workload, miner settings; retain timestamps/candidate/canonical Blocks/Tip changes/errors; capture monetary/settlement inputs through node interfaces. | Met | `helm-experiment/src/manifest.rs` schema v1; `tests/experiment.rs` manifest/JSONL/block-file assertions; `file_profile_and_sponsorship_scenario_are_recorded`, `miner_monetary_scenario_paces_strategy_payouts_and_recycling`. |
+| Command starts/stops isolated run without stale processes/mixed storage, waits readiness, uses explicit rates/weights/delays/duration/seeds. | Met | `helm-revised-experiments` CLI/lifecycle; `tests/experiment.rs::smoke_harness_isolates_repetitions_and_cleans_up`, `concurrent_smoke_runs_do_not_discover_or_mix_runs`, `failed_node_run_fails_fast_reaps_children_and_records_error_event`, `ancestor_dotenv_does_not_enable_mining_or_external_bootstrap`; `experiments/revised-network/src/harness.rs` child drop tests. |
+| Manifest records network identity, revision, parameters, workload, miner settings; retain timestamps/candidate/canonical Blocks/Tip changes/errors; capture monetary/settlement inputs through node interfaces. | Met | `experiments/revised-network/src/manifest.rs` schema v1; `tests/experiment.rs` manifest/JSONL/block-file assertions; `expected_profile_and_sponsorship_scenario_are_recorded`, `miner_monetary_scenario_paces_strategy_payouts_and_recycling`. |
 | Repeat two-node smoke run and publish commands/output/comparison instructions, environmental assumptions, variation. | Met | `docs/experiments/README.md`; published `docs/experiments/smoke-pilot-2026-12-15/README.md` (3 repetitions, matching `network_id`/genesis, final work 48, locked 947578, latency range); harness CLI tests. |
 
 ### #96 — Measure miner choices, payouts, Mint Pool recycling
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Define miner strategies (cost utility), change one variable at a time for baselines, record mixed separately. | Met | `docs/experiments/miner-monetary-2026-12-15/README.md`; `helm-experiment/src/pacing.rs` utility/pacing tests; published `c1-*` and `c2-*` command matrix (mixed cases separate). |
+| Define miner strategies (cost utility), change one variable at a time for baselines, record mixed separately. | Met | `docs/experiments/miner-monetary-2026-12-15/README.md`; `experiments/revised-network/src/pacing.rs` utility/pacing tests; published `c1-*` and `c2-*` command matrix (mixed cases separate). |
 | Repeated runs with manifest/raw/summary/uncertainty for both comparisons; discuss fixed-hash-share model failure. | Met | Published two-seeded runs under `docs/experiments/miner-monetary-2026-12-15/`; report section 1/2 includes uncertainty, adverse outcomes, fixed-hash-share failure; integration `miner_monetary_scenario_paces_strategy_payouts_and_recycling`. |
 
 ### #97 — Fork churn and recovery after sudden hash-rate loss
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Compare stable-hash baseline; 90% attempt-rate drop across ceilings; measure first post-drop Block at inherited Mask and lower-Difficulty recovery; explicit no-recovery cases. | Met | `helm-experiment` `fork-recovery` controller and `tests/experiment.rs::fork_recovery_records_drop_recovery_no_recovery_and_node_agreement`; published `docs/experiments/fork-recovery-2026-12-15/README.md` ceilings 8/12/16 with recovery/no-recovery outcomes. |
+| Compare stable-hash baseline; 90% attempt-rate drop across ceilings; measure first post-drop Block at inherited Mask and lower-Difficulty recovery; explicit no-recovery cases. | Met | `helm-revised-experiments` `fork-recovery` controller and `tests/experiment.rs::fork_recovery_records_drop_recovery_no_recovery_and_node_agreement`; published `docs/experiments/fork-recovery-2026-12-15/README.md` ceilings 8/12/16 with recovery/no-recovery outcomes. |
 | Report branch switches, propagation/validation time, canonical work/time; verify switched nodes agree with winning branch replay. | Met | Published README latency tables, `winning_branch_agreement` all runs, zero switches recorded; report section 3. |
 | Publish run manifests/observations/uncertainty and discuss slow recovery vs low-Difficulty churn. | Met | Same published README/report section 3; manifests/raw layout documented (ignored bulky artifacts regenerated by commands). |
 
@@ -167,15 +169,15 @@ is left unclassified.
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Record inclusion→expiry elapsed time, newer-state inclusion delay, watchtower response time, misses and fork/low-Difficulty effects. | Met | `helm-experiment/src/dispute.rs` unit tests (`witness_and_state_vectors_are_fixed`, `update_accepts_newer_states_and_rejects_replay_wrong_signer_and_missing_sig`, `settlement_uses_height_delay_and_final_state`, `cooperative_close_is_valid_any_time_and_signature_error_rejects`); `tests/dispute_window.rs`; published `docs/experiments/dispute-window-2026-12-15/README.md`; report section 4; fork limitation documented. |
+| Record inclusion→expiry elapsed time, newer-state inclusion delay, watchtower response time, misses and fork/low-Difficulty effects. | Met | `experiments/revised-network/src/dispute.rs` unit tests (`witness_and_state_vectors_are_fixed`, `update_accepts_newer_states_and_rejects_replay_wrong_signer_and_missing_sig`, `settlement_uses_height_delay_and_final_state`, `cooperative_close_is_valid_any_time_and_signature_error_rejects`); `tests/dispute_window.rs`; published `docs/experiments/dispute-window-2026-12-15/README.md`; report section 4; fork limitation documented. |
 | Exercise permitted Fee increases under Mempool/pre-Block UTXO rules; record same-Block child funding and Spending Condition/Sighash constraints. | Met | `tests/dispute_window.rs::fee_increase_replaces_conflicting_channel_transaction_by_fee_rate`, `settlement_waits_for_delay_and_same_block_funding_is_not_spendable`; experiment `dispute_window_records_response_expiry_and_watchtower_miss`; published higher-fee case/README. |
-| Publish procedure, runs, uncertainty; limit implementation to experiment fixtures. | Met | Published README/report; fixture lives only in `helm-experiment/src/dispute.rs` and tests; no consensus opcode changes. |
+| Publish procedure, runs, uncertainty; limit implementation to experiment fixtures. | Met | Published README/report; fixture lives only in `experiments/revised-network/src/dispute.rs` and tests; no consensus opcode changes. |
 
 ### #99 — Conditional mining payments and Mask choice
 
 | Criterion | Result | Evidence |
 |---|---|---|
-| Unsponsored baseline plus compatible/conflicting offers; record sponsor cost, offer acceptance, effect on successor Masks, cadence, mining concentration. | Met with documented fixture limit | `helm-experiment/src/sponsorship.rs` script vectors/tests; controller and `tests/experiment.rs` scenario tests; published `docs/experiments/sponsorship-2026-12-15/README.md` (baseline/exact/alternative/pool/coordinated/bounds/all; 7-unit cost, successor Mask changes; concentration is fixed-schedule fixture and limitation documented). |
+| Unsponsored baseline plus compatible/conflicting offers; record sponsor cost, offer acceptance, effect on successor Masks, cadence, mining concentration. | Met with documented fixture limit | `experiments/revised-network/src/sponsorship.rs` script vectors/tests; controller and `tests/experiment.rs` scenario tests; published `docs/experiments/sponsorship-2026-12-15/README.md` (baseline/exact/alternative/pool/coordinated/bounds/all; 7-unit cost, successor Mask changes; concentration is fixed-schedule fixture and limitation documented). |
 | Record unsuccessful offers, consensus Mask bounds effects, and choosing Block vs successor distinctly. | Met | Published runs record rejected equal-Difficulty/conflicting/v1/bounds offers and unclaimed UTXOs; events `offer_decision`/`offer_claimed` separate `chosen_block_solved_difficulty` vs `successor_announced_difficulty`/`successor_mask`; `signed_admission_enforces_sponsorship_fixtures` and `template_rejects_mask_bounds...`. |
 | Publish reproducible inputs, manifests, raw observations, comparison with uncertainty. | Met | Published sponsorship README command matrix/raw evidence layout/uncertainty; report section 5. |
 

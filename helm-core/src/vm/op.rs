@@ -39,8 +39,8 @@ pub mod r#const {
     pub const OP_SIGHASH_OUT: u8 = 0x31; // Pushes the sighash for only the outputs onto the stack.
 
     // Blockchain State
-    pub const OP_PUSH_SUPPLY: u8 = 0x40; // Pushes the available supply recorded at the indexer's tip.
-    pub const OP_SELF_SUPPLY: u8 = 0x43; // Push the supply of the UTXO being spent onto the stack.
+    pub const OP_PUSH_SUPPLY: u8 = 0x40; // Pushes the value outside the Mint Pool at the validation context Block.
+    pub const OP_SELF_SUPPLY: u8 = 0x43; // Pushes the value outside the Mint Pool at the Block that created the spent Output.
     pub const OP_PUSH_HEIGHT: u8 = 0x41; // Pushes the height of the indexer's tip, not of the block being validated.
     pub const OP_SELF_HEIGHT: u8 = 0x42; // Pushes the block height of the UTXO onto the stack.
 
@@ -139,9 +139,9 @@ pub enum Op<'a> {
     /// Pushes the number of outputs in the transaction as a `U32`.
     OutCount,
     // `OP_LOCK_VERSION` is a scanner macro, not an `Op`.
-    /// Pushes the available supply recorded at the indexer's tip.
+    /// Pushes the value outside the Mint Pool at the candidate parent or canonical Tip.
     Supply,
-    /// Pushes the supply of the UTXO being spent onto the stack.
+    /// Pushes the value outside the Mint Pool at the Block that created the spent Output.
     SelfSupply,
     /// Pushes the height of the indexer's tip, not of the block being validated.
     Height,

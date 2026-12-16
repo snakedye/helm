@@ -20,7 +20,6 @@ use crate::FileStore;
 const CANONICAL_TIP_KEY: &str = "canonical_tip";
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 const NETWORK_ID_KEY: &str = "network_id";
-const PROFILE_NAME_KEY: &str = "profile_name";
 const LEGACY_TIP_KEY: &str = "main_chain_tip";
 const LEGACY_PUBLIC_KEY_KEY: &str = "public_key";
 const LEGACY_METADATA_TABLE_NAME: &str = "block_index";
@@ -360,16 +359,9 @@ impl RedbIndexer {
                     .get(NETWORK_ID_KEY)
                     .map_err(|err| StorageError::Database(err.to_string()))?
                     .map(|value| value.value());
-                let profile_name = table
-                    .get(PROFILE_NAME_KEY)
-                    .map_err(|err| StorageError::Database(err.to_string()))?
-                    .map(|value| value.value());
-                if network_id.as_deref() != Some(profile.network_id.as_slice())
-                    || profile_name.as_deref() != Some(profile.name.as_bytes())
-                {
+                if network_id.as_deref() != Some(profile.network_id.as_slice()) {
                     return Err(StorageError::ProfileMismatch(format!(
-                        "stored network identity does not match profile '{}'; {FRESH_PATH_GUIDANCE}",
-                        profile.name
+                        "stored network identity does not match the compiled profile; {FRESH_PATH_GUIDANCE}"
                     )));
                 }
                 Ok(IdentityState::Existing(
@@ -440,9 +432,6 @@ impl RedbIndexer {
                 .map_err(|err| StorageError::Database(err.to_string()))?;
             recovery_table
                 .insert(NETWORK_ID_KEY, profile.network_id.to_vec())
-                .map_err(|err| StorageError::Database(err.to_string()))?;
-            recovery_table
-                .insert(PROFILE_NAME_KEY, profile.name.as_bytes().to_vec())
                 .map_err(|err| StorageError::Database(err.to_string()))?;
         }
         write_tx
@@ -1382,15 +1371,7 @@ mod tests {
                     .to_vec(),
                 profile.network_id.to_vec()
             );
-            assert_eq!(
-                recovery
-                    .get(PROFILE_NAME_KEY)
-                    .unwrap()
-                    .unwrap()
-                    .value()
-                    .to_vec(),
-                profile.name.as_bytes().to_vec()
-            );
+            assert!(recovery.get("profile_name").unwrap().is_none());
             assert!(
                 recovery
                     .get(CANONICAL_TIP_KEY)
@@ -1414,9 +1395,12 @@ mod tests {
 
         // Mismatched non-Genesis profile parameters are rejected without
         // modifying the stored identity, and fresh-path guidance is included.
-        let alternate_json = helm_core::network::PILOT_PROFILE_JSON
-            .replace("\"max_increase\": 2", "\"max_increase\": 1");
-        let alternate = helm_core::NetworkProfile::from_json(&alternate_json).unwrap();
+        let alternate = helm_core::NetworkProfile {
+            max_increase: 1,
+            ..profile.clone()
+        }
+        .derive_identity()
+        .unwrap();
         assert_eq!(alternate.genesis_hash, profile.genesis_hash);
         assert_ne!(alternate.network_id, profile.network_id);
         let bytes_before = std::fs::read(&db_path).unwrap();
@@ -1443,15 +1427,6 @@ mod tests {
                     .value()
                     .to_vec(),
                 profile.network_id.to_vec()
-            );
-            assert_eq!(
-                recovery
-                    .get(PROFILE_NAME_KEY)
-                    .unwrap()
-                    .unwrap()
-                    .value()
-                    .to_vec(),
-                profile.name.as_bytes().to_vec()
             );
         }
         let reopened = RedbIndexer::open_experimental(&db_path, &profile).unwrap();

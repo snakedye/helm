@@ -14,7 +14,7 @@ pub mod work;
 pub use block::*;
 use const_hex as hex;
 pub use ledger::{BranchViewError, ReplayView};
-pub use network::{NetworkProfile, SupplySemantics};
+pub use network::NetworkProfile;
 pub use transaction::*;
 pub use work::{CumulativeWork, WorkError};
 

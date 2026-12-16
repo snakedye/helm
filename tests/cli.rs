@@ -12,6 +12,12 @@
 //! share one mDNS namespace, so concurrent nodes would discover and sync each
 //! other's chains even though each runs on its own port and directory.
 
+mod support;
+
+use axum::{
+    body::Bytes,
+    http::{Response, StatusCode},
+};
 use const_hex as hex;
 use helm_core::{
     Hash, Input, NetworkProfile, Output, PublicKey, SecretKey, Transaction, Version, commitment,
@@ -20,6 +26,7 @@ use helm_core::{
     sighash,
 };
 use helm_net::protocol::MempoolEntry;
+use serde::de::DeserializeOwned;
 use std::{
     fs::File,
     net::TcpListener,
@@ -29,6 +36,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use support::{HttpClient, HttpResult, JsonResponse};
 
 /// Output data used by single-key wallets, matching `helm-cli`.
 const DATA: Hash = [0; 32];
@@ -67,7 +75,7 @@ struct Node {
     child: Child,
     url: String,
     dir: tempfile::TempDir,
-    http: reqwest::blocking::Client,
+    http: HttpClient,
 }
 
 impl Node {
@@ -112,13 +120,10 @@ impl Node {
             child,
             url: format!("http://127.0.0.1:{port}"),
             dir,
-            http: reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("build HTTP client"),
+            http: HttpClient::new(port, Duration::from_secs(5)),
         };
         node.wait_until("the HTTP API is up", Duration::from_secs(30), || {
-            node.http.get(format!("{}/info", node.url)).send().is_ok()
+            node.http.get("/info").is_ok()
         });
         node
     }
@@ -146,29 +151,22 @@ impl Node {
 
     fn info(&self) -> serde_json::Value {
         self.http
-            .get(format!("{}/info", self.url))
-            .send()
-            .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.json())
+            .get("/info")
+            .and_then(success_json)
             .expect("fetch node info")
     }
 
     fn mempool(&self) -> Vec<MempoolEntry> {
         self.http
-            .get(format!("{}/mempool", self.url))
-            .send()
-            .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.json())
+            .get("/mempool")
+            .and_then(success_json)
             .expect("fetch mempool")
     }
 
     fn outputs(&self, address: Hash) -> Vec<OutputEntry> {
         self.http
-            .post(format!("{}/outputs/search", self.url))
-            .json(&Query::Addresses(vec![address]))
-            .send()
-            .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.json())
+            .post_json("/outputs/search", &Query::Addresses(vec![address]))
+            .and_then(success_json)
             .expect("search outputs")
     }
 
@@ -184,11 +182,8 @@ impl Node {
         let tx_hash = hex::decode_to_array(tx_hash.trim_start_matches("0x")).expect("tx hash hex");
         let mut entries: Vec<OutputEntry> = self
             .http
-            .post(format!("{}/outputs/search", self.url))
-            .json(&Query::TransactionID(tx_hash))
-            .send()
-            .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.json())
+            .post_json("/outputs/search", &Query::TransactionID(tx_hash))
+            .and_then(success_json)
             .expect("search transaction outputs");
         entries.sort_by_key(|entry| entry.id.index);
         entries
@@ -209,13 +204,8 @@ impl Node {
         let tx_hash = tx_hash.trim_start_matches("0x");
         let body: serde_json::Value = self
             .http
-            .get(format!(
-                "{}/transactions/0x{tx_hash}/confirmations",
-                self.url
-            ))
-            .send()
-            .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.json())
+            .get(&format!("/transactions/0x{tx_hash}/confirmations"))
+            .and_then(success_json)
             .expect("fetch confirmations");
         body["confirmations"].as_u64().expect("confirmation count")
     }
@@ -258,6 +248,18 @@ impl Drop for Node {
             }
         }
     }
+}
+
+fn success_json<T: DeserializeOwned>(response: Response<Bytes>) -> HttpResult<T> {
+    if !response.status().is_success() {
+        return Err(format!(
+            "HTTP {}: {}",
+            response.status(),
+            String::from_utf8_lossy(response.body())
+        )
+        .into());
+    }
+    Ok(response.json()?)
 }
 
 /// `helm-cli` lives in another package, so Cargo does not expose its path to
@@ -373,9 +375,10 @@ fn cli_reports_revised_supply_settlement_and_block() {
     let genesis = profile.genesis_block();
     let genesis_hash = hex::encode(profile.genesis_hash);
     let genesis_tx_hash = hex::encode(genesis.transactions[0].hash());
+    let network_name = format!("helm-cli-e2e-{}", std::process::id());
 
     let info = node.cli(&["info"]);
-    assert_eq!(field(&info, "Profile"), profile.name);
+    assert_eq!(field(&info, "Network Name"), network_name);
     assert_eq!(field(&info, "Network ID"), hex::encode(profile.network_id));
     assert_eq!(field(&info, "Genesis Hash"), genesis_hash);
     assert_eq!(field(&info, "Initial Supply"), "1000000");
@@ -389,7 +392,7 @@ fn cli_reports_revised_supply_settlement_and_block() {
 
     let supply = node.cli(&["supply"]);
     assert_eq!(field(&supply, "Tip Hash"), genesis_hash);
-    assert_eq!(field(&supply, "Profile"), profile.name);
+    assert_eq!(field(&supply, "Network Name"), network_name);
     assert_eq!(field(&supply, "Locked Supply"), "1000000");
     assert_eq!(field(&supply, "Historical Available Supply"), "0");
 
@@ -508,11 +511,9 @@ fn api_mempool_lists_pending_transactions() {
     );
     let resp = node
         .http
-        .post(format!("{}/transactions", node.url))
-        .json(&tx)
-        .send()
+        .post_json("/transactions", &tx)
         .expect("broadcast transaction");
-    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    assert_eq!(resp.status(), StatusCode::CREATED);
     let broadcast: Hash = resp.json().expect("broadcast returns the transaction hash");
     assert_eq!(broadcast, tx.hash());
 

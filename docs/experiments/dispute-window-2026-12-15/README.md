@@ -1,5 +1,7 @@
 # Height-based dispute windows under different mining cadences (#98)
 
+This page records runs from the former experiment harness.
+
 Published `dispute-window` runs for the D3 payment-channel fixture on
 `helm-revised-pilot-v1` (baseline, higher Fee demand, watchtower miss) and a
 low-Difficulty burst profile. Each case ran two local nodes, two seeded
@@ -9,7 +11,7 @@ Blocks submitted through node HTTP.
 
 ## Fixture and procedure
 
-The fixture lives in `helm-experiment/src/dispute.rs` and root test
+The fixture lives in `experiments/revised-network/src/dispute.rs` and root test
 `tests/dispute_window.rs` (experiment/test code only; no consensus changes).
 It uses the published D3 vector from `docs/research/payment-channels.md`:
 
@@ -34,24 +36,24 @@ signed Version 1 Blocks admitted by the node; update and settlement
 Transactions are also submitted through `POST /transactions` and validated
 against the node's pre-Block UTXO set and Mempool.
 
-## Commands
+## Recorded commands
 
-From the repository root after `cargo build -p helm -p helm-experiment`:
+From the repository root after `cargo build -p helm -p helm-revised-experiments`:
 
 ```bash
 BASE=docs/experiments/dispute-window-2026-12-15
 MASK=0f00000000000000000000000000000000000000000000000000000000000000
 run() {
   name=$1; profile=$2; shift 2
-  ./target/debug/helm-experiment run --scenario dispute-window \
-    --profile "$profile" --node-bin ./target/debug/helm \
+  ./target/debug/helm-revised-experiments run --scenario dispute-window \
+    --profile "$profile" --node-bin "${NODE_BIN:-./target/debug/helm}" \
     --nodes 2 --duration-secs 20 --seed 98 --repetitions 2 \
     --attempts-per-sec 16 \
     --miner "m0:5000:0.0:$MASK:max" --miner "m1:5000:0.0:$MASK:max" \
     "$@" --out "$BASE/$name"
 }
 run baseline           helm-revised-pilot-v1
-run low-difficulty-burst "file:$BASE/profiles/low-difficulty-burst.json"
+NODE_BIN=./target/low-difficulty-burst/debug/helm run low-difficulty-burst "file:$BASE/profiles/low-difficulty-burst.json"
 run higher-fee         helm-revised-pilot-v1 --fee-demand 1500
 run watchtower-miss    helm-revised-pilot-v1 --dispute-miss
 ```

@@ -1,70 +1,10 @@
-# HELM Experiment Harness
+# Revised HELM Network Experiment Archive
 
-`helm-experiment` runs isolated local multi-node experiments on revised network
-profiles, submits real signed Blocks through node admission, and retains raw
-manifests, JSONL observations comprising timestamps, candidate/canonical Blocks,
-Tip changes, errors and summaries for comparison.
+This archive documents the recorded revised-network runs and their output
+format. The experiment runner and its fixtures have been removed from the
+workspace.
 
-## Run with Docker
-
-Build the experiment image from the repository root. The `experiment` target
-packages `helm-experiment` and `helm` from the same source tree.
-
-```bash
-revision=$(git rev-parse HEAD)
-if [ -n "$(git status --porcelain)" ]; then
-  revision="$revision-dirty"
-fi
-docker build --target experiment --build-arg "HELM_BUILD_REVISION=$revision" \
-  --tag helm-experiment:local .
-```
-
-Run the smoke scenario. Each invocation runs the harness and all its nodes in
-one container over loopback. The mounted directory keeps the artifacts on the
-host and `--user` lets your account own the resulting files.
-
-```bash
-mkdir -p target/experiments
-image=$(docker image inspect --format '{{.Id}}' helm-experiment:local)
-docker run --rm --init --network none --user "$(id -u):$(id -g)" \
-  --mount "type=bind,src=$PWD/target/experiments,dst=/runs" \
-  --env "HELM_EXPERIMENT_IMAGE=$image" \
-  "$image" run --scenario smoke --duration-secs 2 --seed 7 --out /runs/smoke
-```
-
-Read `target/experiments/smoke/comparison.md` for the three default repetitions.
-Choose a fresh `--out` for each invocation. The same command accepts any scenario
-and its flags below. For a custom Network Profile, add
-`--mount "type=bind,src=$PWD/profile.json,dst=/profile.json,readonly"` before the
-image argument and pass `--profile file:/profile.json` to the harness.
-
-For a published image, use its `repository@sha256:...` reference as `image` to
-pin the image and record that reference in each manifest. Wall-clock latency
-still depends on the host and runtime. Use the same setup when comparing timings.
-
-## Run natively
-
-```bash
-cargo build --workspace
-```
-
-The harness binary is `./target/debug/helm-experiment`; `--node-bin` points to
-the `helm` binary built from the same revision.
-
-```bash
-./target/debug/helm-experiment run \
-  --scenario smoke \
-  --profile helm-revised-pilot-v1 \
-  --node-bin ./target/debug/helm \
-  --nodes 2 \
-  --duration-secs 2 \
-  --seed 7 \
-  --repetitions 3 \
-  --attempts-per-sec 4096 \
-  --out target/experiments/native-smoke
-```
-
-## Scenario options
+## Recorded scenario options
 
 - `--scenario smoke|miner-monetary|fork-recovery|dispute-window|sponsorship`.
   All five scenarios are implemented. `miner-monetary` uses the utility
@@ -80,10 +20,10 @@ the `helm` binary built from the same revision.
   exact-Mask/pool-balance offers, records claimed/rejected/unclaimed outcomes,
   and compares unsponsored, independent, equal-Difficulty, coordinated,
   conflicting, and bounds-invalid plans.
-- `--profile helm-revised-pilot-v1|file:<profile.json>` selects a distinct
-  revised experimental profile; the resolved canonical profile JSON and derived
-  `network_id`/`genesis_hash` are recorded in every manifest. `legacy` and
-  unknown profiles are rejected.
+- `--profile helm-revised-pilot-v1|file:<profile.json>` specifies the expected
+  compiled Network Profile. The harness checks the node's identity at startup
+  and records the profile, `network_id`, and `genesis_hash` in the manifest.
+  The archived runs used version 1 of the Network Identity encoding.
 - `--node-bin <path>` is the `helm` node binary. The Docker image defaults to
   its bundled binary.
 - `--nodes 2..8` (default `2`), `--duration-secs <u64>` (default `60`),
@@ -111,53 +51,21 @@ the `helm` binary built from the same revision.
   selects the `sponsorship` offer plan (default `all`).
 - `--out <run-dir>` must be fresh or empty.
 
-Per-repetition commands for the remaining comparisons use the same structure:
-
-```bash
-# miner-monetary (#96) -- published run and full command matrix:
-# docs/experiments/miner-monetary-2026-12-15/README.md
-./target/debug/helm-experiment run --scenario miner-monetary \
-  --profile helm-revised-pilot-v1 --node-bin ./target/debug/helm \
-  --nodes 2 --duration-secs 60 --seed 21 --repetitions 3 \
-  --miner miner-0:7000:0.0:0f00000000000000000000000000000000000000000000000000000000000000:max \
-  --miner miner-1:3000:0.0:0f00000000000000000000000000000000000000000000000000000000000000:50pct \
-  --out docs/experiments/miner-monetary-<run-id>
-
-# fork-recovery (#97)
-./target/debug/helm-experiment run --scenario fork-recovery \
-  --profile helm-revised-pilot-v1 --node-bin ./target/debug/helm \
-  --nodes 2 --duration-secs 60 --seed 31 --repetitions 3 \
-  --attempts-per-sec 4096 --drop-at-ms 30000 \
-  --out docs/experiments/fork-recovery-<run-id>
-
-# dispute-window (#98)
-./target/debug/helm-experiment run --scenario dispute-window \
-  --profile helm-revised-pilot-v1 --node-bin ./target/debug/helm \
-  --nodes 2 --duration-secs 60 --seed 41 --repetitions 3 \
-  --out docs/experiments/dispute-window-<run-id>
-
-# sponsorship (#99)
-./target/debug/helm-experiment run --scenario sponsorship \
-  --profile helm-revised-pilot-v1 --node-bin ./target/debug/helm \
-  --nodes 2 --duration-secs 60 --seed 51 --repetitions 3 \
-  --out docs/experiments/sponsorship-<run-id>
-```
-
 ## Isolation and lifecycle
 
-For each run the harness:
+For each recorded run the harness performed these steps:
 
 - Creates fresh `<out>/nodes/node-<i>/index.db` and `blocks.dat` paths and
   allocates distinct free loopback API and P2P ports.
 - Spawns `helm` with an explicit environment that masks inherited/ancestor
-  `.env` values (for example mining enablement and bootstrap peers), the
-  selected profile, a run-unique `HELM_NETWORK_NAME=helm-exp-<run_id>`,
+  `.env` values (for example mining enablement and bootstrap peers), a
+  run-unique `HELM_NETWORK_NAME=helm-exp-<run_id>`,
   `HELM_MDNS=false`, `HELM_PEER_DISCOVERY=explicit`, mining disabled, the
   configured outbound propagation delay, deterministic per-node keys, and logs
   under `<out>/logs/node-<i>.log`.
-- Waits until each node's `GET /info` responds with the selected profile name
-  and `network_id`; connects non-bootstrap nodes only via explicit
-  `HELM_BOOTSTRAP_MULTIADDR` / `POST /peers/dial` to node-0 within the run.
+- Checks the expected `network_id` and run-specific `network_name` on each node's first
+  successful `GET /info` response. Connects non-bootstrap nodes via explicit
+  `HELM_BOOTSTRAP_MULTIADDR` or `POST /peers/dial` to node-0 within the run.
 - On normal exit, errors, and SIGINT/SIGTERM, kills and reaps all children,
   waits for stored ports to be bindable again, and records `status` as
   `completed`, `failed`, or `aborted` in the manifest.
@@ -271,10 +179,9 @@ The cross-comparison synthesis, adverse outcomes, launch constraints, and
 epic #81 checklist mapping are in
 [`docs/reports/revised-network-findings.md`](../reports/revised-network-findings.md).
 
-Each published directory commits its README and profile inputs; raw manifests,
-observations, summaries, Block bodies, logs, and node storage are regenerated
-locally and excluded from git by `.gitignore`. Run the published commands to
-reproduce those artifacts.
+Each published directory contains its README and profile inputs. Raw manifests,
+observations, summaries, Block bodies, logs, and node storage were generated
+locally and are excluded from git.
 
 - [`miner-monetary-2026-12-15/`](miner-monetary-2026-12-15/README.md): #96
   comparison 1 (miner size/weight, cost, starting Mask, delay, Fee demand) and
@@ -298,16 +205,7 @@ reproduce those artifacts.
 ## Published smoke run
 
 [`smoke-pilot-2026-12-15/README.md`](smoke-pilot-2026-12-15/README.md)
-documents a published two-node, three-repetition smoke run produced with:
-
-```bash
-cargo build --workspace
-./target/debug/helm-experiment run \
-  --scenario smoke --profile helm-revised-pilot-v1 \
-  --node-bin ./target/debug/helm --nodes 2 --duration-secs 2 \
-  --seed 7 --repetitions 3 --attempts-per-sec 4096 \
-  --out target/experiments/smoke-pilot-2026-12-15
-```
+documents a two-node, three-repetition smoke run.
 
 The run verifies repeated isolated startup/readiness/connection, three Blocks
 per repetition, one funded payout and one confirmed transaction per repetition,
@@ -320,6 +218,5 @@ seed (7, 8, 9). Wall-clock timestamps and HTTP latencies varied (observed
 median HTTP latency 2.46–2.69 ms and maximum 104.96–107.32 ms across
 repetitions on the local loopback host); see the smoke README and regenerated
 `comparison.md`/`summary.json` for the recorded values. Raw artifacts are
-excluded from git and regenerated by the command above; the published manifests
-recorded the worktree revision with a `-dirty` suffix from the uncommitted Wave
-6 worktree.
+excluded from git as generated run data. The published manifests recorded a
+`-dirty` suffix for the uncommitted Wave 6 worktree.

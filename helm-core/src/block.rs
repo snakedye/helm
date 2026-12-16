@@ -311,26 +311,15 @@ fn merkle_root(transactions: &[Transaction], proof: &mut Vec<Leaf>) -> (bool, Tr
 
 /// Verify a proof of inclusion for a given root hash and proof.
 fn verify_proof(root: &Hash, proof: &[Leaf]) -> Option<()> {
-    let calculated_root = proof
+    let (first, siblings) = proof.split_first()?;
+    let calculated_root = siblings
         .iter()
-        .copied()
-        .reduce(|leaf_a, leaf_b| {
-            let mut hasher = Blake2s256::new();
-            match leaf_b.dir {
-                Some(Direction::Right) => {
-                    hasher.update(leaf_a.hash);
-                    hasher.update(leaf_b.hash);
-                }
-                Some(Direction::Left) => {
-                    hasher.update(leaf_b.hash);
-                    hasher.update(leaf_a.hash);
-                }
-                None => {}
-            }
-            Leaf::new(hasher.finalize().into())
-        })
-        .map(|leaf| leaf.hash)?;
-    (calculated_root.eq(root)).then_some(())
+        .fold(first.hash, |hash, sibling| match sibling.dir {
+            Some(Direction::Right) => hash_pair(hash, sibling.hash),
+            Some(Direction::Left) => hash_pair(sibling.hash, hash),
+            None => Blake2s256::digest([]).into(),
+        });
+    (calculated_root == *root).then_some(())
 }
 
 #[cfg(test)]

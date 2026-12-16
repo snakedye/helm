@@ -7,16 +7,12 @@ mod scanner;
 mod stack;
 
 use crate::ledger::Indexer;
-use crate::network::SupplySemantics;
 use blake2::Digest;
 use ed25519_dalek::Verifier;
 use op::Op;
 use serde::Serialize;
 use stack::{Stack, StackTop};
-use std::{
-    cell::OnceCell,
-    sync::{LazyLock, OnceLock},
-};
+use std::{cell::OnceCell, sync::OnceLock};
 
 use super::transaction::{Input, Output, Transaction, sighash};
 
@@ -73,74 +69,6 @@ pub const fn check_sig_script() -> &'static [u8] {
 pub const fn lutxo_covenant() -> &'static [u8] {
     use op::r#const::*;
     &[OP_FALSE, OP_LOCK_VERSION, OP_SIGHASH_ALL, OP_VERIFYSIG]
-}
-
-/// Structural classification of a Spending Condition's dependency on the
-/// Nonce-dependent Sighash or output-0 Commitment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NonceScriptClass {
-    /// The Script does not read the Sighash or output-0 Commitment.
-    Independent,
-    /// The Script ends with the supported single-signature
-    /// `OP_SIGHASH_ALL OP_VERIFYSIG` condition.
-    SingleSig,
-    /// The Script reads the Nonce-dependent Sighash or output-0 Commitment in
-    /// a form that cannot be re-signed safely by one miner key.
-    UnsupportedNonce,
-}
-
-/// Decode a Script and report whether it contains an operation that reads the
-/// Nonce-dependent Sighash or output-0 Commitment.
-pub fn script_contains_nonce_dependent(code: &[u8]) -> Result<bool, DecodeError> {
-    let ops = scanner::decode(code)?;
-    Ok(ops
-        .iter()
-        .any(|op| matches!(op, Op::SighashAll | Op::SighashOut | Op::OutComm)))
-}
-
-/// Decode a Script and classify whether a miner may safely re-sign it after
-/// Nonce selection. Pushed data bytes are never mistaken for opcodes.
-pub fn classify_nonce_script(code: &[u8]) -> Result<NonceScriptClass, DecodeError> {
-    let ops = scanner::decode(code)?;
-    if ops
-        .iter()
-        .any(|op| matches!(op, Op::SighashOut | Op::OutComm | Op::CheckMultisig(_, _)))
-    {
-        return Ok(NonceScriptClass::UnsupportedNonce);
-    }
-    let sighash_all_count = ops.iter().filter(|op| matches!(op, Op::SighashAll)).count();
-    if sighash_all_count == 0 {
-        return Ok(NonceScriptClass::Independent);
-    }
-    let check_sig_count = ops.iter().filter(|op| matches!(op, Op::CheckSig)).count();
-    let suffix = [
-        Op::SighashAll,
-        Op::PushSig,
-        Op::Swap,
-        Op::PushPk,
-        Op::CheckSig,
-        Op::PushByte(0),
-        Op::Equal,
-        Op::If,
-        Op::Err,
-        Op::EndIf,
-    ];
-    let has_supported_suffix = ops.len() >= suffix.len()
-        && (0..=ops.len() - suffix.len()).any(|start| {
-            let matches_suffix = ops[start..start + suffix.len()]
-                .iter()
-                .zip(suffix.iter())
-                .all(|(actual, expected)| actual == expected);
-            let trailing_is_safe = ops[start + suffix.len()..]
-                .iter()
-                .all(|op| matches!(op, Op::PushByte(0) | Op::Return));
-            matches_suffix && trailing_is_safe
-        });
-    if sighash_all_count == 1 && check_sig_count == 1 && has_supported_suffix {
-        Ok(NonceScriptClass::SingleSig)
-    } else {
-        Ok(NonceScriptClass::UnsupportedNonce)
-    }
 }
 
 /// A structured failure to decode Script bytecode.
@@ -284,25 +212,15 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-// Inputs signed by the same key often repeat an identical Sighash All
-// check. Retain one successful check per VM, including every operand.
-struct VerifiedSignature {
-    public_key: crate::PublicKey,
-    message: crate::Hash,
-    signature: crate::Signature,
-}
-
 /// VM runtime holding a reference to an indexer.
 pub struct Vm<'a, I> {
     input_index: usize,
     transaction: &'a Transaction,
     indexer: &'a I,
-    supply_semantics: SupplySemantics,
     // Both digests depend only on this immutable Transaction, never on the
     // current Input. Each execution still starts with a fresh stack.
     sighash_all: OnceLock<crate::Hash>,
     sighash_out: OnceLock<crate::Hash>,
-    verified: OnceLock<VerifiedSignature>,
 }
 
 /// Represents a value on the VM stack.
@@ -401,32 +319,19 @@ impl Default for OwnedStackValue {
 type VmStack<'a> = Stack<StackValue<'a>>;
 
 impl<'a, I: Indexer> Vm<'a, I> {
-    /// Create a VM using the profile's branch-relative supply semantics.
-    pub fn with_supply_semantics(
-        indexer: &'a I,
-        input_index: usize,
-        transaction: &'a Transaction,
-        supply_semantics: SupplySemantics,
-    ) -> Self {
+    /// Create a VM for an Input, using the Indexer as its branch view.
+    pub fn new(indexer: &'a I, input_index: usize, transaction: &'a Transaction) -> Self {
         Vm {
             indexer,
             input_index,
             transaction,
-            supply_semantics,
             sighash_all: OnceLock::new(),
             sighash_out: OnceLock::new(),
-            verified: OnceLock::new(),
         }
     }
 
     fn get_input(&self) -> &Input {
         &self.transaction.inputs[self.input_index]
-    }
-
-    fn supply_value(&self, metadata: &crate::ledger::BlockMetadata) -> u64 {
-        match self.supply_semantics {
-            SupplySemantics::OutsideMintPool => metadata.outside_pool,
-        }
     }
 
     fn get_outputs(&self) -> &[Output] {
@@ -439,6 +344,103 @@ impl<'a, I: Indexer> Vm<'a, I> {
         top: StackTop,
     ) -> Result<(StackValue<'s>, StackTop), ExecError> {
         stack.pop(top).ok_or_else(|| ExecError::new(op, stack, top))
+    }
+
+    fn pop_pair<'s>(
+        op: Op<'_>,
+        stack: &VmStack<'s>,
+        top: StackTop,
+    ) -> Result<(StackValue<'s>, StackValue<'s>, StackTop), ExecError> {
+        let (right, parent) = Self::pop_stack(op, stack, top)?;
+        let (left, parent) = Self::pop_stack(op, stack, parent)?;
+        Ok((left, right, parent))
+    }
+
+    fn pop_integers(
+        op: Op<'_>,
+        stack: &VmStack<'_>,
+        top: StackTop,
+    ) -> Result<(u64, u64, StackTop), ExecError> {
+        let (left, right, parent) = Self::pop_pair(op, stack, top)?;
+        let (Ok(left), Ok(right)) = (left.try_into(), right.try_into()) else {
+            return Err(ExecError::new(op, stack, top));
+        };
+        Ok((left, right, parent))
+    }
+
+    fn pop_bytes<'s>(
+        op: Op<'_>,
+        stack: &VmStack<'s>,
+        top: StackTop,
+        cursor: &mut StackTop,
+    ) -> Result<&'s [u8], ExecError> {
+        let (value, parent) = Self::pop_stack(op, stack, *cursor)?;
+        let StackValue::Bytes(bytes) = value else {
+            return Err(ExecError::new(op, stack, top));
+        };
+        *cursor = parent;
+        Ok(bytes)
+    }
+
+    fn check_multisig(
+        m: u8,
+        n: u8,
+        stack: &VmStack<'_>,
+        top: StackTop,
+        spent_commitment: impl FnOnce() -> Result<crate::Hash, ExecError>,
+    ) -> Result<(bool, StackTop), ExecError> {
+        let op = Op::CheckMultisig(m, n);
+        let error = || ExecError::new(op, stack, top);
+        if m == 0 || m > n {
+            return Err(error());
+        }
+
+        // From bottom to top: sighash, ascending keys, signatures in key order.
+        let mut parent = top;
+        let mut pop_bytes = || Self::pop_bytes(op, stack, top, &mut parent);
+
+        let mut signatures = Vec::with_capacity(m as usize);
+        for _ in 0..m {
+            let signature = pop_bytes()?;
+            if signature.len() != 64 {
+                return Err(error());
+            }
+            signatures.push(signature);
+        }
+        let mut keys: Vec<&[u8; 32]> = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            keys.push(pop_bytes()?.try_into().map_err(|_| error())?);
+        }
+        keys.reverse();
+
+        let sighash = pop_bytes()?;
+        if sighash.len() != 32 || keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(error());
+        }
+
+        let commitment = spent_commitment()?;
+        let mut hasher = blake2::Blake2s256::new();
+        for &key in &keys {
+            hasher.update(key);
+        }
+        let supplied: [u8; 32] = hasher.finalize().into();
+        if supplied != commitment {
+            return Ok((false, parent));
+        }
+
+        // Walk the remaining keys in order so a signer can match only once.
+        let mut remaining = keys.into_iter();
+        for signature in signatures.into_iter().rev() {
+            let signature = ed25519_dalek::Signature::from_slice(signature).map_err(|_| error())?;
+            let matched = remaining.any(|key| {
+                ed25519_dalek::VerifyingKey::from_bytes(key)
+                    .is_ok_and(|key| key.verify(sighash, &signature).is_ok())
+            });
+            if !matched {
+                return Ok((false, parent));
+            }
+        }
+        Ok((true, parent))
     }
 
     fn indexed_output(
@@ -468,42 +470,16 @@ impl<'a, I: Indexer> Vm<'a, I> {
         Ok(result)
     }
 
-    /// Validation already resolved the spent Output. Decode fixed Scripts
-    /// once, while still fully decoding user Scripts before execution.
+    /// Execute a Script for validation using the resolved spent Output.
     pub(crate) fn verify_input(
         &mut self,
         index: usize,
         utxo: &Output,
         code: &[u8],
     ) -> Result<(), ExecError> {
-        static LUTXO: LazyLock<scanner::Ops<'static>> =
-            LazyLock::new(|| scanner::decode(lutxo_covenant()).unwrap());
-        static SINGLE_KEY: LazyLock<scanner::Ops<'static>> =
-            LazyLock::new(|| scanner::decode(p2pkh()).unwrap());
-        static WITNESS: LazyLock<scanner::Ops<'static>> =
-            LazyLock::new(|| scanner::decode(p2wsh()).unwrap());
-        let decoded;
-        let ops: &[Op<'_>] = if code == lutxo_covenant() {
-            &LUTXO
-        } else if code == p2pkh() {
-            &SINGLE_KEY
-        } else if code == p2wsh() {
-            &WITNESS
-        } else {
-            decoded = scanner::decode(code).map_err(ExecError::decode)?;
-            &decoded
-        };
+        let ops = scanner::decode(code).map_err(ExecError::decode)?;
         self.input_index = index;
-        // Make room when switching signers, e.g. after the LUTXO Input.
-        // OP_CHECKSIG still compares all three actual stack operands.
-        if self
-            .verified
-            .get()
-            .is_some_and(|check| check.public_key != self.get_input().public_key)
-        {
-            self.verified.take();
-        }
-        self.exec(ops, Some(utxo), None)
+        self.exec(&ops, Some(utxo), None)
     }
 
     fn exec(
@@ -554,92 +530,90 @@ impl<'a, I: Indexer> Vm<'a, I> {
         let mut top = StackTop::default();
         let mut iter = ops.iter().copied();
         while let Some(op) = iter.next() {
-            match op {
+            top = match op {
                 // Stack manipulation
                 Op::Dup => {
                     let (value, _) = Self::pop_stack(op, &stack, top)?;
-                    top = stack.push(top, value);
+                    stack.push(top, value)
                 }
                 Op::Drop => {
                     let (_, parent) = Self::pop_stack(op, &stack, top)?;
-                    top = parent;
+                    parent
                 }
                 Op::Swap => {
-                    // swap top two elements
-                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    let swapped = stack.push(parent2, a);
-                    top = stack.push(swapped, b);
+                    let (left, right, parent) = Self::pop_pair(op, &stack, top)?;
+                    let swapped = stack.push(parent, right);
+                    stack.push(swapped, left)
                 }
 
                 // Immediate pushes
-                Op::PushU32(n) => top = stack.push(top, n.into()),
-                Op::PushByte(b) => top = stack.push(top, b.into()),
-                Op::PushBytes(bytes) => top = stack.push(top, bytes.into()),
+                Op::PushU32(n) => stack.push(top, n.into()),
+                Op::PushByte(b) => stack.push(top, b.into()),
+                Op::PushBytes(bytes) => stack.push(top, bytes.into()),
 
                 Op::ReadByte => {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
                     let [byte] = value
                         .read_prefix()
                         .ok_or_else(|| ExecError::new(op, &stack, top))?;
-                    top = stack.push(parent, byte.into());
+                    stack.push(parent, byte.into())
                 }
                 Op::ReadU32 => {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
                     let bytes = value
                         .read_prefix()
                         .ok_or_else(|| ExecError::new(op, &stack, top))?;
-                    top = stack.push(parent, u32::from_be_bytes(bytes).into());
+                    stack.push(parent, u32::from_be_bytes(bytes).into())
                 }
                 Op::ReadU64 => {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
                     let bytes = value
                         .read_prefix()
                         .ok_or_else(|| ExecError::new(op, &stack, top))?;
-                    top = stack.push(parent, u64::from_be_bytes(bytes).into());
+                    stack.push(parent, u64::from_be_bytes(bytes).into())
                 }
 
                 // Spent output introspection
                 Op::SelfAmt => {
                     let utxo = spent_output(op, &stack, top)?;
-                    top = stack.push(top, utxo.amount.into());
+                    stack.push(top, utxo.amount.into())
                 }
                 Op::SelfData => {
                     let utxo = spent_output(op, &stack, top)?;
-                    top = stack.push(top, StackValue::Bytes(&utxo.data));
+                    stack.push(top, StackValue::Bytes(&utxo.data))
                 }
                 Op::SelfComm => {
                     let utxo = spent_output(op, &stack, top)?;
-                    top = stack.push(top, StackValue::Bytes(&utxo.commitment));
+                    stack.push(top, StackValue::Bytes(&utxo.commitment))
                 }
                 Op::SelfVersion => {
                     let utxo = spent_output(op, &stack, top)?;
-                    top = stack.push(top, StackValue::U8(utxo.version.inner()));
+                    stack.push(top, StackValue::U8(utxo.version.inner()))
                 }
 
                 // These opcodes pop an index from the stack at runtime and then
                 // push data from the referenced output.
                 Op::OutAmt => {
                     let (output, parent) = self.indexed_output(op, &stack, top)?;
-                    top = stack.push(parent, output.amount.into());
+                    stack.push(parent, output.amount.into())
                 }
                 Op::OutData => {
                     let (output, parent) = self.indexed_output(op, &stack, top)?;
-                    top = stack.push(parent, StackValue::Bytes(&output.data));
+                    stack.push(parent, StackValue::Bytes(&output.data))
                 }
                 Op::OutComm => {
                     let (output, parent) = self.indexed_output(op, &stack, top)?;
-                    top = stack.push(parent, StackValue::Bytes(&output.commitment));
+                    stack.push(parent, StackValue::Bytes(&output.commitment))
                 }
                 Op::OutVersion => {
                     let (output, parent) = self.indexed_output(op, &stack, top)?;
-                    top = stack.push(parent, StackValue::U8(output.version.inner()));
+                    stack.push(parent, StackValue::U8(output.version.inner()))
                 }
                 Op::OutCount => {
                     // Push the number of outputs as a U32 so the full
                     // supported range, including 256, is representable.
                     let count = self.get_outputs().len() as u32;
-                    top = stack.push(top, StackValue::U32(count));
+                    stack.push(top, StackValue::U32(count))
                 }
                 // Chain state. `Height`/`Supply` read the validation context
                 // block (candidate parent or canonical Tip); `SelfHeight`/
@@ -649,23 +623,23 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     let supply = self
                         .indexer
                         .get_last_block_metadata()
-                        .map_or(0, |meta| self.supply_value(&meta));
-                    top = stack.push(top, supply.into());
+                        .map_or(0, |meta| meta.outside_pool);
+                    stack.push(top, supply.into())
                 }
                 Op::SelfSupply => {
                     let supply = self
                         .indexer
                         .get_block_from_output(&self.get_input().output_id)
                         .and_then(|hash| self.indexer.get_block_metadata(&hash))
-                        .map_or(0, |meta| self.supply_value(&meta));
-                    top = stack.push(top, supply.into());
+                        .map_or(0, |meta| meta.outside_pool);
+                    stack.push(top, supply.into())
                 }
                 Op::Height => {
                     let height = self
                         .indexer
                         .get_last_block_metadata()
                         .map_or(0, |meta| meta.height);
-                    top = stack.push(top, height.into());
+                    stack.push(top, height.into())
                 }
                 Op::SelfHeight => {
                     let height = self
@@ -673,60 +647,31 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .get_block_from_output(&self.get_input().output_id)
                         .and_then(|hash| self.indexer.get_block_metadata(&hash))
                         .map_or(0, |meta| meta.height);
-                    top = stack.push(top, height.into());
+                    stack.push(top, height.into())
                 }
 
-                Op::PushPk => {
-                    top = stack.push(top, self.get_input().public_key.as_slice().into());
-                }
-                Op::PushSig => {
-                    top = stack.push(top, self.get_input().signature.as_slice().into());
-                }
-                Op::PushWitness => {
-                    top = stack.push(top, self.get_input().witness.as_slice().into());
-                }
+                Op::PushPk => stack.push(top, self.get_input().public_key.as_slice().into()),
+                Op::PushSig => stack.push(top, self.get_input().signature.as_slice().into()),
+                Op::PushWitness => stack.push(top, self.get_input().witness.as_slice().into()),
                 Op::SighashAll => {
                     let hash = self
                         .sighash_all
                         .get_or_init(|| self.transaction.sighash_all());
-                    top = stack.push(top, StackValue::Bytes(hash));
+                    stack.push(top, StackValue::Bytes(hash))
                 }
                 Op::SighashOut => {
                     let hash = self
                         .sighash_out
                         .get_or_init(|| sighash([], &self.transaction.outputs));
-                    top = stack.push(top, StackValue::Bytes(hash));
+                    stack.push(top, StackValue::Bytes(hash))
                 }
 
                 // Crypto & hashing
                 Op::CheckSig => {
-                    // Pops pk, message, and sig (top is pk, next is the message, then sig)
-                    let (pk_val, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let pk = match pk_val {
-                        StackValue::Bytes(pk) => pk,
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    };
-
-                    let (sighash_val, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    let sighash = match sighash_val {
-                        StackValue::Bytes(sighash) => sighash,
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    };
-
-                    let (sig_val, parent3) = Self::pop_stack(op, &stack, parent2)?;
-                    let sig = match sig_val {
-                        StackValue::Bytes(sig) => sig,
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    };
-
-                    if let Some(verified) = self.verified.get()
-                        && pk == verified.public_key
-                        && sighash == verified.message
-                        && sig == verified.signature
-                    {
-                        top = stack.push(parent3, true.into());
-                        continue;
-                    }
+                    let mut parent = top;
+                    let pk = Self::pop_bytes(op, &stack, top, &mut parent)?;
+                    let sighash = Self::pop_bytes(op, &stack, top, &mut parent)?;
+                    let sig = Self::pop_bytes(op, &stack, top, &mut parent)?;
 
                     let signature = ed25519_dalek::Signature::from_slice(sig)
                         .map_err(|_| ExecError::new(op, &stack, top))?;
@@ -736,102 +681,13 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .map_err(|_| ExecError::new(op, &stack, top))?;
 
                     let result = verifying_key.verify(sighash, &signature).is_ok();
-                    if result && let Ok(message) = sighash.try_into() {
-                        self.verified.get_or_init(|| VerifiedSignature {
-                            public_key: pubkey_bytes,
-                            message,
-                            signature: signature.to_bytes(),
-                        });
-                    }
-                    top = stack.push(parent3, result.into());
+                    stack.push(parent, result.into())
                 }
                 Op::CheckMultisig(m, n) => {
-                    let m = m as usize;
-                    let n = n as usize;
-                    if m == 0 || n == 0 || m > n {
-                        return Err(ExecError::new(op, &stack, top));
-                    }
-
-                    // The script is responsible for supplying every operand. The
-                    // stack, from bottom to top, is:
-                    //
-                    //     sighash, pk_1..pk_n, sig_1..sig_m
-                    //
-                    // Keys and signatures are ordered by the script.
-                    let mut current = top;
-                    let mut signatures: Vec<&[u8]> = Vec::with_capacity(m);
-                    for _ in 0..m {
-                        let (value, parent) = Self::pop_stack(op, &stack, current)?;
-                        let signature = match value {
-                            StackValue::Bytes(bytes) if bytes.len() == 64 => bytes,
-                            _ => return Err(ExecError::new(op, &stack, top)),
-                        };
-                        signatures.push(signature);
-                        current = parent;
-                    }
-                    signatures.reverse();
-
-                    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        let (value, parent) = Self::pop_stack(op, &stack, current)?;
-                        let key = match value {
-                            StackValue::Bytes(bytes) if bytes.len() == 32 => {
-                                let mut key = [0u8; 32];
-                                key.copy_from_slice(bytes);
-                                key
-                            }
-                            _ => return Err(ExecError::new(op, &stack, top)),
-                        };
-                        keys.push(key);
-                        current = parent;
-                    }
-                    keys.reverse();
-
-                    let (sighash_val, parent) = Self::pop_stack(op, &stack, current)?;
-                    let sighash = match sighash_val {
-                        StackValue::Bytes(bytes) if bytes.len() == 32 => {
-                            let mut hash = [0u8; 32];
-                            hash.copy_from_slice(bytes);
-                            hash
-                        }
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    };
-
-                    // Distinct, strictly ascending keys keep one signer from
-                    // satisfying more than one signature slot.
-                    if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
-                        return Err(ExecError::new(op, &stack, top));
-                    }
-
-                    // The stacked key list must match the key commitment of the
-                    // output being spent.
-                    let commitment = *spent_output(op, &stack, top)?.address();
-                    let mut hasher = blake2::Blake2s256::new();
-                    for key in &keys {
-                        hasher.update(key);
-                    }
-                    let supplied: [u8; 32] = hasher.finalize().into();
-
-                    let mut verified = supplied == commitment;
-                    if verified {
-                        let mut remaining = keys.iter();
-                        'signatures: for signature in &signatures {
-                            let signature = ed25519_dalek::Signature::from_slice(signature)
-                                .map_err(|_| ExecError::new(op, &stack, top))?;
-                            for key in remaining.by_ref() {
-                                if let Ok(verifying_key) =
-                                    ed25519_dalek::VerifyingKey::from_bytes(key)
-                                    && verifying_key.verify(&sighash, &signature).is_ok()
-                                {
-                                    continue 'signatures;
-                                }
-                            }
-                            verified = false;
-                            break;
-                        }
-                    }
-
-                    top = stack.push(parent, verified.into());
+                    let (verified, parent) = Self::check_multisig(m, n, &stack, top, || {
+                        Ok(*spent_output(op, &stack, top)?.address())
+                    })?;
+                    stack.push(parent, verified.into())
                 }
                 Op::HashB2 => {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
@@ -839,49 +695,37 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         value.with_bytes(|bytes| blake2::Blake2s256::digest(bytes).into());
                     let bytes = allocate_bytes(hash.len());
                     bytes.copy_from_slice(&hash);
-                    top = stack.push(parent, StackValue::Bytes(bytes));
+                    stack.push(parent, StackValue::Bytes(bytes))
                 }
 
                 // Comparisons / arithmetic
                 Op::Equal => {
-                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    // Integer values compare numerically across their widths,
-                    // so widening OP_OUT_COUNT from U8 to U32 does not break
-                    // Scripts that compare it with a byte-sized immediate.
-                    let numeric = match (a.try_into(), b.try_into()) {
-                        (Ok::<u64, _>(a), Ok::<u64, _>(b)) => Some(a == b),
-                        _ => None,
+                    let (left, right, parent) = Self::pop_pair(op, &stack, top)?;
+                    // Integer values compare numerically across their widths.
+                    let equal = match (left.try_into(), right.try_into()) {
+                        (Ok::<u64, _>(left), Ok::<u64, _>(right)) => left == right,
+                        _ => left == right,
                     };
-                    let res = numeric.unwrap_or(a == b) as u8;
-                    top = stack.push(parent2, res.into());
+                    stack.push(parent, equal.into())
                 }
-                // Pops a,b pushes 1 if b>a (consistent with earlier spec)
                 Op::Greater => {
-                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    match (a.try_into(), b.try_into()) {
-                        (Ok(a), Ok::<u64, _>(b)) => {
-                            let res = (b > a) as u8;
-                            top = stack.push(parent2, res.into());
-                        }
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    }
+                    let (left, right, parent) = Self::pop_integers(op, &stack, top)?;
+                    stack.push(parent, (left > right).into())
                 }
                 Op::Cat => {
-                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    let len = a.with_bytes(|bytes| bytes.len()) + b.with_bytes(|bytes| bytes.len());
+                    let (suffix, prefix, parent) = Self::pop_pair(op, &stack, top)?;
+                    let len = prefix.with_bytes(|bytes| bytes.len())
+                        + suffix.with_bytes(|bytes| bytes.len());
                     if len > MAX_VALUE_SIZE {
                         return Err(ExecError::new(op, &stack, top));
                     }
                     let bytes = allocate_bytes(len);
-                    let split = a.with_bytes(|value| {
+                    let split = prefix.with_bytes(|value| {
                         bytes[..value.len()].copy_from_slice(value);
                         value.len()
                     });
-                    b.with_bytes(|value| bytes[split..].copy_from_slice(value));
-                    top = stack.push(parent2, StackValue::Stream { bytes, source: top });
+                    suffix.with_bytes(|value| bytes[split..].copy_from_slice(value));
+                    stack.push(parent, StackValue::Stream { bytes, source: top })
                 }
                 Op::Split(index) => {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
@@ -893,27 +737,15 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .split_at_checked(index as usize)
                         .ok_or_else(|| ExecError::new(op, &stack, top))?;
                     let left = stack.push(parent, left.into());
-                    top = stack.push(left, right.into());
+                    stack.push(left, right.into())
                 }
                 Op::Add => {
-                    // Pops a,b pushes b+a
-                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    let sum = match (a.try_into(), b.try_into()) {
-                        (Ok(a), Ok::<u64, _>(b)) => b.wrapping_add(a),
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    };
-                    top = stack.push(parent2, sum.into());
+                    let (left, right, parent) = Self::pop_integers(op, &stack, top)?;
+                    stack.push(parent, left.wrapping_add(right).into())
                 }
                 Op::Sub => {
-                    // Pops a,b pushes b-a
-                    let (a, parent1) = Self::pop_stack(op, &stack, top)?;
-                    let (b, parent2) = Self::pop_stack(op, &stack, parent1)?;
-                    let diff = match (a.try_into(), b.try_into()) {
-                        (Ok(a), Ok::<u64, _>(b)) => b.wrapping_sub(a),
-                        _ => return Err(ExecError::new(op, &stack, top)),
-                    };
-                    top = stack.push(parent2, diff.into());
+                    let (left, right, parent) = Self::pop_integers(op, &stack, top)?;
+                    stack.push(parent, left.wrapping_sub(right).into())
                 }
 
                 // OP_VERIFY expands to OP_ERR on failed verification.
@@ -924,13 +756,14 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     match cond {
                         StackValue::U32(0) | StackValue::U8(0) => {
                             iter.by_ref().find(|&op| op == Op::EndIf);
+                            top
                         }
                         StackValue::Bytes(_) => return Err(ExecError::new(op, &stack, top)),
-                        _ => top = parent,
+                        _ => parent,
                     }
                 }
-                Op::EndIf => {}
-            }
+                Op::EndIf => top,
+            };
         }
         if let Some(result) = result
             && let Some((value, _)) = stack.pop(top)
@@ -1018,19 +851,6 @@ mod tests {
         }
     }
 
-    fn create_vm<'a, I: Indexer>(
-        indexer: &'a I,
-        input: usize,
-        transaction: &'a Transaction,
-    ) -> Vm<'a, I> {
-        Vm::with_supply_semantics(
-            indexer,
-            input,
-            transaction,
-            SupplySemantics::OutsideMintPool,
-        )
-    }
-
     #[test]
     fn input_verification_shares_only_transaction_digests() {
         let indexer = MockLedger::default();
@@ -1043,7 +863,7 @@ mod tests {
                 .unwrap(),
         );
         tx.outputs.push(Output::new_v1(42, &[1; 32], &[9; 32]));
-        let mut vm = create_vm(&indexer, 0, &tx);
+        let mut vm = Vm::new(&indexer, 0, &tx);
 
         for (index, input) in tx.inputs.iter().enumerate() {
             let utxo = Output::new_v2(1, &[0; 32], &input.public_key);
@@ -1080,7 +900,7 @@ mod tests {
     fn test_op_false() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_FALSE];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(0)));
     }
@@ -1089,7 +909,7 @@ mod tests {
     fn test_op_true() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_TRUE];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
     }
@@ -1098,7 +918,7 @@ mod tests {
     fn test_op_dup() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 123, OP_DUP, OP_ADD];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(246)));
     }
@@ -1107,7 +927,7 @@ mod tests {
     fn test_op_drop() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 123, OP_PUSH_BYTE, 200, OP_DROP];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(123)));
     }
@@ -1116,7 +936,7 @@ mod tests {
     fn test_op_swap() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 200, OP_PUSH_BYTE, 123, OP_SWAP];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(200)));
     }
@@ -1125,7 +945,7 @@ mod tests {
     fn test_op_push_u32() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let val = 12345u32.to_le_bytes();
         let code = [OP_PUSH_U32, val[0], val[1], val[2], val[3]];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U32(12345)));
@@ -1135,7 +955,7 @@ mod tests {
     fn test_op_push_byte() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let val = 100u8;
         let code = [OP_PUSH_BYTE, val];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(val)));
@@ -1159,7 +979,7 @@ mod tests {
         indexer.utxos.insert(output_id, utxo);
 
         let transaction = Transaction::new(vec![input], vec![]);
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_SELF_AMT];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(100)));
     }
@@ -1185,7 +1005,7 @@ mod tests {
         indexer.utxos.insert(output_id, utxo);
 
         let transaction = Transaction::new(vec![input], vec![]);
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_SELF_DATA, OP_DUP, OP_EQUAL];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
     }
@@ -1212,7 +1032,7 @@ mod tests {
 
         let new_outputs = vec![output];
         let transaction = Transaction::new(vec![input], new_outputs);
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_SELF_COMM, OP_DUP, OP_EQUAL];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
 
@@ -1238,7 +1058,7 @@ mod tests {
         indexer.utxos.insert(output_id, utxo);
 
         let transaction = Transaction::new(vec![input], vec![]);
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_SELF_VERSION];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(2)));
     }
@@ -1258,7 +1078,7 @@ mod tests {
         let mut transaction = default_transaction();
         transaction.outputs.push(output);
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         // Push index then call the opcode which will pop it at runtime.
         let code = [OP_PUSH_BYTE, 0, OP_OUT_AMT];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(200)));
@@ -1281,7 +1101,7 @@ mod tests {
         let mut transaction = default_transaction();
         transaction.outputs.push(output);
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Push index then call the opcode which will pop it and push the data.
         let code = [OP_PUSH_BYTE, 0, OP_OUT_DATA, OP_DUP, OP_EQUAL];
@@ -1305,7 +1125,7 @@ mod tests {
         let mut transaction = default_transaction();
         transaction.outputs.push(output);
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Push index then call the opcode which will pop it and push the commitment.
         let code = [OP_PUSH_BYTE, 0, OP_OUT_COMM, OP_DUP, OP_EQUAL];
@@ -1329,7 +1149,7 @@ mod tests {
             data: [0; 32],
         });
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 0, OP_OUT_VERSION];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(3)));
         let code = [OP_PUSH_BYTE, 1, OP_OUT_VERSION];
@@ -1346,7 +1166,7 @@ mod tests {
             commitment: [0; 32],
             data: [0; 32],
         });
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let out_of_range = [OP_PUSH_BYTE, 1, OP_OUT_VERSION];
         assert!(vm.run(&out_of_range).is_err());
@@ -1385,7 +1205,7 @@ mod tests {
             commitment: [0; 32],
             data: [0; 32],
         });
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Output 0 has the spent UTXO's version (2).
         let code = [OP_PUSH_BYTE, 0, OP_LOCK_VERSION, OP_TRUE];
@@ -1431,7 +1251,7 @@ mod tests {
         transaction.outputs.push(output_a);
         transaction.outputs.push(output_b);
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // OP_OUT_COUNT should push the number of outputs (2) as a U32.
         let code = [OP_OUT_COUNT];
@@ -1464,7 +1284,7 @@ mod tests {
             ..Default::default()
         };
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [OP_PUSH_SUPPLY];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(100_000)));
@@ -1476,7 +1296,7 @@ mod tests {
     fn test_op_supply_height_none() {
         let indexer = MockLedger::default(); // No block_meta
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [OP_PUSH_SUPPLY];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(0)));
@@ -1525,7 +1345,7 @@ mod tests {
         indexer.utxos.insert(output_id, utxo);
 
         let transaction = Transaction::new(vec![input], vec![]);
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [OP_SELF_SUPPLY];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(100_000)));
@@ -1580,7 +1400,7 @@ mod tests {
         };
         let transaction = default_transaction();
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         assert_eq!(vm.run(&[OP_PUSH_SUPPLY]), Ok(OwnedStackValue::U64(50_000)));
         assert_eq!(vm.run(&[OP_SELF_SUPPLY]), Ok(OwnedStackValue::U64(12_345)));
         assert_eq!(vm.run(&[OP_PUSH_HEIGHT]), Ok(OwnedStackValue::U32(7)));
@@ -1601,7 +1421,7 @@ mod tests {
             outputs: vec![],
         };
         let indexer = MockLedger::default();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [OP_PUSH_PK, OP_DUP, OP_EQUAL];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
@@ -1622,7 +1442,7 @@ mod tests {
             outputs: vec![],
         };
         let indexer = MockLedger::default();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [OP_PUSH_SIG, OP_DUP, OP_EQUAL];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
@@ -1647,7 +1467,7 @@ mod tests {
         };
 
         let indexer = MockLedger::default();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = check_sig_script();
         assert_eq!(vm.run(code), Ok(OwnedStackValue::U8(0)));
     }
@@ -1656,7 +1476,7 @@ mod tests {
     fn repeated_checksig_requires_all_three_operands_to_match() {
         let ledger = MockLedger::default();
         let tx = default_transaction();
-        let vm = create_vm(&ledger, 0, &tx);
+        let vm = Vm::new(&ledger, 0, &tx);
         let key = SigningKey::from_bytes(&[1; 32]);
         let pk = key.verifying_key().to_bytes();
         let msg = [7; 32];
@@ -1702,7 +1522,7 @@ mod tests {
         };
 
         let indexer = MockLedger::default();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = check_sig_script();
         assert_eq!(vm.run(code).unwrap_err().code, OP_ERR);
     }
@@ -1730,7 +1550,7 @@ mod tests {
         };
         let mut indexer = MockLedger::default();
         indexer.utxos.insert(output_id, output);
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [OP_SELF_DATA, OP_HASH_B2, OP_SELF_COMM, OP_EQUAL];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
@@ -1740,7 +1560,7 @@ mod tests {
     fn test_op_equal() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 123, OP_PUSH_BYTE, 123, OP_EQUAL];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
 
@@ -1755,7 +1575,7 @@ mod tests {
     fn test_op_greater() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // b > a -> 456 > 123
         let code = [OP_PUSH_BYTE, 200, OP_PUSH_BYTE, 123, OP_GREATER];
@@ -1774,7 +1594,7 @@ mod tests {
     fn test_op_add() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let val1 = 10u32.to_le_bytes();
         let val2 = 20u32.to_le_bytes();
         let code = [
@@ -1797,7 +1617,7 @@ mod tests {
     fn test_op_sub() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 30, OP_PUSH_BYTE, 10, OP_SUB];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U64(20)));
     }
@@ -1806,7 +1626,7 @@ mod tests {
     fn test_op_verify_ok() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 1, OP_VERIFY, OP_TRUE];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(1)));
     }
@@ -1815,7 +1635,7 @@ mod tests {
     fn test_op_verify_fail() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 0, OP_VERIFY, OP_TRUE];
         assert!(vm.run(&code).is_err());
     }
@@ -1824,7 +1644,7 @@ mod tests {
     fn test_op_err() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let res = vm.run(&[OP_ERR]);
         assert_eq!(res.unwrap_err().code, OP_ERR);
@@ -1834,7 +1654,7 @@ mod tests {
     fn test_op_return() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let code = [OP_PUSH_BYTE, 200, OP_RETURN, OP_TRUE];
         assert_eq!(vm.run(&code), Ok(OwnedStackValue::U8(200)));
     }
@@ -1846,7 +1666,7 @@ mod tests {
 
         let transaction = default_transaction();
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Condition is 1, so OP_TRUE is executed
         let val = 1u8;
@@ -1892,7 +1712,7 @@ mod tests {
             outputs: vec![],
         };
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let script = p2pkh();
 
         assert_eq!(vm.run(script), Ok(OwnedStackValue::U8(0)));
@@ -1922,7 +1742,7 @@ mod tests {
             outputs: vec![],
         };
 
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
         let script = p2pkh();
 
         assert_eq!(vm.run(script).unwrap_err().code, OP_ERR);
@@ -1932,7 +1752,7 @@ mod tests {
     fn test_op_cat() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [
             OP_PUSH_BYTE,
@@ -1948,7 +1768,7 @@ mod tests {
     fn test_op_cat_preserves_stream_comparisons() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let duplicated = [OP_TRUE, OP_FALSE, OP_CAT, OP_DUP, OP_EQUAL];
         assert_eq!(vm.run(&duplicated), Ok(OwnedStackValue::U8(1)));
@@ -1966,7 +1786,7 @@ mod tests {
     fn stack_slices_survive_inline_and_heap_byte_storage() {
         let indexer = MockLedger::default();
         let tx = default_transaction();
-        let vm = create_vm(&indexer, 0, &tx);
+        let vm = Vm::new(&indexer, 0, &tx);
         let mut code = vec![OP_PUSH_BYTES, 64];
         code.extend([9; 64]);
         code.extend([
@@ -1980,7 +1800,7 @@ mod tests {
     fn test_op_cat_dos_attack() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Create a script that continuously pushes onto the stack and concatenates
         let mut code = vec![];
@@ -2000,7 +1820,7 @@ mod tests {
         let mut transaction = default_transaction();
         let witness_data = [0x01, 0x02, 0x03, 0x04];
         transaction.inputs[0].witness = witness_data.to_vec();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let result = vm.run(&[OP_PUSH_WITNESS]);
         assert_eq!(result, Ok(OwnedStackValue::Bytes(witness_data.to_vec())));
@@ -2012,7 +1832,7 @@ mod tests {
         let mut transaction = default_transaction();
         let witness_data = [0x01, 0x02, 0x03, 0x04];
         transaction.inputs[0].witness = witness_data.to_vec();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let result = vm.run(&[OP_PUSH_WITNESS, OP_SPLIT, 2]);
         assert_eq!(result, Ok(OwnedStackValue::Bytes(vec![0x03, 0x04])));
@@ -2021,7 +1841,7 @@ mod tests {
     fn test_op_read_u32() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let data = 12345678u32.to_le_bytes();
         let code = [
@@ -2045,7 +1865,7 @@ mod tests {
     fn test_op_read_u64() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let code = [
             OP_PUSH_U32,
@@ -2065,7 +1885,7 @@ mod tests {
     fn test_op_read_byte() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let data = [0xAB];
         let code = [OP_PUSH_BYTE, data[0], OP_READ_BYTE];
@@ -2077,7 +1897,7 @@ mod tests {
     fn test_truncated_checkmultisig_fails_execution() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let missing_n = [OP_SIGHASH_ALL, OP_CHECKMULTISIG, 2];
         let missing_both = [OP_SIGHASH_ALL, OP_CHECKMULTISIG];
@@ -2090,7 +1910,7 @@ mod tests {
     fn test_unknown_opcode_fails_execution() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Unknown bytes fail the script rather than ending it successfully.
         assert!(vm.run(&[0x99]).is_err());
@@ -2103,7 +1923,7 @@ mod tests {
     fn test_truncated_instruction_returns_a_decode_error() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         let error = vm.run(&[OP_PUSH_U32, 1]).unwrap_err();
         assert_eq!(
@@ -2118,7 +1938,7 @@ mod tests {
     fn test_truncated_instruction_after_return_is_rejected() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // Decoding checks the whole Script before execution, so OP_RETURN
         // cannot hide a malformed instruction later in the bytecode.
@@ -2135,7 +1955,7 @@ mod tests {
     fn test_expansion_budget_at_the_limit_is_accepted() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // The nested clone expands to 1,020 pushes. The last push is distinct
         // so the test also checks that the 1,048th operation executes.
@@ -2158,7 +1978,7 @@ mod tests {
     fn test_expansion_budget_above_the_limit_returns_a_decode_error() {
         let indexer = MockLedger::default();
         let transaction = default_transaction();
-        let vm = create_vm(&indexer, 0, &transaction);
+        let vm = Vm::new(&indexer, 0, &transaction);
 
         // The 1,048 expanded pushes count even after an early return.
         let code = [

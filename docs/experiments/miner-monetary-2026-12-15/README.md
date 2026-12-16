@@ -1,5 +1,7 @@
 # Miner incentives, payouts, and Mint Pool recycling (#96)
 
+This page records runs from the former experiment harness.
+
 Published comparison for the `miner-monetary` harness scenario on
 `helm-revised-pilot-v1` (plus two explicit file profiles for the Reward Curve
 variants). Every run used two local nodes, two seeded repetitions (`--seed 96`,
@@ -26,9 +28,9 @@ mDNS disabled, and fresh storage/ports per repetition.
   and spends it as an ordinary Mining Transaction Input in the next canonical
   Block, returning it to the Mint Pool.
 
-## Commands
+## Recorded commands
 
-Run from the repository root after `cargo build -p helm -p helm-experiment`:
+Run from the repository root after `cargo build -p helm -p helm-revised-experiments`:
 
 ```bash
 BASE=docs/experiments/miner-monetary-2026-12-15
@@ -36,8 +38,8 @@ MASK=0f00000000000000000000000000000000000000000000000000000000000000
 ALT=000f000000000000000000000000000000000000000000000000000000000000
 run() {
   name=$1; profile=$2; m0=$3; m1=$4; shift 4
-  ./target/debug/helm-experiment run --scenario miner-monetary \
-    --profile "$profile" --node-bin ./target/debug/helm \
+  ./target/debug/helm-revised-experiments run --scenario miner-monetary \
+    --profile "$profile" --node-bin "${NODE_BIN:-./target/debug/helm}" \
     --nodes 2 --duration-secs 10 --seed 96 --repetitions 2 \
     --attempts-per-sec 4096 --miner "$m0" --miner "$m1" \
     --out "$BASE/$name" "$@"
@@ -50,8 +52,8 @@ run c1-delay helm-revised-pilot-v1 "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:ma
 run c1-fee-demand helm-revised-pilot-v1 "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max" --fee-demand 1000
 run c1-mixed helm-revised-pilot-v1 "m0:7500:0.0:$MASK:max" "m1:2500:200.0:$ALT:max" --delay-ms 1=250
 run c2-baseline helm-revised-pilot-v1 "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max"
-run c2-cap50k "file:$BASE/profiles/cap-50k.json" "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max"
-run c2-slope-fast "file:$BASE/profiles/slope-fast.json" "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max"
+NODE_BIN=./target/cap-50k/debug/helm run c2-cap50k "file:$BASE/profiles/cap-50k.json" "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max"
+NODE_BIN=./target/slope-fast/debug/helm run c2-slope-fast "file:$BASE/profiles/slope-fast.json" "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max"
 run c2-draw50 helm-revised-pilot-v1 "m0:5000:0.0:$MASK:50pct" "m1:5000:0.0:$MASK:50pct"
 run c2-contribution helm-revised-pilot-v1 "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max" --contribution 500
 run c2-fee-demand helm-revised-pilot-v1 "m0:5000:0.0:$MASK:max" "m1:5000:0.0:$MASK:max" --fee-demand 1000

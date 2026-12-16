@@ -1,5 +1,7 @@
 # Smoke run: `helm-revised-pilot-v1` (2026-12-15)
 
+This page records runs from the former experiment harness.
+
 Published two-node, three-repetition smoke run for the revised network
 harness. Raw manifests, JSONL observations, summaries, Block bodies, logs, and
 node storage are regenerated locally and excluded from git by `.gitignore`.
@@ -10,7 +12,7 @@ From the repository root:
 
 ```bash
 cargo build --workspace
-./target/debug/helm-experiment run \
+./target/debug/helm-revised-experiments run \
   --scenario smoke --profile helm-revised-pilot-v1 \
   --node-bin ./target/debug/helm --nodes 2 --duration-secs 2 \
   --seed 7 --repetitions 3 --attempts-per-sec 4096 \

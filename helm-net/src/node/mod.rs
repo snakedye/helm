@@ -637,10 +637,8 @@ where
     })
 }
 
-fn supply_snapshot<I: Indexer>(
-    indexer: &I,
-    profile: &NetworkProfile,
-) -> Result<SupplyInfo, RpcError> {
+fn supply_snapshot<I: Indexer>(indexer: &I, config: &Config) -> Result<SupplyInfo, RpcError> {
+    let profile = config.network_profile();
     let tip = indexer
         .get_last_block_metadata()
         .ok_or_else(|| RpcError::NotFound {
@@ -650,7 +648,7 @@ fn supply_snapshot<I: Indexer>(
     Ok(SupplyInfo {
         tip_hash: tip.hash,
         network_id: const_hex::encode(profile.network_id),
-        profile: profile.name.clone(),
+        network_name: config.network_name().to_owned(),
         cumulative_work: tip.cumulative_work.to_string(),
         initial_supply: profile.initial_supply.to_string(),
         locked_supply: tip.locked_supply.to_string(),
@@ -2121,10 +2119,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             RpcRequest::GetSupply => {
                 debug!("rpc_get_supply");
                 let idxer = self.indexer.read().map_err(|_| RpcError::LockError)?;
-                Ok(RpcResponse::Supply(supply_snapshot(
-                    &*idxer,
-                    self.config.network_profile(),
-                )?))
+                Ok(RpcResponse::Supply(supply_snapshot(&*idxer, &self.config)?))
             }
             RpcRequest::GetLatestBlock => {
                 debug!("rpc_get_latest_block");
@@ -2164,7 +2159,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     syncing: self.is_syncing(),
                     tip_hash: tip.as_ref().map_or([0u8; 32], |meta| meta.hash),
                     tip_height: tip.as_ref().map_or(0, |meta| meta.height as u64),
-                    profile: profile.name.clone(),
+                    network_name: self.config.network_name().to_owned(),
                     network_id: hex::encode(profile.network_id),
                     genesis_hash: hex::encode(profile.genesis_hash),
                     initial_supply: profile.initial_supply.to_string(),
@@ -3785,9 +3780,13 @@ mod tests {
             }
         ));
 
-        let supply = supply_snapshot(&indexer, &NetworkProfile::pilot()).unwrap();
+        let config = Config {
+            network_name: "test-mesh".into(),
+            ..Config::default()
+        };
+        let supply = supply_snapshot(&indexer, &config).unwrap();
         assert_eq!(supply.tip_hash, tip.hash);
-        assert_eq!(supply.profile, "helm-revised-pilot-v1");
+        assert_eq!(supply.network_name, "test-mesh");
         assert_eq!(supply.cumulative_work, tip.cumulative_work.to_string());
         assert_eq!(supply.initial_supply, "1000000");
         assert_eq!(supply.locked_supply, "950000");

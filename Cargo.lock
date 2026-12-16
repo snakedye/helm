@@ -1340,10 +1340,9 @@ dependencies = [
  "const-hex",
  "helm-core",
  "helm-db",
- "helm-experiment",
  "helm-net",
+ "hyper-util",
  "rand 0.9.5",
- "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -1389,20 +1388,6 @@ dependencies = [
  "postcard",
  "redb",
  "serde",
-]
-
-[[package]]
-name = "helm-experiment"
-version = "0.1.0"
-dependencies = [
- "clap",
- "helm-core",
- "libc",
- "rand 0.9.5",
- "reqwest",
- "serde",
- "serde_json",
- "time",
 ]
 
 [[package]]

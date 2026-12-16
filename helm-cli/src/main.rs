@@ -274,7 +274,7 @@ fn cmd_info(peer: &str) {
     print_entry("Syncing", &display_value(&info, "syncing"));
     print_entry("Tip Hash", &display_value(&info, "tip_hash"));
     print_entry("Tip Height", &display_value(&info, "tip_height"));
-    print_entry("Profile", &display_value(&info, "profile"));
+    print_entry("Network Name", &display_value(&info, "network_name"));
     print_entry("Network ID", &display_value(&info, "network_id"));
     print_entry("Genesis Hash", &display_value(&info, "genesis_hash"));
     print_entry("Initial Supply", &display_value(&info, "initial_supply"));
@@ -306,7 +306,7 @@ fn cmd_supply(peer: &str) {
     print_section("Supply Information");
     print_entry("Tip Hash", &display_value(&supply, "tip_hash"));
     print_entry("Network ID", &display_value(&supply, "network_id"));
-    print_entry("Profile", &display_value(&supply, "profile"));
+    print_entry("Network Name", &display_value(&supply, "network_name"));
     print_entry(
         "Cumulative Work",
         &display_value(&supply, "cumulative_work"),

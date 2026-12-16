@@ -1,5 +1,7 @@
 # Conditional mining payments and Mask choice (#99)
 
+This page records runs from the former experiment harness.
+
 Published `sponsorship` runs using the #92 Version 2 Script Outputs
 (`exact_mask_script` and `pool_balance_script`) with funded canonical offers,
 real signed Blocks admitted through node HTTP, two local nodes, two seeded
@@ -38,16 +40,16 @@ recorded separately (`chosen_block_solved_difficulty` vs
 `prepare_mining_template` validation path (bounds/equal-Mask/conflicting
 Script) or a real rejected `POST /blocks` candidate for a Version 1 successor.
 
-## Commands
+## Recorded commands
 
-From the repository root after `cargo build -p helm -p helm-experiment`:
+From the repository root after `cargo build -p helm -p helm-revised-experiments`:
 
 ```bash
 BASE=docs/experiments/sponsorship-2026-12-15
 MASK=0f00000000000000000000000000000000000000000000000000000000000000
 run() {
   name=$1; mode=$2
-  ./target/debug/helm-experiment run --scenario sponsorship \
+  ./target/debug/helm-revised-experiments run --scenario sponsorship \
     --profile helm-revised-pilot-v1 --node-bin ./target/debug/helm \
     --nodes 2 --duration-secs 10 --seed 55 --repetitions 2 \
     --attempts-per-sec 16 --sponsor-mode "$mode" \

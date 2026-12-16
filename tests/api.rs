@@ -8,6 +8,12 @@
 //! cargo test -p helm --test api -- --ignored
 //! ```
 
+mod support;
+
+use axum::{
+    body::{Body, Bytes},
+    http::{Request, Response, StatusCode},
+};
 use const_hex as hex;
 use helm_core::{
     Block, Hash, Input, NetworkProfile, Output, OutputId, SecretKey, Transaction, Version,
@@ -25,12 +31,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use support::{HttpClient, JsonResponse};
 
 struct Node {
     child: Child,
-    url: String,
     dir: tempfile::TempDir,
-    http: reqwest::blocking::Client,
+    http: HttpClient,
 }
 
 impl Node {
@@ -67,32 +73,21 @@ impl Node {
 
         let node = Self {
             child,
-            url: format!("http://127.0.0.1:{port}"),
             dir,
-            http: reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("build HTTP client"),
+            http: HttpClient::new(port, Duration::from_secs(10)),
         };
         node.wait_until("the HTTP API is up", Duration::from_secs(30), || {
-            node.http.get(format!("{}/info", node.url)).send().is_ok()
+            node.http.get("/info").is_ok()
         });
         node
     }
 
-    fn get(&self, path: &str) -> reqwest::blocking::Response {
-        self.http
-            .get(format!("{}{path}", self.url))
-            .send()
-            .expect("send GET")
+    fn get(&self, path: &str) -> Response<Bytes> {
+        self.http.get(path).expect("send GET")
     }
 
-    fn post_json<B: serde::Serialize>(&self, path: &str, body: &B) -> reqwest::blocking::Response {
-        self.http
-            .post(format!("{}{path}", self.url))
-            .json(body)
-            .send()
-            .expect("send POST")
+    fn post_json<B: serde::Serialize>(&self, path: &str, body: &B) -> Response<Bytes> {
+        self.http.post_json(path, body).expect("send POST")
     }
 
     fn wait_until(&self, what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -196,7 +191,7 @@ fn api_info_version_openapi_and_error_shape() {
     assert_ne!(info.tip_hash, [0u8; 32]);
     assert_ne!(info.public_key, [0u8; 32]);
 
-    assert_eq!(node.get("/health").status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(node.get("/health").status(), StatusCode::NOT_FOUND);
 
     let version: serde_json::Value = node.get("/version").json().expect("version json");
     assert_eq!(version["name"], "helm");
@@ -239,21 +234,23 @@ fn api_info_version_openapi_and_error_shape() {
     assert_eq!(status_schema["enum"][0], "ok");
     assert_eq!(status_schema["enum"].as_array().map(Vec::len), Some(1));
 
-    assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
+    assert_eq!(node.get("/blocks/latest").status(), StatusCode::OK);
     let unknown_block = "bb".repeat(32);
     let response = node.get(&format!("/blocks/{unknown_block}"));
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = response.json().expect("block error json");
     assert_eq!(body["code"], "block_not_found");
 
     let unknown = "aa".repeat(32);
     let response = node
         .http
-        .get(format!("{}/transactions/{unknown}", node.url))
-        .header("x-request-id", "abc")
-        .send()
+        .request(
+            &format!("/transactions/{unknown}"),
+            Request::builder().header("x-request-id", "abc"),
+            Body::empty(),
+        )
         .expect("GET unknown transaction");
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         response
             .headers()
@@ -274,15 +271,15 @@ fn api_rate_limit_is_per_ip_and_exempts_info() {
     let node = Node::start("64", &[("HELM_API_RATE_LIMIT_PER_MIN", "2")]);
 
     for _ in 0..5 {
-        assert_eq!(node.get("/info").status(), reqwest::StatusCode::OK);
-        assert_eq!(node.get("/version").status(), reqwest::StatusCode::OK);
+        assert_eq!(node.get("/info").status(), StatusCode::OK);
+        assert_eq!(node.get("/version").status(), StatusCode::OK);
     }
 
-    assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
-    assert_eq!(node.get("/blocks/latest").status(), reqwest::StatusCode::OK);
+    assert_eq!(node.get("/blocks/latest").status(), StatusCode::OK);
+    assert_eq!(node.get("/blocks/latest").status(), StatusCode::OK);
 
     let limited = node.get("/blocks/latest");
-    assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         limited
             .headers()
@@ -304,7 +301,7 @@ fn api_body_limit_is_json_and_configurable() {
         "pad": "x".repeat(2048),
     });
     let response = node.post_json("/transactions/validate", &body);
-    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let error: serde_json::Value = response.json().expect("body limit json");
     assert_eq!(error["code"], "payload_too_large");
 
@@ -317,8 +314,8 @@ fn api_body_limit_is_json_and_configurable() {
         "pad": "x".repeat(3 * 1024 * 1024),
     });
     let response = node.post_json("/transactions/validate", &body);
-    assert_ne!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[test]
@@ -342,7 +339,7 @@ fn api_plan_and_broadcast_flow() {
             )],
         );
         let response = node.post_json("/transactions", &tx);
-        assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+        assert_eq!(response.status(), StatusCode::CREATED);
         let body: Hash = response.json().expect("broadcast returns hash");
         node.wait_confirmed(&hex::encode(body));
     }
@@ -402,7 +399,7 @@ fn api_plan_and_broadcast_flow() {
         .collect();
     let tx = Transaction::new(inputs, plan.outputs.clone());
     let response = node.post_json("/transactions", &tx);
-    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    assert_eq!(response.status(), StatusCode::CREATED);
     assert!(response.headers().get("x-transaction-fee").is_some());
     let broadcast_hash = hex::encode(tx.hash());
     let expected_location = format!("/transactions/0x{broadcast_hash}");
@@ -421,7 +418,7 @@ fn api_plan_and_broadcast_flow() {
     // Revised nodes always keep the full block store, so full transaction
     // lookup is available.
     let lookup = node.get(&format!("/transactions/{broadcast_hash}"));
-    assert_eq!(lookup.status(), reqwest::StatusCode::OK);
+    assert_eq!(lookup.status(), StatusCode::OK);
     let details: TransactionDetails = lookup.json().expect("transaction details json");
     assert_eq!(details.transaction.hash(), tx.hash());
 
@@ -457,7 +454,7 @@ fn api_timeout_returns_json() {
         ],
     );
     let response = node.get("/__test/slow");
-    assert_eq!(response.status(), reqwest::StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     let error: serde_json::Value = response.json().expect("timeout json");
     assert_eq!(error["code"], "request_timeout");
 }
@@ -465,14 +462,15 @@ fn api_timeout_returns_json() {
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_revised_supply_settlement_block_and_submission() {
-    let node = Node::start("64", &[]);
+    let network_name = "helm-api-revised-test";
+    let node = Node::start("64", &[("HELM_NETWORK_NAME", network_name)]);
     let profile = NetworkProfile::pilot();
     let genesis = profile.genesis_block();
     let genesis_hash = profile.genesis_hash;
     let genesis_tx_hash = genesis.transactions[0].hash();
 
     let info: serde_json::Value = node.get("/info").json().expect("info json");
-    assert_eq!(info["profile"], profile.name);
+    assert_eq!(info["network_name"], network_name);
     assert_eq!(info["network_id"], hex::encode(profile.network_id));
     assert_eq!(info["genesis_hash"], hex::encode(profile.genesis_hash));
     assert_eq!(info["initial_supply"], "1000000");
@@ -489,7 +487,7 @@ fn api_revised_supply_settlement_block_and_submission() {
 
     let supply: SupplyInfo = node.get("/supply").json().expect("supply json");
     assert_eq!(supply.tip_hash, genesis_hash);
-    assert_eq!(supply.profile, profile.name);
+    assert_eq!(supply.network_name, network_name);
     assert_eq!(supply.network_id, hex::encode(profile.network_id));
     assert_eq!(supply.initial_supply, "1000000");
     assert_eq!(supply.locked_supply, "1000000");
@@ -514,7 +512,7 @@ fn api_revised_supply_settlement_block_and_submission() {
         .expect("block body json");
     assert_eq!(body, genesis);
     let missing_body = node.get(&format!("/blocks/{}/body", "cd".repeat(32)));
-    assert_eq!(missing_body.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(missing_body.status(), StatusCode::NOT_FOUND);
 
     let settlement: TransactionSettlement = node
         .get(&format!(
@@ -530,12 +528,12 @@ fn api_revised_supply_settlement_block_and_submission() {
     assert_eq!(settlement.included_height, Some(0));
 
     let unknown = node.get(&format!("/transactions/{}/settlement", "ab".repeat(32)));
-    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = unknown.json().expect("settlement error json");
     assert_eq!(body["code"], "transaction_not_found");
 
     let duplicate = node.post_json("/blocks", &genesis);
-    assert_eq!(duplicate.status(), reqwest::StatusCode::OK);
+    assert_eq!(duplicate.status(), StatusCode::OK);
     let submission: BlockSubmission = duplicate.json().expect("submission json");
     assert_eq!(submission.block_hash, genesis_hash);
     assert_eq!(submission.status, BlockSubmissionStatus::Duplicate);
@@ -546,7 +544,7 @@ fn api_revised_supply_settlement_block_and_submission() {
     let mut unsupported = genesis.clone();
     unsupported.version = Version::TWO;
     let rejected = node.post_json("/blocks", &unsupported);
-    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value = rejected.json().expect("block rejection json");
     assert_eq!(body["code"], "invalid_request");
 }
@@ -573,7 +571,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     let x1_tx_hash = hex::encode(x1.transactions[0].hash());
 
     let response = node.post_json("/blocks", &x1);
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
     let submitted: BlockSubmission = response.json().expect("submission json");
     assert_eq!(submitted.status, BlockSubmissionStatus::Accepted);
     assert!(submitted.canonical);
@@ -610,7 +608,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     );
     assert_eq!(
         node.post_json("/transactions", &pending).status(),
-        reqwest::StatusCode::CREATED
+        StatusCode::CREATED
     );
     let pending_hash = hex::encode(pending.hash());
     let pending_settlement: TransactionSettlement = node
@@ -725,7 +723,7 @@ fn api_validation_reports_bad_and_empty_transactions() {
 
     let empty = Transaction::new(Vec::new(), Vec::new());
     let response = node.post_json("/transactions/validate", &empty);
-    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let error: serde_json::Value = response.json().expect("validation error json");
     assert_eq!(error["code"], "invalid_transaction");
 
@@ -734,7 +732,7 @@ fn api_validation_reports_bad_and_empty_transactions() {
         "outputs": [],
     });
     let response = node.post_json("/transactions/sighash", &request);
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let error: serde_json::Value = response.json().expect("invalid hex json");
     assert_eq!(error["code"], "invalid_request");
 }

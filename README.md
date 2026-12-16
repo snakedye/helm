@@ -52,11 +52,10 @@ export HELM_INDEX_DB_PATH=./var/node/index.db
 cargo run -p helm --release
 ```
 
-Nodes on `helm-revision` always run a revised network profile. An unset
-`HELM_NETWORK_PROFILE` selects the published `helm-revised-pilot-v1` pilot;
-`file:<path>` selects a custom profile, while `legacy` is rejected. Use fresh
-paths for a new network and the matching paths/profile to resume existing
-revised storage. See
+The node binary uses the published `helm-revised-pilot-v1` Network Profile
+defined in Rust. Build a node with different profile parameters to run a
+different network. Use fresh paths for a new network and matching storage
+to resume a Ledger. See
 [docs/networks/helm-revised-pilot-v1.md](./docs/networks/helm-revised-pilot-v1.md).
 
 ## Docker
@@ -140,9 +139,6 @@ cargo run -p helm-cli -- http://127.0.0.1:3000 supply
 cargo run -p helm-cli -- http://127.0.0.1:3000 settlement <tx_hash>
 cargo run -p helm-cli -- http://127.0.0.1:3000 block latest
 ```
-- Run repeatable multi-node experiments with the `helm-experiment` Docker image
-  or a native build. See
-  [docs/experiments/README.md](./docs/experiments/README.md).
 
 ## Resources
 - [Bitcoin Whitepaper](https://bitcoin.org/bitcoin.pdf)

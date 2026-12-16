@@ -2,16 +2,13 @@
 
 This document publishes the consensus parameters, pinned Genesis, network
 identity, Reward Curve, script-visible supply semantics, and target experiment
-workload for the revised HELM network. Every node on `helm-revision` runs a
-revised Network Profile: unset `HELM_NETWORK_PROFILE` selects the published
-pilot, named `helm-revised-pilot-v1` and `file:<path>` are supported, and
-`legacy` or unknown profiles are rejected.
+workload for the revised HELM network. The `helm` binary gets its Network
+Profile from [`NetworkProfile::pilot()`](../../helm-core/src/network.rs).
 
 ## Profile parameters
 
 ```json
 {
-  "name": "helm-revised-pilot-v1",
   "initial_supply": 1000000,
   "initial_mask": "0f00000000000000000000000000000000000000000000000000000000000000",
   "max_difficulty": 16,
@@ -24,8 +21,7 @@ pilot, named `helm-revised-pilot-v1` and `file:<path>` are supported, and
 }
 ```
 
-Profile JSON contains consensus inputs only. Unknown fields and derived
-identity fields are rejected. Validation requires:
+This JSON records the parameters defined in Rust. Validation requires:
 
 - `initial_supply > 0`.
 - `initial_mask` is exactly 32 hex-decoded bytes.
@@ -34,7 +30,7 @@ identity fields are rejected. Validation requires:
 - `max_increase <= max_difficulty` and `max_increase <= 256`.
 - `reward_cap > 0` and `0 < reward_num < reward_den`.
 - `descendant_block_version == 1`.
-- `supply_semantics == "outside_mint_pool"`.
+- `supply_semantics` is the fixed profile marker `"outside_mint_pool"`.
 - The stored `genesis_hash` and `network_id` match the derived values.
 
 ## Reward Curve
@@ -70,8 +66,8 @@ Published vectors:
   `ec641ac1d33c6e76a9fbaa21954ef0760531e46db93cc116e80f5d4e79efeaf6`
 - Genesis Block Header hash (`genesis_hash`):
   `a8d58ddd62444c14a036b3a1d33d97b4f7e82f6abb808835905ccbf51aa36afc`
-- Derived `network_id`:
-  `1dc7e959721e15baab59554736bcb39341512a958c1256af31647210ee0c0296`
+- Derived `network_id` (version 2 encoding):
+  `c3658bd0684dac6d3d837d8bca0ad2f4143d0b7348a1bce30b0cec59644d2a47`
 
 Genesis metadata: Height 0, Cumulative Work 0, work credit 0, solved
 Difficulty 0, announced successor Difficulty `mask_difficulty(initial_mask) = 4`,
@@ -80,8 +76,7 @@ Locked Supply 1,000,000, outside pool 0, historical Available Supply 0.
 Canonical profile bytes are:
 
 ```text
-domain = UTF-8 "helm.revised.network-profile.v1" (no length prefix)
-name_len: u16 big-endian || profile_name UTF-8
+domain = UTF-8 "helm.revised.network-profile.v2" (no length prefix)
 initial_supply: u64 big-endian
 initial_mask: 32 bytes
 max_difficulty: u16 big-endian
@@ -90,7 +85,7 @@ reward_cap: u64 big-endian
 reward_num: u16 big-endian
 reward_den: u16 big-endian
 descendant_block_version: u8 = 1
-supply_semantics: u8 = 1 (outside_mint_pool)
+supply_semantics marker: u8 = 1 (outside_mint_pool)
 genesis_hash: 32 bytes
 ```
 
@@ -99,6 +94,10 @@ derived Genesis hash are bound into the identity, so alternate curves,
 ceilings, or increase bounds get a distinct `network_id` even when they share
 the same Genesis. `NetworkProfile::verify_profile` recomputes both derived
 fields and rejects mismatches.
+
+Version 2 of the profile encoding changes the Network Identity while
+preserving the Genesis Block. Start with fresh storage and use the same
+encoding on all peers.
 
 ## Cumulative Work encoding and storage
 
@@ -115,8 +114,8 @@ descendant credits exactly `2^d`, where `d` is the Difficulty of the Mask it
 solved, and adds that credit to its parent branch's cumulative work.
 
 Revised storage records exact `CumulativeWork` in the v2 metadata table
-(`block_index_v2`) and stores the profile identity (`schema_version` 3,
-`network_id`, and `profile_name`) in the recovery table. Startup creates that
+(`block_index_v2`) and stores `schema_version` 3 and `network_id` in the
+recovery table. Startup creates that
 identity on fresh paths and resumes only matching revised storage. Legacy v1
 storage, storage with a mismatched profile identity, and storage with an
 unsupported or mismatched schema fail with `storage_profile_mismatch` and
@@ -185,14 +184,13 @@ issuance by a Script.
 - Pilot Difficulty ceiling 16; starting Mask Difficulty 4; maximum per-Block
   increase 2; masks allow decreases down to Difficulty 0.
 
-Wall-clock timings vary with the host; experiment pacing uses the logical clock
-in the harness and records actual validation/propagation timings separately.
+The archived runs used a logical clock for pacing and recorded wall-clock
+validation and propagation timings separately.
 
 ## Running a revised node
 
 Every node requires the full block store and fresh or matching revised storage.
-With `HELM_NETWORK_PROFILE` unset (or explicitly set to
-`helm-revised-pilot-v1`), the node selects the published pilot profile:
+Start the published pilot with the following settings.
 
 ```bash
 HELM_NETWORK_NAME=helm-exp-pilot \
@@ -206,27 +204,23 @@ HELM_PEER_DISCOVERY=explicit \
 ./target/debug/helm
 ```
 
-Setting `HELM_NETWORK_PROFILE=helm-revised-pilot-v1` explicitly produces the
-same Genesis hash and Network Identity. Startup fails when `HELM_BLOCK_FILE` is
-missing, when `HELM_NETWORK_PROFILE=legacy` or an unknown profile is selected,
-and when a profile file is missing or invalid.
+For an alternate network, set its parameters in Rust and build a matching
+node binary. `NetworkProfile::derive_identity()` validates the parameters and
+derives the Genesis hash and Network Identity. Fresh paths initialize storage
+with that identity. Restarting with matching storage resumes the same Ledger
+and pinned Genesis. Startup requires `HELM_BLOCK_FILE`. Legacy v1 paths and
+storage with a mismatched revised identity or schema fail with
+`storage_profile_mismatch` and fresh-path guidance.
 
-A custom profile is selected with
-`HELM_NETWORK_PROFILE=file:<path-to-profile.json>`. Fresh paths initialize
-revised storage with the selected identity. Restarting with matching storage
-resumes the same Ledger and pinned Genesis. Legacy v1 paths and storage with a
-mismatched revised identity or schema fail with `storage_profile_mismatch` and
-instructions to use fresh storage paths, leaving existing data unchanged.
-
-Peer gossip and sync topics are always bound to
-`{HELM_NETWORK_NAME}/{network_id_hex}` for the selected profile; there is no
-untagged topic fallback. Check identity through `GET /info`:
+Set `HELM_NETWORK_NAME` to the peer gossip namespace for the node. The
+gossip topic is `{HELM_NETWORK_NAME}/{network_id_hex}`, and peer sync messages
+carry `network_id`. Check both values through `GET /info`.
 
 ```bash
 curl -s http://127.0.0.1:3000/info
 ```
 
-`/info` reports `profile`, `network_id`, `genesis_hash`, `initial_supply`,
+`/info` reports `network_name`, `network_id`, `genesis_hash`, `initial_supply`,
 `cumulative_work`, `tip_solved_difficulty`, `tip_announced_difficulty`,
 `locked_supply`, `outside_pool`, and `historical_available_supply` with exact
 decimal strings for monetary/work values. Genesis uses solved Difficulty 0,
@@ -259,9 +253,6 @@ equal-work delivery keeps the local Tip. Set `HELM_MDNS=false` and
 `HELM_PEER_DISCOVERY=explicit` with a run-unique `HELM_NETWORK_NAME` for
 isolated local experiments; mDNS discovery is otherwise used by default.
 
-Legacy profile selection and legacy v1 storage are rejected; use fresh paths
-for the revised network.
-
 Block Version dispatch is explicit: Version 1 is the only accepted Block
 Version for the pinned Genesis and all descendants. Versions 0, 2, 255, and any
 other version return `BlockError::UnsupportedBlockVersion` before validation
@@ -288,8 +279,7 @@ The node miner makes no conditional payments; its successor Mask is inherited
 and its payout is the conservation remainder to the node key. Sponsorship and
 custom payout/Mask policies use `helm_core::miner::MiningTemplateRequest` and
 `prepare_mining_template`/`find_template_nonce`/`finalize_template_block`.
-Executable fixture helpers and script vectors live in
-`helm-experiment/src/sponsorship.rs` (`exact_offer`, `pool_offer`).
+The template and signed node admission tests cover both offer types.
 
 ### Sponsorship offers and template requests
 
@@ -299,6 +289,13 @@ requested value; then include that Output ID in
 `MiningTemplateRequest.ordinary_inputs` when preparing a template. The Script
 constraints run during template preparation and are revalidated at
 finalization and Block admission. Omit `ordinary_inputs` for a no-offer Block.
+
+The template miner signs only the LUTXO Input. Each supplied ordinary Input
+must satisfy its Spending Condition in both the zero-Nonce draft and the final
+Mining Transaction. Custom miners that need an ordinary Input to sign the
+final Nonce can build the candidate with all Public Keys and Witnesses fixed,
+search using its Mining Root, write the winning Nonce, and sign the resulting
+Sighash before submitting the Block.
 
 Exact-Mask offer:
 
@@ -325,8 +322,5 @@ Pool-balance offer:
 
 Compatible exact-Mask and pool-balance inputs can be included together; a
 conflicting offer fails template validation and is omitted; an offer not
-included in a Block remains unspent in the canonical UTXO set (subject to any
-other Transaction spending it). The `sponsorship` experiment scenario and its
-published commands in `docs/experiments/README.md` exercise baseline, exact,
-equal-Difficulty alternative, pool-balance, coordinated, bounds-invalid, and
-unclaimed plans.
+included in a Block remains unspent in the canonical UTXO set until a
+Transaction spends it.

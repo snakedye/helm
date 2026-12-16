@@ -358,8 +358,8 @@ pub struct NodeInfo {
     pub tip_hash: Hash,
     /// The height of the current tip block.
     pub tip_height: u64,
-    /// Revised profile name.
-    pub profile: String,
+    /// Configured peer gossip namespace.
+    pub network_name: String,
     /// Revised profile network identity (hex).
     pub network_id: String,
     /// Revised profile pinned Genesis header hash (hex).
@@ -530,7 +530,7 @@ pub struct SupplyInfo {
     #[cfg_attr(feature = "schema", schema(value_type = String))]
     pub tip_hash: Hash,
     pub network_id: String,
-    pub profile: String,
+    pub network_name: String,
     pub cumulative_work: String,
     pub initial_supply: String,
     pub locked_supply: String,
@@ -1014,7 +1014,7 @@ mod tests {
             syncing: false,
             tip_hash: [1; 32],
             tip_height: 0,
-            profile: "helm-revised-pilot-v1".into(),
+            network_name: "test-mesh".into(),
             network_id: "ab".repeat(32),
             genesis_hash: "cd".repeat(32),
             initial_supply: "1000000".into(),
@@ -1028,7 +1028,8 @@ mod tests {
             peers: Vec::new(),
         };
         let value = serde_json::to_value(&info).unwrap();
-        assert_eq!(value["profile"], "helm-revised-pilot-v1");
+        assert_eq!(value["network_name"], "test-mesh");
+        assert!(value.get("profile").is_none());
         assert_eq!(value["tip_announced_difficulty"], 4);
         assert_eq!(
             value["historical_available_supply"],
@@ -1097,7 +1098,7 @@ mod tests {
         let supply = SupplyInfo {
             tip_hash: [7; 32],
             network_id: "ab".repeat(32),
-            profile: "helm-revised-pilot-v1".into(),
+            network_name: "test-mesh".into(),
             cumulative_work:
                 "115792089237316195423570985008687907853269984665640564039457584007913129639936"
                     .into(),

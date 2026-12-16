@@ -10,25 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::{Block, Hash, Transaction, Version, mask_difficulty, transaction::Output};
 
 /// Canonical domain separator for profile identity bytes.
-pub const PROFILE_DOMAIN: &[u8] = b"helm.revised.network-profile.v1";
+pub const PROFILE_DOMAIN: &[u8] = b"helm.revised.network-profile.v2";
 
-/// The script-visible meaning of the supply opcodes on an experimental profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SupplySemantics {
-    /// `OP_PUSH_SUPPLY` and `OP_SELF_SUPPLY` expose the branch-relative value
-    /// outside the Mint Pool, not historical cumulative issuance.
-    OutsideMintPool,
-}
-
-impl SupplySemantics {
-    /// Canonical byte encoding used by profile identity.
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::OutsideMintPool => 1,
-        }
-    }
-}
+// Fixed profile encodings for the supply opcodes.
+const SUPPLY_MARKER: &str = "outside_mint_pool";
+const SUPPLY_MARKER_BYTE: u8 = 1;
 
 /// Errors from parsing or validating a [`NetworkProfile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,10 +23,6 @@ pub enum ProfileError {
     InvalidJson(String),
     /// The initial Mask was not exactly 32 hex-encoded bytes.
     InvalidInitialMask(String),
-    /// The profile name was empty.
-    EmptyName,
-    /// The profile name does not fit the canonical `u16` length prefix.
-    NameTooLong,
     /// `initial_supply` must be greater than zero.
     ZeroInitialSupply,
     /// `max_difficulty` must not exceed 256.
@@ -72,8 +54,6 @@ impl fmt::Display for ProfileError {
         match self {
             Self::InvalidJson(err) => write!(f, "invalid profile JSON: {err}"),
             Self::InvalidInitialMask(err) => write!(f, "invalid initial_mask: {err}"),
-            Self::EmptyName => write!(f, "profile name must not be empty"),
-            Self::NameTooLong => write!(f, "profile name exceeds 65535 UTF-8 bytes"),
             Self::ZeroInitialSupply => write!(f, "initial_supply must be greater than zero"),
             Self::MaxDifficultyTooLarge(max) => {
                 write!(f, "max_difficulty must not exceed 256 (got {max})")
@@ -124,8 +104,6 @@ impl std::error::Error for ProfileError {}
 /// Consensus parameters for an experimental HELM network.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkProfile {
-    /// Human-readable profile name, bound into the network identity.
-    pub name: String,
     /// Amount placed in the Genesis LUTXO.
     pub initial_supply: u64,
     /// Initial Mask placed in the Genesis LUTXO.
@@ -142,8 +120,6 @@ pub struct NetworkProfile {
     pub reward_den: u16,
     /// Required Block Version for non-Genesis Blocks.
     pub descendant_block_version: Version,
-    /// Script-visible supply semantics.
-    pub supply_semantics: SupplySemantics,
     /// Derived hash of the pinned Genesis Block Header.
     pub genesis_hash: Hash,
     /// Derived identity of the complete profile.
@@ -153,7 +129,6 @@ pub struct NetworkProfile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileInput {
-    name: String,
     initial_supply: u64,
     initial_mask: String,
     max_difficulty: u16,
@@ -162,12 +137,26 @@ struct ProfileInput {
     reward_num: u16,
     reward_den: u16,
     descendant_block_version: u8,
-    supply_semantics: SupplySemantics,
+    #[serde(
+        rename = "supply_semantics",
+        deserialize_with = "deserialize_supply_marker"
+    )]
+    _supply_marker: (),
+}
+
+fn deserialize_supply_marker<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    let marker = String::deserialize(deserializer)?;
+    if marker == SUPPLY_MARKER {
+        Ok(())
+    } else {
+        Err(serde::de::Error::unknown_variant(&marker, &[SUPPLY_MARKER]))
+    }
 }
 
 #[derive(Serialize)]
-struct ProfileOutput<'a> {
-    name: &'a str,
+struct ProfileOutput {
     initial_supply: u64,
     initial_mask: String,
     max_difficulty: u16,
@@ -176,28 +165,13 @@ struct ProfileOutput<'a> {
     reward_num: u16,
     reward_den: u16,
     descendant_block_version: u8,
-    supply_semantics: SupplySemantics,
+    supply_semantics: &'static str,
 }
-
-/// Canonical JSON for the published `helm-revised-pilot-v1` profile.
-pub const PILOT_PROFILE_JSON: &str = r#"{
-  "name": "helm-revised-pilot-v1",
-  "initial_supply": 1000000,
-  "initial_mask": "0f00000000000000000000000000000000000000000000000000000000000000",
-  "max_difficulty": 16,
-  "max_increase": 2,
-  "reward_cap": 100000,
-  "reward_num": 61,
-  "reward_den": 64,
-  "descendant_block_version": 1,
-  "supply_semantics": "outside_mint_pool"
-}"#;
 
 impl NetworkProfile {
     /// Returns the published pilot profile.
     pub fn pilot() -> Self {
-        let mut profile = Self {
-            name: "helm-revised-pilot-v1".to_string(),
+        Self {
             initial_supply: 1_000_000,
             initial_mask: pilot_initial_mask(),
             max_difficulty: 16,
@@ -206,13 +180,11 @@ impl NetworkProfile {
             reward_num: 61,
             reward_den: 64,
             descendant_block_version: Version::ONE,
-            supply_semantics: SupplySemantics::OutsideMintPool,
             genesis_hash: [0; 32],
             network_id: [0; 32],
-        };
-        profile.recompute_identity();
-        debug_assert!(profile.verify_profile().is_ok());
-        profile
+        }
+        .derive_identity()
+        .expect("valid built-in pilot profile")
     }
 
     /// Parse and validate a profile from consensus-input JSON.
@@ -222,8 +194,7 @@ impl NetworkProfile {
         let mask_hex = input.initial_mask.trim_start_matches("0x");
         let initial_mask = hex::decode_to_array(mask_hex)
             .map_err(|err| ProfileError::InvalidInitialMask(err.to_string()))?;
-        let mut profile = Self {
-            name: input.name,
+        Self {
             initial_supply: input.initial_supply,
             initial_mask,
             max_difficulty: input.max_difficulty,
@@ -232,20 +203,15 @@ impl NetworkProfile {
             reward_num: input.reward_num,
             reward_den: input.reward_den,
             descendant_block_version: Version(input.descendant_block_version),
-            supply_semantics: input.supply_semantics,
             genesis_hash: [0; 32],
             network_id: [0; 32],
-        };
-        profile.validate_parameters()?;
-        profile.recompute_identity();
-        profile.verify_profile()?;
-        Ok(profile)
+        }
+        .derive_identity()
     }
 
     /// Serialize the consensus-input view accepted by [`Self::from_json`].
     pub fn to_json_pretty(&self) -> Result<String, ProfileError> {
         serde_json::to_string_pretty(&ProfileOutput {
-            name: &self.name,
             initial_supply: self.initial_supply,
             initial_mask: hex::encode(self.initial_mask),
             max_difficulty: self.max_difficulty,
@@ -254,7 +220,7 @@ impl NetworkProfile {
             reward_num: self.reward_num,
             reward_den: self.reward_den,
             descendant_block_version: self.descendant_block_version.inner(),
-            supply_semantics: self.supply_semantics,
+            supply_semantics: SUPPLY_MARKER,
         })
         .map_err(|err| ProfileError::InvalidJson(err.to_string()))
     }
@@ -280,12 +246,6 @@ impl NetworkProfile {
     }
 
     fn validate_parameters(&self) -> Result<(), ProfileError> {
-        if self.name.is_empty() {
-            return Err(ProfileError::EmptyName);
-        }
-        if self.name.len() > u16::MAX as usize {
-            return Err(ProfileError::NameTooLong);
-        }
         if self.initial_supply == 0 {
             return Err(ProfileError::ZeroInitialSupply);
         }
@@ -299,7 +259,7 @@ impl NetworkProfile {
                 max_difficulty: self.max_difficulty,
             });
         }
-        if self.max_increase > self.max_difficulty || self.max_increase > 256 {
+        if self.max_increase > self.max_difficulty {
             return Err(ProfileError::MaxIncreaseTooLarge {
                 max_increase: self.max_increase,
                 max_difficulty: self.max_difficulty,
@@ -355,12 +315,9 @@ impl NetworkProfile {
     }
 
     fn canonical_bytes_with_genesis(&self, genesis_hash: &Hash) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(
-            PROFILE_DOMAIN.len() + 2 + self.name.len() + 8 + 32 + 2 + 2 + 8 + 2 + 2 + 1 + 1 + 32,
-        );
+        let mut bytes =
+            Vec::with_capacity(PROFILE_DOMAIN.len() + 8 + 32 + 2 + 2 + 8 + 2 + 2 + 1 + 1 + 32);
         bytes.extend_from_slice(PROFILE_DOMAIN);
-        bytes.extend_from_slice(&(self.name.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(self.name.as_bytes());
         bytes.extend_from_slice(&self.initial_supply.to_be_bytes());
         bytes.extend_from_slice(&self.initial_mask);
         bytes.extend_from_slice(&self.max_difficulty.to_be_bytes());
@@ -369,7 +326,7 @@ impl NetworkProfile {
         bytes.extend_from_slice(&self.reward_num.to_be_bytes());
         bytes.extend_from_slice(&self.reward_den.to_be_bytes());
         bytes.push(self.descendant_block_version.inner());
-        bytes.push(self.supply_semantics.code());
+        bytes.push(SUPPLY_MARKER_BYTE);
         bytes.extend_from_slice(genesis_hash);
         bytes
     }
@@ -383,10 +340,13 @@ impl NetworkProfile {
         Blake2s256::digest(self.canonical_bytes_with_genesis(genesis_hash)).into()
     }
 
-    fn recompute_identity(&mut self) {
+    /// Validate the parameters of a code-defined profile and derive its identity.
+    pub fn derive_identity(mut self) -> Result<Self, ProfileError> {
+        self.validate_parameters()?;
         let genesis_hash = self.derived_genesis_hash();
         self.genesis_hash = genesis_hash;
         self.network_id = self.derived_network_id(&genesis_hash);
+        Ok(self)
     }
 }
 
@@ -407,18 +367,18 @@ mod tests {
     use super::*;
 
     fn alternate_json(mut update: impl FnMut(&mut serde_json::Value)) -> String {
-        let mut value: serde_json::Value = serde_json::from_str(PILOT_PROFILE_JSON).unwrap();
+        let json = NetworkProfile::pilot().to_json_pretty().unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
         update(&mut value);
         serde_json::to_string(&value).unwrap()
     }
 
     #[test]
-    fn pilot_profile_matches_published_json_and_vectors() {
+    fn pilot_profile_round_trips_and_matches_published_vectors() {
         let profile = NetworkProfile::pilot();
         assert_eq!(profile.verify_profile(), Ok(()));
-        assert_eq!(profile.to_json_pretty().unwrap(), PILOT_PROFILE_JSON);
-
-        let parsed = NetworkProfile::from_json(PILOT_PROFILE_JSON).unwrap();
+        let json = profile.to_json_pretty().unwrap();
+        let parsed = NetworkProfile::from_json(&json).unwrap();
         assert_eq!(parsed, profile);
         assert_eq!(parsed.genesis_hash, profile.genesis_hash);
         assert_eq!(parsed.network_id, profile.network_id);
@@ -446,7 +406,7 @@ mod tests {
         assert_eq!(profile.genesis_hash, genesis.header().hash());
         assert_eq!(
             hex::encode(profile.network_id),
-            "1dc7e959721e15baab59554736bcb39341512a958c1256af31647210ee0c0296"
+            "c3658bd0684dac6d3d837d8bca0ad2f4143d0b7348a1bce30b0cec59644d2a47"
         );
         assert_eq!(pilot_profile(), &profile);
     }
@@ -490,7 +450,7 @@ mod tests {
     #[test]
     fn profile_json_rejects_unknown_fields_and_invalid_json() {
         let unknown = alternate_json(|value| {
-            value["extra"] = serde_json::json!(true);
+            value["name"] = serde_json::json!("helm-revised-pilot-v1");
         });
         assert!(matches!(
             NetworkProfile::from_json(&unknown),
@@ -512,10 +472,6 @@ mod tests {
     #[test]
     fn profile_validation_rejects_each_invalid_bound() {
         let cases: Vec<(String, ProfileError)> = vec![
-            (
-                alternate_json(|v| v["name"] = serde_json::json!("")),
-                ProfileError::EmptyName,
-            ),
             (
                 alternate_json(|v| v["initial_supply"] = serde_json::json!(0)),
                 ProfileError::ZeroInitialSupply,
@@ -613,7 +569,6 @@ mod tests {
     fn alternate_profiles_get_distinct_identity_and_curve() {
         let pilot = NetworkProfile::pilot();
         let alternate = NetworkProfile::from_json(&alternate_json(|value| {
-            value["name"] = serde_json::json!("helm-revised-alt-v1");
             value["reward_cap"] = serde_json::json!(50_000);
         }))
         .unwrap();
@@ -649,14 +604,10 @@ mod tests {
         assert!(bytes.starts_with(PROFILE_DOMAIN));
         let offset = PROFILE_DOMAIN.len();
         assert_eq!(
-            &bytes[offset..offset + 2],
-            &(profile.name.len() as u16).to_be_bytes()
+            &bytes[offset..offset + 8],
+            &profile.initial_supply.to_be_bytes()
         );
-        let name_start = offset + 2;
-        assert_eq!(
-            &bytes[name_start..name_start + profile.name.len()],
-            profile.name.as_bytes()
-        );
+        assert_eq!(&bytes[offset + 8..offset + 40], &profile.initial_mask);
         assert_eq!(
             Blake2s256::digest(&bytes).as_slice(),
             profile.network_id.as_slice()

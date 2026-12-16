@@ -4,7 +4,7 @@ version = "0.2.3"
 edition = "2024"
 
 [workspace]
-members = [ "helm-cli","helm-core", "helm-db", "helm-experiment", "helm-net"]
+members = ["helm-cli", "helm-core", "helm-db", "helm-net"]
 
 [dependencies]
 helm-core = { path = "./helm-core" }
@@ -26,7 +26,6 @@ tower-http = { version = "0.6", features = [
 utoipa = { version = "5", features = ["axum_extras"] }
 
 [dev-dependencies]
-helm-experiment = { path = "./helm-experiment" }
-reqwest = { version = "0.11", features = ["blocking", "json"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

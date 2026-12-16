@@ -563,18 +563,16 @@ impl VirtualSize for Transaction {
     }
 }
 
-fn add_amount(total: &mut u128, amount: u64) -> Result<(), TransactionError> {
-    *total = total
+pub(crate) fn add_amount(total: u128, amount: u64) -> Result<u128, TransactionError> {
+    total
         .checked_add(amount as u128)
-        .ok_or(TransactionError::AmountOverflow)?;
-    Ok(())
+        .ok_or(TransactionError::AmountOverflow)
 }
 
-fn sum_amounts(amounts: impl IntoIterator<Item = u64>) -> Result<u128, TransactionError> {
-    amounts.into_iter().try_fold(0_u128, |mut total, amount| {
-        add_amount(&mut total, amount)?;
-        Ok(total)
-    })
+pub(crate) fn sum_amounts(
+    amounts: impl IntoIterator<Item = u64>,
+) -> Result<u128, TransactionError> {
+    amounts.into_iter().try_fold(0_u128, add_amount)
 }
 
 fn amount_u64(total: u128) -> Result<u64, TransactionError> {
@@ -689,7 +687,7 @@ impl Transaction {
             let output = indexer
                 .get_output(&input.output_id)
                 .ok_or(TransactionError::MissingOutput(input.output_id))?;
-            add_amount(&mut total_input_amount, output.amount)?;
+            total_input_amount = add_amount(total_input_amount, output.amount)?;
         }
         let total_output_amount = sum_amounts(self.outputs.iter().map(|output| output.amount))?;
         let fee = total_input_amount.saturating_sub(total_output_amount);
@@ -703,12 +701,10 @@ pub fn sighash<'a>(
     outputs: impl IntoIterator<Item = &'a Output>,
 ) -> Hash {
     let mut hasher = Blake2s256::new();
-    // hasher.update(&inputs.len().to_be_bytes());
     for input in inputs {
         hasher.update(input.tx_hash);
         hasher.update(input.index.to_be_bytes());
     }
-    // hasher.update(&outputs.len().to_be_bytes());
     for Output {
         version,
         amount,

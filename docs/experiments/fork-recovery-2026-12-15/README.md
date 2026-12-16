@@ -1,5 +1,7 @@
 # Fork churn and recovery after a 90% hash-rate drop (#97)
 
+This page records runs from the former experiment harness.
+
 Published `fork-recovery` comparisons across Difficulty ceilings 8, 12, and 16
 (one stable-rate baseline and one 90% drop run per ceiling), each with two
 seeded repetitions (`--seed 97`, seeds 97 and 98), two local nodes, 90 logical
@@ -13,9 +15,9 @@ miner's logical rate is multiplied by 0.10; the first Block after the drop
 announces a Mask three Difficulty bits lower so the following Block can
 recover speed. Meanwhile, myopic utility would otherwise keep climbing.
 
-## Commands
+## Recorded commands
 
-From the repository root after `cargo build -p helm -p helm-experiment`:
+From the repository root after `cargo build -p helm -p helm-revised-experiments`:
 
 ```bash
 BASE=docs/experiments/fork-recovery-2026-12-15
@@ -24,18 +26,18 @@ run() {
   name=$1; profile=$2; attempts=$3; drop=$4
   extra=()
   [ -n "$drop" ] && extra+=(--drop-at-ms "$drop")
-  ./target/debug/helm-experiment run --scenario fork-recovery \
-    --profile "$profile" --node-bin ./target/debug/helm \
+  ./target/debug/helm-revised-experiments run --scenario fork-recovery \
+    --profile "$profile" --node-bin "${NODE_BIN:-./target/debug/helm}" \
     --nodes 2 --duration-secs 90 --seed 97 --repetitions 2 \
     --attempts-per-sec "$attempts" \
     --miner "m0:5000:0.0:$MASK:max" \
     --miner "m1:5000:0.0:$MASK:max" \
     "${extra[@]}" --out "$BASE/$name"
 }
-run ceiling8-baseline  "file:$BASE/profiles/ceiling-8.json"  64   ""
-run ceiling8-drop      "file:$BASE/profiles/ceiling-8.json"  64   15000
-run ceiling12-baseline "file:$BASE/profiles/ceiling-12.json" 256  ""
-run ceiling12-drop     "file:$BASE/profiles/ceiling-12.json" 256  30000
+NODE_BIN=./target/ceiling-8/debug/helm run ceiling8-baseline  "file:$BASE/profiles/ceiling-8.json"  64   ""
+NODE_BIN=./target/ceiling-8/debug/helm run ceiling8-drop      "file:$BASE/profiles/ceiling-8.json"  64   15000
+NODE_BIN=./target/ceiling-12/debug/helm run ceiling12-baseline "file:$BASE/profiles/ceiling-12.json" 256  ""
+NODE_BIN=./target/ceiling-12/debug/helm run ceiling12-drop     "file:$BASE/profiles/ceiling-12.json" 256  30000
 run ceiling16-baseline helm-revised-pilot-v1                 2048 ""
 run ceiling16-drop     helm-revised-pilot-v1                 2048 50000
 ```

@@ -1,7 +1,5 @@
 /*! Mining template construction and body-bound proof-of-work search. */
 
-use std::collections::HashMap;
-
 use blake2::{Blake2s256, Digest};
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -11,9 +9,7 @@ use crate::{
     ledger::Indexer,
     mask_difficulty,
     transaction::{Input, Output, ensure_unique_spends},
-    validation::{TxValidationMode, validate_transaction, verify_transaction_for_mode},
-    vm,
-    vm::NonceScriptClass,
+    validation::{TxValidationMode, check_supply_preservation, validate_transaction},
 };
 
 /// A request to prepare one complete Mining Template before Nonce search.
@@ -21,17 +17,16 @@ pub struct MiningTemplateRequest {
     pub parent_hash: Hash,
     pub next_mask: Hash,
     pub next_pool_amount: u64,
+    /// Caller-supplied Inputs that must validate both before and after Nonce selection.
     pub ordinary_inputs: Vec<Input>,
-    pub extra_signing_keys: Vec<SecretKey>,
     pub payout_outputs: Vec<Output>,
     pub extra_transactions: Vec<Transaction>,
 }
 
 /// A validated template whose Mining Root is fixed for Nonce search.
 ///
-/// Secret keys are retained only for finalization and are cleared on drop.
+/// The miner key is retained for finalization and cleared on drop.
 pub struct PreparedMiningTemplate {
-    profile: NetworkProfile,
     parent_hash: Hash,
     parent_view: ReplayView,
     miner_secret_key: SecretKey,
@@ -39,34 +34,11 @@ pub struct PreparedMiningTemplate {
     parent_mask: Hash,
     mining_root: Hash,
     draft_transactions: Vec<Transaction>,
-    extra_signers: Vec<ExtraSigner>,
-    has_prebuilt_inputs: bool,
 }
 
 impl Drop for PreparedMiningTemplate {
     fn drop(&mut self) {
         self.miner_secret_key.fill(0);
-    }
-}
-
-struct ExtraSigner {
-    key: SecretKey,
-    indices: smallvec::SmallVec<[usize; 1]>,
-}
-
-impl ExtraSigner {
-    // All supported miner-signed conditions use the same Sighash All.
-    fn sign(&self, tx: &mut Transaction, digest: Hash) {
-        let signature = SigningKey::from_bytes(&self.key).sign(&digest).to_bytes();
-        for &index in &self.indices {
-            tx.inputs[index].set_signature(signature);
-        }
-    }
-}
-
-impl Drop for ExtraSigner {
-    fn drop(&mut self) {
-        self.key.fill(0);
     }
 }
 
@@ -76,7 +48,6 @@ pub enum TemplateError {
     InvalidTransaction(String),
     MaskBounds,
     Conservation,
-    NonceDependentSignature,
     NonceNotSolution,
     StaleTemplate,
 }
@@ -89,9 +60,6 @@ impl std::fmt::Display for TemplateError {
             }
             Self::MaskBounds => write!(f, "template Mask violates profile bounds"),
             Self::Conservation => write!(f, "template violates Mint Pool conservation or ceiling"),
-            Self::NonceDependentSignature => {
-                write!(f, "template condition depends on the Nonce or Sighash")
-            }
             Self::NonceNotSolution => write!(f, "Nonce does not solve the template challenge"),
             Self::StaleTemplate => write!(f, "template parent no longer matches the current Tip"),
         }
@@ -100,91 +68,13 @@ impl std::fmt::Display for TemplateError {
 
 impl std::error::Error for TemplateError {}
 
-fn key_pk(key: &SecretKey) -> PublicKey {
-    SigningKey::from_bytes(key).verifying_key().to_bytes()
-}
-
-fn condition_is_prebuilt_nonce_dependent(
-    utxo: &Output,
-    input: &Input,
-) -> Result<bool, TemplateError> {
-    match utxo.version() {
-        Version::ZERO => Err(TemplateError::InvalidTransaction(
-            "ordinary input cannot spend a Version 0 output".into(),
-        )),
-        Version::ONE => Ok(true),
-        Version::TWO => {
-            let code = utxo.data();
-            let nonce_dependent = vm::script_contains_nonce_dependent(code)
-                .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
-            Ok(nonce_dependent)
-        }
-        Version::THREE => {
-            if input.witness.is_empty() {
-                return Err(TemplateError::InvalidTransaction(
-                    "Version 3 input has no witness script".into(),
-                ));
-            }
-            let nonce_dependent = vm::script_contains_nonce_dependent(&input.witness)
-                .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
-            Ok(nonce_dependent)
-        }
-        version => Err(TemplateError::InvalidTransaction(format!(
-            "unsupported input output version {}",
-            version.inner()
-        ))),
-    }
-}
-
-fn classify_miner_signed_code(code: &[u8]) -> Result<bool, TemplateError> {
-    match vm::classify_nonce_script(code)
-        .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?
-    {
-        NonceScriptClass::Independent => Ok(false),
-        NonceScriptClass::SingleSig => Ok(true),
-        NonceScriptClass::UnsupportedNonce => Err(TemplateError::NonceDependentSignature),
-    }
-}
-
-fn miner_signed_condition_supported(utxo: &Output, input: &Input) -> Result<bool, TemplateError> {
-    match utxo.version() {
-        Version::ONE => Ok(true),
-        Version::TWO => classify_miner_signed_code(utxo.data()),
-        Version::THREE => classify_miner_signed_code(&input.witness),
-        Version::ZERO => Err(TemplateError::InvalidTransaction(
-            "ordinary input cannot spend a Version 0 output".into(),
-        )),
-        version => Err(TemplateError::InvalidTransaction(format!(
-            "unsupported input output version {}",
-            version.inner()
-        ))),
-    }
-}
-
-fn sign_input(input: &mut Input, signing_key: &SigningKey, digest: Hash) {
-    input.public_key = signing_key.verifying_key().to_bytes();
-    input.set_signature(signing_key.sign(&digest).to_bytes());
-}
-
-struct RequestKeyGuard(Vec<SecretKey>);
-
-impl Drop for RequestKeyGuard {
-    fn drop(&mut self) {
-        for key in self.0.iter_mut() {
-            key.fill(0);
-        }
-    }
-}
-
 /// Build and validate one Mining Template before searching for a Nonce.
 pub fn prepare_mining_template(
     view: &ReplayView,
     profile: &NetworkProfile,
     secret_key: &SecretKey,
-    mut request: MiningTemplateRequest,
+    request: MiningTemplateRequest,
 ) -> Result<PreparedMiningTemplate, TemplateError> {
-    let extra_signing_keys = std::mem::take(&mut request.extra_signing_keys);
-    let extra_signing_keys = RequestKeyGuard(extra_signing_keys);
     let parent_meta = view.metadata();
     let parent_hash = request.parent_hash;
     if parent_hash != view.parent_hash() || parent_hash != parent_meta.hash {
@@ -210,9 +100,9 @@ pub fn prepare_mining_template(
         return Err(TemplateError::MaskBounds);
     }
 
-    let mut ordinary_inputs = std::mem::take(&mut request.ordinary_inputs);
-    let mut payout_outputs = std::mem::take(&mut request.payout_outputs);
-    let extra_transactions = std::mem::take(&mut request.extra_transactions);
+    let ordinary_inputs = request.ordinary_inputs;
+    let payout_outputs = request.payout_outputs;
+    let extra_transactions = request.extra_transactions;
 
     ensure_unique_spends(
         ordinary_inputs
@@ -244,68 +134,25 @@ pub fn prepare_mining_template(
         .build()
         .ok_or_else(|| TemplateError::InvalidTransaction("miner key is invalid".into()))?;
     draft_tx.inputs.push(lead_input);
-
-    // Derive each supplied key at most once, stopping as soon as the
-    // requested key is found. Keep only the indices that require signing.
-    let mut keys = extra_signing_keys.0.iter();
-    let mut signers = HashMap::new();
-    let mut has_prebuilt_inputs = false;
-    for input in ordinary_inputs.drain(..) {
-        let input_index = draft_tx.inputs.len();
-        let utxo = view.get_output(&input.output_id()).ok_or_else(|| {
-            TemplateError::InvalidTransaction("ordinary input output is missing".into())
-        })?;
-        if !signers.contains_key(&input.public_key) {
-            for key in keys.by_ref() {
-                let pk = key_pk(key);
-                signers
-                    .entry(pk)
-                    .or_insert_with(|| (key, smallvec::SmallVec::new()));
-                if pk == input.public_key {
-                    break;
-                }
-            }
-        }
-        if let Some((_, indices)) = signers.get_mut(&input.public_key) {
-            if miner_signed_condition_supported(&utxo, &input)? {
-                indices.push(input_index);
-            } else {
-                has_prebuilt_inputs = true;
-            }
-        } else {
-            if condition_is_prebuilt_nonce_dependent(&utxo, &input)? {
-                return Err(TemplateError::NonceDependentSignature);
-            }
-            has_prebuilt_inputs = true;
-        }
-        draft_tx.inputs.push(input);
-    }
+    draft_tx.inputs.extend(ordinary_inputs);
 
     draft_tx
         .outputs
         .push(Output::new_v0(next_pool_amount, &next_mask, &[0; 32]));
-    draft_tx.outputs.append(&mut payout_outputs);
+    draft_tx.outputs.extend(payout_outputs);
 
     // Sign the Nonce-zero draft over Sighash All for template validation.
     let draft_digest = draft_tx.sighash_all();
-    sign_input(&mut draft_tx.inputs[0], &signing_key, draft_digest);
-    let extra_signers: Vec<_> = signers
-        .into_values()
-        .filter(|(_, indices)| !indices.is_empty())
-        .map(|(key, indices)| ExtraSigner { key: *key, indices })
-        .collect();
-    for signer in &extra_signers {
-        signer.sign(&mut draft_tx, draft_digest);
-    }
+    draft_tx.inputs[0].set_signature(signing_key.sign(&draft_digest).to_bytes());
 
     let (ordinary_inputs_total, ordinary_outputs) =
-        validate_transaction(&draft_tx, view, profile, TxValidationMode::MiningCandidate)
+        validate_transaction(&draft_tx, view, TxValidationMode::MiningCandidate)
             .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
 
     let mut fees = 0_u128;
     for transaction in &extra_transactions {
         let (total_input, total_output) =
-            validate_transaction(transaction, view, profile, TxValidationMode::Ordinary)
+            validate_transaction(transaction, view, TxValidationMode::Ordinary)
                 .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
         let fee = total_input.checked_sub(total_output).ok_or_else(|| {
             TemplateError::InvalidTransaction("extra transaction fee underflow".into())
@@ -315,21 +162,16 @@ pub fn prepare_mining_template(
             .ok_or_else(|| TemplateError::InvalidTransaction("fee total overflow".into()))?;
     }
 
-    let conservation_left = (next_pool_amount as u128)
-        .checked_add(ordinary_outputs)
-        .ok_or(TemplateError::Conservation)?;
-    let conservation_right = (parent_lutxo.amount() as u128)
-        .checked_add(ordinary_inputs_total)
-        .and_then(|value| value.checked_add(fees))
-        .ok_or(TemplateError::Conservation)?;
-    if conservation_left != conservation_right {
-        return Err(TemplateError::Conservation);
-    }
-    let max_draw = profile.reward(solved_difficulty) as u128;
-    let min_pool = (parent_lutxo.amount() as u128).saturating_sub(max_draw);
-    if (next_pool_amount as u128) < min_pool {
-        return Err(TemplateError::Conservation);
-    }
+    check_supply_preservation(
+        profile,
+        solved_difficulty,
+        parent_lutxo.amount(),
+        next_pool_amount,
+        ordinary_inputs_total,
+        ordinary_outputs,
+        fees,
+    )
+    .map_err(|_| TemplateError::Conservation)?;
 
     let mut draft_block = Block::new(Version::ONE, parent_hash);
     draft_block
@@ -343,7 +185,6 @@ pub fn prepare_mining_template(
     let mining_root = draft_block.mining_root();
 
     Ok(PreparedMiningTemplate {
-        profile: profile.clone(),
         parent_hash,
         parent_view: view.clone(),
         miner_secret_key: *secret_key,
@@ -351,8 +192,6 @@ pub fn prepare_mining_template(
         parent_mask,
         mining_root,
         draft_transactions: draft_block.transactions,
-        extra_signers,
-        has_prebuilt_inputs,
     })
 }
 
@@ -379,7 +218,7 @@ pub fn find_template_nonce(
     None
 }
 
-/// Finalize a searched template into a complete, re-signed Block.
+/// Set the Nonce, re-sign the LUTXO Input, and validate the Mining Transaction.
 pub fn finalize_template_block(
     mut prepared: PreparedMiningTemplate,
     nonce: [u8; 32],
@@ -401,26 +240,15 @@ pub fn finalize_template_block(
     let mining_tx = &mut prepared.draft_transactions[0];
     mining_tx.outputs[0].commitment = nonce;
     let final_digest = mining_tx.sighash_all();
-    sign_input(
-        &mut mining_tx.inputs[0],
-        &SigningKey::from_bytes(&prepared.miner_secret_key),
-        final_digest,
-    );
-    for signer in &prepared.extra_signers {
-        signer.sign(mining_tx, final_digest);
-    }
+    let signing_key = SigningKey::from_bytes(&prepared.miner_secret_key);
+    mining_tx.inputs[0].set_signature(signing_key.sign(&final_digest).to_bytes());
 
-    if let Err(err) = verify_transaction_for_mode(
-        &prepared.draft_transactions[0],
+    validate_transaction(
+        mining_tx,
         &prepared.parent_view,
-        &prepared.profile,
         TxValidationMode::MiningCandidate,
-    ) {
-        if prepared.has_prebuilt_inputs {
-            return Err(TemplateError::NonceDependentSignature);
-        }
-        return Err(TemplateError::InvalidTransaction(err.to_string()));
-    }
+    )
+    .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
 
     // Only the Mining Transaction changed. The private template already
     // validated the remaining Transactions against this same parent snapshot.
@@ -494,6 +322,10 @@ mod tests {
         }
     }
 
+    fn key_pk(key: &SecretKey) -> PublicKey {
+        crate::keypair(key).verifying_key().to_bytes()
+    }
+
     fn pilot_genesis_view() -> (NetworkProfile, ReplayView) {
         let profile = NetworkProfile::pilot();
         let genesis = profile.genesis_block();
@@ -504,10 +336,13 @@ mod tests {
     }
 
     fn large_reward_profile() -> NetworkProfile {
-        let json = crate::network::PILOT_PROFILE_JSON
-            .replace("\"initial_supply\": 1000000", "\"initial_supply\": 950007")
-            .replace("\"reward_cap\": 100000", "\"reward_cap\": 1000000");
-        NetworkProfile::from_json(&json).unwrap()
+        NetworkProfile {
+            initial_supply: 950_007,
+            reward_cap: 1_000_000,
+            ..NetworkProfile::pilot()
+        }
+        .derive_identity()
+        .unwrap()
     }
 
     fn mask_with_difficulty(difficulty: u8) -> Hash {
@@ -536,7 +371,6 @@ mod tests {
             next_mask,
             next_pool_amount,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs,
             extra_transactions: Vec::new(),
         };
@@ -631,7 +465,6 @@ mod tests {
             next_mask: [0; 32],
             next_pool_amount: profile.initial_supply,
             ordinary_inputs: vec![],
-            extra_signing_keys: vec![],
             payout_outputs: vec![],
             extra_transactions: vec![],
         };
@@ -665,7 +498,6 @@ mod tests {
             next_mask: [0; 32],
             next_pool_amount: 990_000,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(10_000, &key_pk(&miner_sk), &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -681,7 +513,6 @@ mod tests {
             next_mask: [0; 32],
             next_pool_amount: 990_000,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(10_000, &miner_pk, &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -699,7 +530,6 @@ mod tests {
             next_mask: [0; 32],
             next_pool_amount: 990_000,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(10_000, &miner_pk, &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -732,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn template_rejects_mask_bounds_conservation_and_nonce_dependent_prebuilt() {
+    fn template_rejects_mask_bounds_and_conservation() {
         let (profile, view) = pilot_genesis_view();
         let miner_sk = [8u8; 32];
         let miner_pk = key_pk(&miner_sk);
@@ -741,7 +571,6 @@ mod tests {
             next_mask,
             next_pool_amount,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(payout, &miner_pk, &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -769,106 +598,43 @@ mod tests {
                 .unwrap(),
             TemplateError::Conservation
         );
-
-        // Version 1 P2PKH prebuilt Input contains OP_SIGHASH_ALL and is rejected.
-        let profile = large_reward_profile();
-        let owner_sk = [11u8; 32];
-        let owner_pk = key_pk(&owner_sk);
-        let v1_offer = Output::new_v1(7, &owner_pk, &[0; 32]);
-        let (view, offer_id) = parent_view_with_offer(&profile, v1_offer, mask_with_difficulty(4));
-        let request = MiningTemplateRequest {
-            parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-            extra_signing_keys: Vec::new(),
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-            extra_transactions: Vec::new(),
-        };
-        assert_eq!(
-            prepare_mining_template(&view, &profile, &miner_sk, request)
-                .err()
-                .unwrap(),
-            TemplateError::NonceDependentSignature
-        );
-
-        // A Version 2 script using OP_SIGHASH_OUT is also rejected.
-        let mut script = vec![OP_SIGHASH_OUT, OP_DROP, OP_RETURN];
-        script.resize(32, OP_FALSE);
-        let script: Hash = script.try_into().unwrap();
-        let v2_offer = Output::new_v2_with_commitment(7, &script, &[0x55; 32]);
-        let (view, offer_id) = parent_view_with_offer(&profile, v2_offer, mask_with_difficulty(4));
-        let request = MiningTemplateRequest {
-            parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-            extra_signing_keys: Vec::new(),
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-            extra_transactions: Vec::new(),
-        };
-        assert_eq!(
-            prepare_mining_template(&view, &profile, &miner_sk, request)
-                .err()
-                .unwrap(),
-            TemplateError::NonceDependentSignature
-        );
     }
 
     #[test]
-    fn miner_signed_ordinary_input_is_resigned_after_nonce_selection() {
+    fn ordinary_input_signed_for_the_draft_fails_with_a_new_nonce() {
         let profile = large_reward_profile();
-        let owner_sk = [12u8; 32];
-        let owner_pk = key_pk(&owner_sk);
-        let offer = Output::new_v1(7, &owner_pk, &[0; 32]);
-        let (view, offer_id) = parent_view_with_offer(&profile, offer, mask_with_difficulty(4));
-        let miner_sk = [13u8; 32];
-        let miner_pk = key_pk(&miner_sk);
-        let request = MiningTemplateRequest {
-            parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-            extra_signing_keys: vec![owner_sk],
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-            extra_transactions: Vec::new(),
-        };
-        let prepared = prepare_mining_template(&view, &profile, &miner_sk, request).unwrap();
-        let nonce = find_template_nonce(&prepared, 0..2_000_000).unwrap();
-        let block = finalize_template_block(prepared, nonce, &view.parent_hash()).unwrap();
-        verify_candidate_block(&block, &profile, &view, false).unwrap();
-        assert_eq!(block.transactions[0].inputs.len(), 2);
-    }
-
-    #[test]
-    fn mining_signatures_are_shared_only_by_inputs_with_the_same_key() {
-        let profile = large_reward_profile();
-        let keys = [[12; 32], [13; 32], [12; 32]];
-        let payouts = keys
-            .iter()
-            .map(|key| Output::new_v1(1, &key_pk(key), &[0; 32]))
-            .collect();
-        let (view, ids) = parent_view_with_payouts(&profile, payouts, [0; 32]);
-        let request = MiningTemplateRequest {
+        let owner_sk = [12; 32];
+        let miner_sk = [13; 32];
+        let offer = Output::new_v1(7, &key_pk(&owner_sk), &[0; 32]);
+        let (view, offer_id) = parent_view_with_offer(&profile, offer, [0; 32]);
+        let lead_id = view.metadata().lead_output;
+        let next_pool_amount = view.metadata().locked_supply;
+        let payout = Output::new_v1(7, &key_pk(&miner_sk), &[0; 32]);
+        let draft_outputs = [Output::new_v0(next_pool_amount, &[0; 32], &[0; 32]), payout];
+        let draft_digest = sighash([&lead_id, &offer_id], &draft_outputs);
+        let input = Input::builder()
+            .with_output_id(offer_id)
+            .sign(&owner_sk, draft_digest)
+            .build()
+            .unwrap();
+        let request = || MiningTemplateRequest {
             parent_hash: view.parent_hash(),
             next_mask: [0; 32],
-            next_pool_amount: view.metadata().locked_supply,
-            ordinary_inputs: ids
-                .into_iter()
-                .zip(keys)
-                .map(|(id, key)| ordinary_input(id, &key_pk(&key)))
-                .collect(),
-            extra_signing_keys: vec![keys[1], keys[0]],
-            payout_outputs: vec![Output::new_v1(3, &[7; 32], &[0; 32])],
-            extra_transactions: vec![],
+            next_pool_amount,
+            ordinary_inputs: vec![input.clone()],
+            payout_outputs: vec![payout],
+            extra_transactions: Vec::new(),
         };
-        let prepared = prepare_mining_template(&view, &profile, &[7; 32], request).unwrap();
-        assert_eq!(prepared.extra_signers.len(), 2);
-        let block = finalize_template_block(prepared, [3; 32], &view.parent_hash()).unwrap();
-        let inputs = &block.transactions[0].inputs;
-        assert_eq!(inputs[1].signature, inputs[3].signature);
-        assert_ne!(inputs[1].signature, inputs[2].signature);
-        verify_candidate_block(&block, &profile, &view, false).unwrap();
+
+        let prepared = prepare_mining_template(&view, &profile, &miner_sk, request()).unwrap();
+        let block = finalize_template_block(prepared, [0; 32], &view.parent_hash()).unwrap();
+        assert_eq!(block.transactions[0].inputs[1], input);
+
+        let prepared = prepare_mining_template(&view, &profile, &miner_sk, request()).unwrap();
+        assert!(matches!(
+            finalize_template_block(prepared, [3; 32], &view.parent_hash()),
+            Err(TemplateError::InvalidTransaction(_))
+        ));
     }
 
     #[test]
@@ -885,7 +651,6 @@ mod tests {
             next_mask,
             next_pool_amount: 950_000,
             ordinary_inputs: vec![ordinary_input(offer_id, &[1; 32])],
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -940,7 +705,6 @@ mod tests {
                 next_mask: mask_with_difficulty(4),
                 next_pool_amount: next_pool,
                 ordinary_inputs: vec![ordinary_input(offer_id, &[1; 32])],
-                extra_signing_keys: Vec::new(),
                 payout_outputs: vec![Output::new_v1(payout, &miner_pk, &[0; 32])],
                 extra_transactions: Vec::new(),
             };
@@ -976,7 +740,6 @@ mod tests {
             next_mask: mask_with_difficulty(4),
             next_pool_amount: 950_000,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![],
             extra_transactions: Vec::new(),
         };
@@ -997,7 +760,6 @@ mod tests {
                 next_mask: mask_with_difficulty(4),
                 next_pool_amount: 950_000,
                 ordinary_inputs: Vec::new(),
-                extra_signing_keys: Vec::new(),
                 payout_outputs: vec![Output::new_v2_with_commitment(7, &script, &commitment)],
                 extra_transactions: Vec::new(),
             };
@@ -1037,7 +799,6 @@ mod tests {
             next_mask: mask_with_difficulty(4),
             next_pool_amount: 949_007,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(100, &miner_pk, &[0; 32])],
             extra_transactions: vec![fee_tx.clone()],
         };
@@ -1068,7 +829,6 @@ mod tests {
             next_mask: mask_with_difficulty(4),
             next_pool_amount: 949_007,
             ordinary_inputs: Vec::new(),
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(100, &miner_pk, &[0; 32])],
             extra_transactions: vec![duplicate_tx],
         };
@@ -1090,7 +850,6 @@ mod tests {
             next_mask: mask_with_difficulty(4),
             next_pool_amount: 949_007,
             ordinary_inputs: vec![ordinary_dup],
-            extra_signing_keys: vec![owner_sk],
             payout_outputs: vec![Output::new_v1(100, &miner_pk, &[0; 32])],
             extra_transactions: vec![fee_tx],
         };
@@ -1118,7 +877,6 @@ mod tests {
                 ordinary_input(ids[0], &[1; 32]),
                 ordinary_input(ids[1], &[1; 32]),
             ],
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -1140,7 +898,6 @@ mod tests {
                 ordinary_input(ids[0], &[1; 32]),
                 ordinary_input(ids[1], &[1; 32]),
             ],
-            extra_signing_keys: Vec::new(),
             payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
             extra_transactions: Vec::new(),
         };
@@ -1151,144 +908,29 @@ mod tests {
     }
 
     #[test]
-    fn structural_nonce_dependence_rejects_v2_v3_and_extra_signature_conditions() {
+    fn template_uses_script_execution_to_validate_ordinary_inputs() {
         let profile = large_reward_profile();
-        let owner_sk = [19u8; 32];
-        let owner_pk = key_pk(&owner_sk);
-        let miner_sk = [20u8; 32];
-        let miner_pk = key_pk(&miner_sk);
-
-        let mut sighash_all_script = vec![OP_SIGHASH_ALL, OP_DROP, OP_RETURN];
-        sighash_all_script.resize(32, OP_FALSE);
-        let sighash_all_script: Hash = sighash_all_script.try_into().unwrap();
-        let mut out_comm_script = vec![OP_FALSE, OP_OUT_COMM, OP_DROP, OP_RETURN];
-        out_comm_script.resize(32, OP_FALSE);
-        let out_comm_script: Hash = out_comm_script.try_into().unwrap();
-
-        for script in [sighash_all_script, out_comm_script] {
-            let offer = Output::new_v2_with_commitment(7, &script, &[0; 32]);
-            let (view, offer_id) = parent_view_with_offer(&profile, offer, mask_with_difficulty(4));
-            let request = MiningTemplateRequest {
-                parent_hash: view.parent_hash(),
-                next_mask: mask_with_difficulty(4),
-                next_pool_amount: 950_000,
-                ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-                extra_signing_keys: Vec::new(),
-                payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-                extra_transactions: Vec::new(),
-            };
-            assert_eq!(
-                prepare_mining_template(&view, &profile, &miner_sk, request)
-                    .err()
-                    .unwrap(),
-                TemplateError::NonceDependentSignature
-            );
-        }
-
-        // Version 3 witness script containing OP_SIGHASH_ALL is rejected too.
-        let v3_offer = Output::new_v3(7, &owner_pk, &[0; 32], &[OP_RETURN]);
-        let (view, offer_id) = parent_view_with_offer(&profile, v3_offer, mask_with_difficulty(4));
-        let v3_input = Input::builder()
-            .with_output_id(offer_id)
-            .with_public_key(owner_pk)
-            .with_witness(vec![OP_SIGHASH_ALL, OP_RETURN])
-            .build()
-            .unwrap();
+        let miner_sk = [20; 32];
+        let mut script = vec![OP_SIGHASH_OUT, OP_DROP, OP_RETURN];
+        script.resize(32, OP_FALSE);
+        let script = script.try_into().unwrap();
+        let offer = Output::new_v2_with_commitment(7, &script, &[0; 32]);
+        let (view, offer_id) = parent_view_with_offer(&profile, offer, [0; 32]);
+        let input = ordinary_input(offer_id, &[1; 32]);
         let request = MiningTemplateRequest {
             parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![v3_input],
-            extra_signing_keys: Vec::new(),
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
+            next_mask: [0; 32],
+            next_pool_amount: view.metadata().locked_supply,
+            ordinary_inputs: vec![input.clone()],
+            payout_outputs: vec![Output::new_v1(7, &key_pk(&miner_sk), &[0; 32])],
             extra_transactions: Vec::new(),
         };
-        assert_eq!(
-            prepare_mining_template(&view, &profile, &miner_sk, request)
-                .err()
-                .unwrap(),
-            TemplateError::NonceDependentSignature
-        );
 
-        // A Version 2 Script ending in the supported single-signature condition
-        // is signed with the matching miner key and re-signed after Nonce
-        // selection. Pushed bytes are not confused with opcodes.
-        let mut single_sig = vec![OP_FALSE; 30];
-        single_sig.extend_from_slice(&[OP_SIGHASH_ALL, OP_VERIFYSIG]);
-        let single_sig: Hash = single_sig.try_into().unwrap();
-        let offer = Output::new_v2_with_commitment(7, &single_sig, &[0; 32]);
-        let (view, offer_id) = parent_view_with_offer(&profile, offer, mask_with_difficulty(4));
-        let request = MiningTemplateRequest {
-            parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-            extra_signing_keys: vec![owner_sk],
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-            extra_transactions: Vec::new(),
-        };
         let prepared = prepare_mining_template(&view, &profile, &miner_sk, request).unwrap();
-        let nonce = find_template_nonce(&prepared, 0..2_000_000).unwrap();
-        let block = finalize_template_block(prepared, nonce, &view.parent_hash()).unwrap();
-        verify_candidate_block(&block, &profile, &view, false).unwrap();
-
-        // Multiple Sighash operations fail structural single-signature
-        // classification even though the bytes end in the expected pair.
-        let mut two_sigs = vec![OP_SIGHASH_ALL, OP_DROP];
-        two_sigs.resize(30, OP_FALSE);
-        two_sigs.extend_from_slice(&[OP_SIGHASH_ALL, OP_VERIFYSIG]);
-        let two_sigs: Hash = two_sigs.try_into().unwrap();
-        let offer = Output::new_v2_with_commitment(7, &two_sigs, &[0; 32]);
-        let (view, offer_id) = parent_view_with_offer(&profile, offer, mask_with_difficulty(4));
-        let request = MiningTemplateRequest {
-            parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-            extra_signing_keys: vec![owner_sk],
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-            extra_transactions: Vec::new(),
-        };
-        assert_eq!(
-            prepare_mining_template(&view, &profile, &miner_sk, request)
-                .err()
-                .unwrap(),
-            TemplateError::NonceDependentSignature
-        );
-
-        // Pushed bytes that look like nonce-dependent opcodes are data, not
-        // opcodes, and trailing OP_RETURN/OP_FALSE padding after a single-sig
-        // marker remains supported.
-        let mut pushed = vec![OP_PUSH_BYTES, 4, 0x30, 0x85, 0x31, 0x25, OP_RETURN];
-        pushed.resize(32, OP_FALSE);
-        assert!(!vm::script_contains_nonce_dependent(&pushed).unwrap());
-        assert_eq!(
-            vm::classify_nonce_script(&pushed).unwrap(),
-            NonceScriptClass::Independent
-        );
-        let pushed: Hash = pushed.try_into().unwrap();
-        let offer = Output::new_v2_with_commitment(7, &pushed, &[0; 32]);
-        let (view, offer_id) = parent_view_with_offer(&profile, offer, mask_with_difficulty(4));
-        let request = MiningTemplateRequest {
-            parent_hash: view.parent_hash(),
-            next_mask: mask_with_difficulty(4),
-            next_pool_amount: 950_000,
-            ordinary_inputs: vec![ordinary_input(offer_id, &owner_pk)],
-            extra_signing_keys: Vec::new(),
-            payout_outputs: vec![Output::new_v1(7, &miner_pk, &[0; 32])],
-            extra_transactions: Vec::new(),
-        };
-        let prepared = prepare_mining_template(&view, &profile, &miner_sk, request).unwrap();
-        let nonce = find_template_nonce(&prepared, 0..2_000_000).unwrap();
-        let block = finalize_template_block(prepared, nonce, &view.parent_hash()).unwrap();
-        verify_candidate_block(&block, &profile, &view, false).unwrap();
-
-        let mut padded_single = vec![OP_SIGHASH_ALL, OP_VERIFYSIG, OP_RETURN];
-        padded_single.resize(32, OP_FALSE);
-        assert_eq!(
-            vm::classify_nonce_script(&padded_single).unwrap(),
-            NonceScriptClass::SingleSig
-        );
+        let block = finalize_template_block(prepared, [3; 32], &view.parent_hash()).unwrap();
+        let validated = verify_candidate_block(&block, &profile, &view, false).unwrap();
+        assert_eq!(validated.ordinary_mining_inputs, 7);
+        assert_eq!(block.transactions[0].inputs[1], input);
     }
 
     #[test]

@@ -2,12 +2,15 @@
 //! and fixed covenant, ordinary transaction checks before Fee credit.
 
 use crate::{
-    Block, BlockError, CumulativeWork, Hash, NetworkProfile, Transaction, TransactionError,
+    Block, BlockError, CumulativeWork, Hash, Input, NetworkProfile, Transaction, TransactionError,
     Version,
     block::roots_with_first,
     ledger::{BlockMetadata, Indexer},
     mask_difficulty,
-    transaction::{MAX_ALLOWED, MAX_WITNESS_SIZE, Output, OutputId, ensure_unique_spends},
+    transaction::{
+        MAX_ALLOWED, MAX_WITNESS_SIZE, Output, OutputId, add_amount, ensure_unique_spends,
+        sum_amounts,
+    },
     vm::{Vm, lutxo_covenant, p2pkh, p2wsh},
 };
 
@@ -37,10 +40,10 @@ pub struct ValidatedBlock {
 pub fn verify_transaction_for_mode<L: Indexer>(
     tx: &Transaction,
     view: &L,
-    profile: &NetworkProfile,
+    _profile: &NetworkProfile,
     mode: TxValidationMode,
 ) -> Result<(), TransactionError> {
-    validate_transaction(tx, view, profile, mode).map(|_| ())
+    validate_transaction(tx, view, mode).map(|_| ())
 }
 
 /// Verify a candidate Block against its parent branch view under the selected
@@ -146,15 +149,16 @@ pub fn verify_candidate_block<L: Indexer>(
     // Only tx[0].inputs[0] may spend Version 0 and only tx[0].outputs[0] may
     // create Version 0 anywhere in the Block.
     for (tx_index, tx) in block.transactions.iter().enumerate() {
-        for (out_index, output) in tx.outputs.iter().enumerate() {
-            if output.version() == Version::ZERO && !(tx_index == 0 && out_index == 0) {
-                return Err(BlockError::InvalidLutxoPlacement);
-            }
+        let first_ordinary = if tx_index == 0 { 1 } else { 0 };
+        if tx
+            .outputs
+            .iter()
+            .skip(first_ordinary)
+            .any(|output| output.version() == Version::ZERO)
+        {
+            return Err(BlockError::InvalidLutxoPlacement);
         }
-        for (in_index, input) in tx.inputs.iter().enumerate() {
-            if tx_index == 0 && in_index == 0 {
-                continue;
-            }
+        for input in tx.inputs.iter().skip(first_ordinary) {
             if let Some(utxo) = parent_view.get_output(&input.output_id())
                 && utxo.version() == Version::ZERO
             {
@@ -168,7 +172,7 @@ pub fn verify_candidate_block<L: Indexer>(
     let mut fees = 0_u128;
     for tx in &block.transactions[1..] {
         let (total_input, total_output) =
-            validate_transaction(tx, parent_view, profile, TxValidationMode::Ordinary)
+            validate_transaction(tx, parent_view, TxValidationMode::Ordinary)
                 .map_err(BlockError::TransactionError)?;
         let fee = total_input
             .checked_sub(total_output)
@@ -186,7 +190,7 @@ pub fn verify_candidate_block<L: Indexer>(
     }
 
     let (ordinary_mining_inputs, ordinary_mining_outputs) =
-        validate_transaction(tx0, parent_view, profile, TxValidationMode::MiningCandidate)
+        validate_transaction(tx0, parent_view, TxValidationMode::MiningCandidate)
             .map_err(map_mining_transaction_error)?;
 
     let difficulty = mask_difficulty(
@@ -200,24 +204,15 @@ pub fn verify_candidate_block<L: Indexer>(
     ))
     .map_err(|_| BlockError::WorkOverflow)?;
 
-    // Exact Mint Pool conservation and solved-Difficulty issuance ceiling.
-    let locked_supply_before = prev_lead_utxo.amount() as u128;
-    let locked_supply_after = lead_output.amount() as u128;
-    let conservation_left = locked_supply_after
-        .checked_add(ordinary_mining_outputs)
-        .ok_or(BlockError::ConservationError)?;
-    let conservation_right = locked_supply_before
-        .checked_add(ordinary_mining_inputs)
-        .and_then(|value| value.checked_add(fees))
-        .ok_or(BlockError::ConservationError)?;
-    if conservation_left != conservation_right {
-        return Err(BlockError::ConservationError);
-    }
-    let max_draw = profile.reward(solved_difficulty) as u128;
-    let min_supply = locked_supply_before.saturating_sub(max_draw);
-    if locked_supply_after < min_supply {
-        return Err(BlockError::RewardCeilingError);
-    }
+    check_supply_preservation(
+        profile,
+        solved_difficulty,
+        prev_lead_utxo.amount(),
+        lead_output.amount(),
+        ordinary_mining_inputs,
+        ordinary_mining_outputs,
+        fees,
+    )?;
 
     if announced_difficulty > profile.max_difficulty {
         return Err(BlockError::MaskTooDifficult);
@@ -298,6 +293,36 @@ pub fn verify_candidate_block<L: Indexer>(
     })
 }
 
+/// Check exact Mint Pool conservation and the solved-Difficulty issuance ceiling.
+pub(crate) fn check_supply_preservation(
+    profile: &NetworkProfile,
+    solved_difficulty: u16,
+    locked_supply_before: u64,
+    locked_supply_after: u64,
+    ordinary_mining_inputs: u128,
+    ordinary_mining_outputs: u128,
+    fees: u128,
+) -> Result<(), BlockError> {
+    let locked_supply_before = locked_supply_before as u128;
+    let locked_supply_after = locked_supply_after as u128;
+    let conservation_left = locked_supply_after
+        .checked_add(ordinary_mining_outputs)
+        .ok_or(BlockError::ConservationError)?;
+    let conservation_right = locked_supply_before
+        .checked_add(ordinary_mining_inputs)
+        .and_then(|value| value.checked_add(fees))
+        .ok_or(BlockError::ConservationError)?;
+    if conservation_left != conservation_right {
+        return Err(BlockError::ConservationError);
+    }
+    let max_draw = profile.reward(solved_difficulty) as u128;
+    let min_supply = locked_supply_before.saturating_sub(max_draw);
+    if locked_supply_after < min_supply {
+        return Err(BlockError::RewardCeilingError);
+    }
+    Ok(())
+}
+
 fn map_mining_transaction_error(err: TransactionError) -> BlockError {
     match err {
         TransactionError::LutxoPlacement | TransactionError::ReservedVersionZero => {
@@ -313,7 +338,6 @@ fn map_mining_transaction_error(err: TransactionError) -> BlockError {
 pub(crate) fn validate_transaction<L: Indexer>(
     tx: &Transaction,
     view: &L,
-    profile: &NetworkProfile,
     mode: TxValidationMode,
 ) -> Result<(u128, u128), TransactionError> {
     if tx.inputs.len() > MAX_ALLOWED {
@@ -331,15 +355,14 @@ pub(crate) fn validate_transaction<L: Indexer>(
     )?;
 
     match mode {
-        TxValidationMode::Ordinary => validate_ordinary(tx, view, profile),
-        TxValidationMode::MiningCandidate => validate_mining_candidate(tx, view, profile),
+        TxValidationMode::Ordinary => validate_ordinary(tx, view),
+        TxValidationMode::MiningCandidate => validate_mining_candidate(tx, view),
     }
 }
 
 fn validate_ordinary<L: Indexer>(
     tx: &Transaction,
     view: &L,
-    profile: &NetworkProfile,
 ) -> Result<(u128, u128), TransactionError> {
     if tx
         .outputs
@@ -349,21 +372,14 @@ fn validate_ordinary<L: Indexer>(
         return Err(TransactionError::ReservedVersionZero);
     }
 
-    let mut vm = Vm::with_supply_semantics(view, 0, tx, profile.supply_semantics);
-    let mut total_input = 0_u128;
-    for (index, input) in tx.inputs.iter().enumerate() {
-        let utxo = view
-            .get_output(&input.output_id())
-            .ok_or(TransactionError::InvalidOutput(input.output_id()))?;
-        if utxo.version() == Version::ZERO {
-            return Err(TransactionError::ReservedVersionZero);
-        }
-        total_input = total_input
-            .checked_add(utxo.amount() as u128)
-            .ok_or(TransactionError::AmountOverflow)?;
-        validate_ordinary_condition(&mut vm, index, input, &utxo)?;
-    }
-    let total_output = sum_outputs(&tx.outputs)?;
+    let mut vm = Vm::new(view, 0, tx);
+    let total_input = validate_ordinary_inputs(
+        tx.inputs.iter().enumerate(),
+        view,
+        &mut vm,
+        TransactionError::ReservedVersionZero,
+    )?;
+    let total_output = sum_amounts(tx.outputs.iter().map(Output::amount))?;
     if total_output > total_input {
         return Err(TransactionError::InvalidBalance {
             total_input: u64::try_from(total_input)
@@ -378,7 +394,6 @@ fn validate_ordinary<L: Indexer>(
 fn validate_mining_candidate<L: Indexer>(
     tx: &Transaction,
     view: &L,
-    profile: &NetworkProfile,
 ) -> Result<(u128, u128), TransactionError> {
     let input0 = tx.inputs.first().ok_or(TransactionError::MissingInputs)?;
     let output0 = tx.outputs.first().ok_or(TransactionError::LutxoPlacement)?;
@@ -406,30 +421,45 @@ fn validate_mining_candidate<L: Indexer>(
         return Err(TransactionError::LutxoPlacement);
     }
 
-    let mut vm = Vm::with_supply_semantics(view, 0, tx, profile.supply_semantics);
+    let mut vm = Vm::new(view, 0, tx);
     vm.verify_input(0, &utxo0, lutxo_covenant())
         .map_err(|_| TransactionError::UnauthorizedLutxo)?;
 
-    let mut ordinary_inputs = 0_u128;
-    for (index, input) in tx.inputs.iter().enumerate().skip(1) {
+    let ordinary_inputs = validate_ordinary_inputs(
+        tx.inputs.iter().enumerate().skip(1),
+        view,
+        &mut vm,
+        TransactionError::LutxoPlacement,
+    )?;
+    let ordinary_outputs = sum_amounts(tx.outputs[1..].iter().map(Output::amount))?;
+    Ok((ordinary_inputs, ordinary_outputs))
+}
+
+fn validate_ordinary_inputs<'a, L: Indexer>(
+    inputs: impl IntoIterator<Item = (usize, &'a Input)>,
+    view: &L,
+    vm: &mut Vm<'_, L>,
+    version_zero_error: TransactionError,
+) -> Result<u128, TransactionError> {
+    let mut total = 0;
+    for (index, input) in inputs {
+        let output_id = input.output_id();
         let utxo = view
-            .get_output(&input.output_id())
-            .ok_or(TransactionError::InvalidOutput(input.output_id()))?;
+            .get_output(&output_id)
+            .ok_or(TransactionError::InvalidOutput(output_id))?;
         if utxo.version() == Version::ZERO {
-            return Err(TransactionError::LutxoPlacement);
+            return Err(version_zero_error);
         }
-        ordinary_inputs = ordinary_inputs
-            .checked_add(utxo.amount() as u128)
-            .ok_or(TransactionError::AmountOverflow)?;
-        validate_ordinary_condition(&mut vm, index, input, &utxo)?;
+        total = add_amount(total, utxo.amount())?;
+        validate_ordinary_condition(vm, index, input, &utxo)?;
     }
-    Ok((ordinary_inputs, sum_outputs(&tx.outputs[1..])?))
+    Ok(total)
 }
 
 fn validate_ordinary_condition<L: Indexer>(
     vm: &mut Vm<'_, L>,
     input_index: usize,
-    input: &crate::Input,
+    input: &Input,
     utxo: &Output,
 ) -> Result<(), TransactionError> {
     let result = match utxo.version() {
@@ -451,14 +481,6 @@ fn validate_ordinary_condition<L: Indexer>(
     result.map_err(|error| TransactionError::Execution {
         output_id: input.output_id(),
         error,
-    })
-}
-
-fn sum_outputs(outputs: &[Output]) -> Result<u128, TransactionError> {
-    outputs.iter().try_fold(0_u128, |total, output| {
-        total
-            .checked_add(output.amount() as u128)
-            .ok_or(TransactionError::AmountOverflow)
     })
 }
 
@@ -1427,10 +1449,12 @@ mod tests {
         assert_eq!(validated.metadata.announced_difficulty, 0);
 
         // Alternate profile with max_difficulty = 4 isolates the upper bound.
-        let mut profile_json: serde_json::Value =
-            serde_json::from_str(crate::network::PILOT_PROFILE_JSON).unwrap();
-        profile_json["max_difficulty"] = serde_json::json!(4);
-        let alt_profile = NetworkProfile::from_json(&profile_json.to_string()).unwrap();
+        let alt_profile = NetworkProfile {
+            max_difficulty: 4,
+            ..NetworkProfile::pilot()
+        }
+        .derive_identity()
+        .unwrap();
         let alt = genesis_fixture_for(alt_profile);
         let alt_initial = alt.profile.initial_mask;
 

@@ -17,7 +17,6 @@ use helm_net::{
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    fs,
     net::TcpListener,
     path::Path,
     process::{Command, Stdio},
@@ -203,7 +202,6 @@ fn alternate_equal_mask(mask: &Hash) -> Hash {
 
 #[allow(clippy::too_many_arguments)]
 fn custom_profile(
-    name: &str,
     initial_supply: u64,
     initial_mask: Hash,
     max_difficulty: u16,
@@ -212,19 +210,18 @@ fn custom_profile(
     reward_num: u16,
     reward_den: u16,
 ) -> NetworkProfile {
-    let json = serde_json::json!({
-        "name": name,
-        "initial_supply": initial_supply,
-        "initial_mask": hex::encode(initial_mask),
-        "max_difficulty": max_difficulty,
-        "max_increase": max_increase,
-        "reward_cap": reward_cap,
-        "reward_num": reward_num,
-        "reward_den": reward_den,
-        "descendant_block_version": 1,
-        "supply_semantics": "outside_mint_pool",
-    });
-    NetworkProfile::from_json(&json.to_string()).expect("valid custom profile")
+    NetworkProfile {
+        initial_supply,
+        initial_mask,
+        max_difficulty,
+        max_increase,
+        reward_cap,
+        reward_num,
+        reward_den,
+        ..NetworkProfile::pilot()
+    }
+    .derive_identity()
+    .expect("valid custom profile")
 }
 
 fn pk(sk: &SecretKey) -> [u8; 32] {
@@ -244,7 +241,6 @@ fn template_block(
     next_mask: Hash,
     next_pool_amount: u64,
     ordinary_inputs: Vec<Input>,
-    extra_signing_keys: Vec<SecretKey>,
     payout_outputs: Vec<Output>,
     extra_transactions: Vec<Transaction>,
 ) -> Block {
@@ -262,7 +258,6 @@ fn template_block(
             next_mask,
             next_pool_amount,
             ordinary_inputs,
-            extra_signing_keys,
             payout_outputs,
             extra_transactions,
         },
@@ -283,29 +278,30 @@ fn signed_tx(owner_sk: &SecretKey, spend: OutputId, outputs: Vec<Output>) -> Tra
     Transaction::new(vec![input], outputs)
 }
 
-/// Build a fully signed and mined candidate Block with arbitrary outputs or
-/// extra Transactions. Invalid candidates still carry a valid mining proof and
-/// LUTXO signature unless explicitly mutated afterwards, so rejection reasons
-/// isolate the consensus rule under test.
-#[allow(clippy::too_many_arguments)]
+/// Build a fully signed and mined candidate Block with explicit signers and
+/// arbitrary outputs or extra Transactions. Invalid candidates still carry a
+/// valid mining proof and LUTXO signature unless explicitly mutated afterwards.
 fn raw_signed_block(
     parent_hash: Hash,
     parent_mask: Hash,
-    lead_id: OutputId,
-    lead_sk: &SecretKey,
-    mut outputs: Vec<Output>,
+    signed_inputs: &[(OutputId, &SecretKey)],
+    outputs: Vec<Output>,
     extra_transactions: Vec<Transaction>,
 ) -> Block {
-    let miner_pk = pk(lead_sk);
-    let mut lead_input = Input::builder()
-        .with_output_id(lead_id)
-        .with_public_key(miner_pk)
-        .build()
-        .unwrap();
+    let miner_pk = pk(signed_inputs[0].1);
+    let inputs = signed_inputs
+        .iter()
+        .map(|&(output_id, key)| {
+            Input::builder()
+                .with_output_id(output_id)
+                .with_public_key(pk(key))
+                .build()
+                .unwrap()
+        })
+        .collect();
     let mut block = Block::new(Version::ONE, parent_hash);
-    let mut transactions = vec![Transaction::new(vec![lead_input.clone()], outputs.clone())];
-    transactions.extend(extra_transactions);
-    block.transactions = transactions;
+    block.transactions.push(Transaction::new(inputs, outputs));
+    block.transactions.extend(extra_transactions);
     let root = block.mining_root();
     let nonce = (0u64..2_000_000)
         .find_map(|attempt| {
@@ -315,17 +311,20 @@ fn raw_signed_block(
             helm_core::matches_mask(&parent_mask, &solution).then_some(nonce)
         })
         .expect("raw candidate nonce");
-    let mask = *outputs[0]
+    let mining_tx = &mut block.transactions[0];
+    let lead_output = &mut mining_tx.outputs[0];
+    let mask = *lead_output
         .mask()
-        .expect("raw candidate lead output must be Version 0");
-    outputs[0] = Output::new_v0(outputs[0].amount(), &mask, &nonce);
-    let digest = sighash([&lead_id], outputs.iter());
-    lead_input = Input::builder()
-        .with_output_id(lead_id)
-        .sign(lead_sk, digest)
-        .build()
-        .unwrap();
-    block.transactions[0] = Transaction::new(vec![lead_input], outputs);
+        .expect("raw candidate LUTXO must be Version 0");
+    *lead_output = Output::new_v0(lead_output.amount(), &mask, &nonce);
+    let digest = sighash(signed_inputs.iter().map(|(id, _)| id), &mining_tx.outputs);
+    for (input, &(output_id, key)) in mining_tx.inputs.iter_mut().zip(signed_inputs) {
+        *input = Input::builder()
+            .with_output_id(output_id)
+            .sign(key, digest)
+            .build()
+            .unwrap();
+    }
     block
 }
 
@@ -495,7 +494,6 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
         mask4,
         990_000,
         Vec::new(),
-        Vec::new(),
         vec![Output::new_v1(10_000, &owner_pk, &[0x11; 32])],
         Vec::new(),
     );
@@ -504,8 +502,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let misplaced = raw_signed_block(
         profile.genesis_hash,
         profile.initial_mask,
-        genesis_lead,
-        &miner_sk,
+        &[(genesis_lead, &miner_sk)],
         vec![
             Output::new_v0(990_000, &mask4, &[0; 32]),
             Output::new_v1(10_000, &owner_pk, &[0x11; 32]),
@@ -537,8 +534,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let mut wrong_nonce = raw_signed_block(
         profile.genesis_hash,
         profile.initial_mask,
-        genesis_lead,
-        &miner_sk,
+        &[(genesis_lead, &miner_sk)],
         vec![
             Output::new_v0(990_000, &mask4, &[0; 32]),
             Output::new_v1(10_000, &owner_pk, &[0x11; 32]),
@@ -576,8 +572,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let over_ceiling = raw_signed_block(
         profile.genesis_hash,
         profile.initial_mask,
-        genesis_lead,
-        &miner_sk,
+        &[(genesis_lead, &miner_sk)],
         vec![
             Output::new_v0(profile.initial_supply - ceiling_draw, &mask4, &[0; 32]),
             Output::new_v1(ceiling_draw, &miner_pk, &[0; 32]),
@@ -615,8 +610,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let wrong_parent = raw_signed_block(
         block1.header().hash(),
         mask4,
-        genesis_lead,
-        &miner_sk,
+        &[(genesis_lead, &miner_sk)],
         vec![
             Output::new_v0(990_000, &mask4, &[0; 32]),
             Output::new_v1(10_000, &miner_pk, &[0x23; 32]),
@@ -649,8 +643,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let bad_fee_block = raw_signed_block(
         block1.header().hash(),
         mask4,
-        lead1_id,
-        &miner_sk,
+        &[(lead1_id, &miner_sk)],
         vec![Output::new_v0(990_000, &mask4, &[0; 32])],
         vec![bad_fee_tx],
     );
@@ -682,8 +675,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let duplicate_block = raw_signed_block(
         block1.header().hash(),
         mask4,
-        lead1_id,
-        &miner_sk,
+        &[(lead1_id, &miner_sk)],
         vec![Output::new_v0(990_000, &mask4, &[0; 32])],
         vec![duplicate_tx],
     );
@@ -711,8 +703,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let child_block = raw_signed_block(
         block1.header().hash(),
         mask4,
-        lead1_id,
-        &miner_sk,
+        &[(lead1_id, &miner_sk)],
         vec![Output::new_v0(990_000, &mask4, &[0; 32])],
         vec![tx1, tx2],
     );
@@ -749,7 +740,6 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
         bits_mask(6),
         990_000,
         Vec::new(),
-        Vec::new(),
         vec![Output::new_v1(10_000, &owner_pk, &[0x01; 32])],
         Vec::new(),
     );
@@ -772,7 +762,6 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            Vec::new(),
         );
         parent_hash = submit_accepted(&node.client, &mut store, &block).await;
     }
@@ -785,7 +774,6 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
         &miner_sk,
         mask16,
         950_000,
-        Vec::new(),
         Vec::new(),
         vec![
             Output::new_v1(25_000, &owner_pk, &[0x02; 32]),
@@ -817,7 +805,6 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
         955_000,
         Vec::new(),
         Vec::new(),
-        Vec::new(),
         vec![fee_tx],
     );
     assert_eq!(b8.transactions.len(), 2);
@@ -835,24 +822,14 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
     assert_eq!(settlement.confirmations, 1);
     assert_eq!(settlement.credited_work, "65536");
 
-    // B9: contribute 15,000 through a miner-signed ordinary Input; pool 970,000.
-    let b7_tx_hash = b7.transactions[0].hash();
-    let contribution_id = OutputId::new(b7_tx_hash, 2);
-    let contribution_input = Input::builder()
-        .with_output_id(contribution_id)
-        .with_public_key(owner_pk)
-        .build()
-        .unwrap();
-    let b9 = template_block(
-        &profile,
-        &store,
+    // B9: sign the 15,000-unit contribution after selecting the Nonce.
+    let contribution_id = OutputId::new(b7.transactions[0].hash(), 2);
+    let lead_id = OutputId::new(b8.transactions[0].hash(), 0);
+    let b9 = raw_signed_block(
         parent_hash,
-        &miner_sk,
         mask16,
-        970_000,
-        vec![contribution_input],
-        vec![owner_sk],
-        Vec::new(),
+        &[(lead_id, &miner_sk), (contribution_id, &owner_sk)],
+        vec![Output::new_v0(970_000, &mask16, &[0; 32])],
         Vec::new(),
     );
     parent_hash = submit_accepted(&node.client, &mut store, &b9).await;
@@ -873,7 +850,6 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
         &miner_sk,
         mask16,
         950_000,
-        Vec::new(),
         Vec::new(),
         vec![Output::new_v1(20_000, &owner_pk, &[0x05; 32])],
         Vec::new(),
@@ -898,16 +874,7 @@ async fn submit_accepted(client: &RpcClient, store: &mut BodyStore, block: &Bloc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_admission_enforces_sponsorship_fixtures() {
     let requested_mask = bits_mask(4);
-    let profile = custom_profile(
-        "helm-revised-sponsor-v1",
-        1_000_000,
-        requested_mask,
-        16,
-        2,
-        100_000,
-        3,
-        4,
-    );
+    let profile = custom_profile(1_000_000, requested_mask, 16, 2, 100_000, 3, 4);
     let network = format!("helm-revised-sponsor-{}", std::process::id());
     let (node, _dir) = start_node(profile.clone(), &network, 13).await;
     let miner_sk = [41u8; 32];
@@ -924,7 +891,6 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
         &miner_sk,
         requested_mask,
         950_000,
-        Vec::new(),
         Vec::new(),
         vec![
             Output::new_v2_with_commitment(7, &exact_script, &requested_mask),
@@ -956,7 +922,6 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
                 next_mask,
                 next_pool_amount,
                 ordinary_inputs,
-                extra_signing_keys: Vec::new(),
                 payout_outputs: vec![Output::new_v1(payout, &miner_pk, &[0; 32])],
                 extra_transactions: Vec::new(),
             },
@@ -1050,7 +1015,6 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
         requested_mask,
         pool_target - 7,
         Vec::new(),
-        Vec::new(),
         vec![offer],
         Vec::new(),
     );
@@ -1069,16 +1033,7 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winner() {
-    let profile = custom_profile(
-        "helm-revised-fork-v1",
-        100_000,
-        bits_mask(1),
-        3,
-        1,
-        10_000,
-        3,
-        4,
-    );
+    let profile = custom_profile(100_000, bits_mask(1), 3, 1, 10_000, 3, 4);
     let network = format!("helm-revised-fork-{}", std::process::id());
     let (a, _a_dir) = start_node(profile.clone(), &network, 14).await;
     let (b, _b_dir) = start_node(profile.clone(), &network, 15).await;
@@ -1096,7 +1051,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     store.insert(&a1);
     let a2 = template_block(
@@ -1106,7 +1060,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         &miner_sk,
         bits_mask(2),
         100_000,
-        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1123,7 +1076,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     store.insert(&b1);
     let b2 = template_block(
@@ -1133,7 +1085,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         &miner_sk,
         bits_mask(1),
         100_000,
-        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1149,7 +1100,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     store.insert(&b3);
     let a3 = template_block(
@@ -1159,7 +1109,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         &miner_sk,
         bits_mask(1),
         100_000,
-        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1233,7 +1182,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     store.insert(&d1);
     let d2 = template_block(
@@ -1243,7 +1191,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         &miner_sk,
         bits_mask(1),
         100_000,
-        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1259,7 +1206,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     store.insert(&e1);
     let e2 = template_block(
@@ -1272,7 +1218,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     store.insert(&e2);
     let e3 = template_block(
@@ -1282,7 +1227,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         &miner_sk,
         [0u8; 32],
         100_000,
-        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1322,7 +1266,6 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        Vec::new(),
     );
     let mut invalid = e4;
     invalid.transactions[0].inputs[0].set_signature([7u8; 64]);
@@ -1350,16 +1293,7 @@ fn branch_script() -> Hash {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
-    let profile = custom_profile(
-        "helm-revised-branch-v1",
-        100_000,
-        bits_mask(1),
-        3,
-        1,
-        100_000,
-        3,
-        4,
-    );
+    let profile = custom_profile(100_000, bits_mask(1), 3, 1, 100_000, 3, 4);
     let network = format!("helm-revised-branch-{}", std::process::id());
     let dir = tempfile::tempdir().unwrap();
     let node = start_node_at(profile.clone(), &network, 17, dir.path()).await;
@@ -1378,7 +1312,6 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
         &miner_sk,
         bits_mask(1),
         97_000,
-        Vec::new(),
         Vec::new(),
         vec![
             Output::new_v2_with_commitment(1_000, &script, &[0x33; 32]),
@@ -1419,7 +1352,6 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
         &miner_sk,
         bits_mask(1),
         97_000,
-        Vec::new(),
         Vec::new(),
         vec![Output::new_v1(500, &miner_pk, &[0x77; 32])],
         vec![spend_script.clone()],
@@ -1472,7 +1404,6 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
         bits_mask(2),
         97_000,
         Vec::new(),
-        Vec::new(),
         vec![Output::new_v1(100, &miner_pk, &[0x92; 32])],
         vec![spend_miner],
     );
@@ -1499,8 +1430,7 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
     let bad_candidate = raw_signed_block(
         y1.header().hash(),
         bits_mask(2),
-        y1_lead,
-        &miner_sk,
+        &[(y1_lead, &miner_sk)],
         vec![Output::new_v0(97_000, &bits_mask(2), &[0; 32])],
         vec![bad_tx],
     );
@@ -1558,7 +1488,6 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
         &miner_sk,
         bits_mask(2),
         97_000,
-        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1663,44 +1592,13 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
 async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     let temp = tempfile::tempdir().unwrap();
 
-    // Real node process rejects the removed legacy profile selection.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
-    command
-        .current_dir(temp.path())
-        .env_clear()
-        .env("HELM_INDEX_DB_PATH", temp.path().join("legacy.db"))
-        .env("HELM_BLOCK_FILE", temp.path().join("legacy.dat"))
-        .env("HELM_NETWORK_NAME", "helm-revised-legacy-reject")
-        .env("HELM_NETWORK_PROFILE", "legacy")
-        .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
-        .env("HELM_API_PORT", free_port().to_string());
-    let output = run_node_expect_failure(&mut command);
-    assert!(!output.status.success());
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(text.contains("legacy profile is not supported"), "{text}");
-
     // Mismatched revised storage fails with actionable fresh-path guidance.
     let profile = NetworkProfile::pilot();
     let db_path = temp.path().join("mismatch.db");
-    let mut db = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
-    db.add_block(&profile.genesis_block()).unwrap();
+    let alternate = custom_profile(1_000_000, bits_mask(4), 16, 1, 100_000, 61, 64);
+    let mut db = RedbIndexer::open_experimental(&db_path, &alternate).unwrap();
+    db.add_block(&alternate.genesis_block()).unwrap();
     drop(db);
-    let alternate = custom_profile(
-        "helm-revised-alternate-storage-v1",
-        1_000_000,
-        bits_mask(4),
-        16,
-        1,
-        100_000,
-        61,
-        64,
-    );
-    let profile_path = temp.path().join("alternate.json");
-    fs::write(&profile_path, alternate.to_json_pretty().unwrap()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
     command
         .current_dir(temp.path())
@@ -1708,10 +1606,6 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
         .env("HELM_INDEX_DB_PATH", &db_path)
         .env("HELM_BLOCK_FILE", temp.path().join("mismatch.dat"))
         .env("HELM_NETWORK_NAME", "helm-revised-storage-reject")
-        .env(
-            "HELM_NETWORK_PROFILE",
-            format!("file:{}", profile_path.display()),
-        )
         .env("HELM_SECRET_KEY", hex::encode([2u8; 32]))
         .env("HELM_API_PORT", free_port().to_string());
     let output = run_node_expect_failure(&mut command);
@@ -1741,16 +1635,7 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     // when explicitly dialled under the same network name.
     let network = format!("helm-revised-cross-profile-{}", std::process::id());
     let (node_a, _dir_a) = start_node(profile.clone(), &network, 19).await;
-    let other_profile = custom_profile(
-        "helm-revised-other-peer-v1",
-        1_000_000,
-        bits_mask(4),
-        16,
-        1,
-        100_000,
-        61,
-        64,
-    );
+    let other_profile = custom_profile(1_000_000, bits_mask(4), 16, 1, 100_000, 61, 64);
     let (node_b, _dir_b) = start_node(other_profile.clone(), &network, 20).await;
     node_b
         .client
@@ -1778,7 +1663,6 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
         &[71u8; 32],
         bits_mask(4),
         999_000,
-        Vec::new(),
         Vec::new(),
         vec![Output::new_v1(1_000, &pk(&[72u8; 32]), &[0; 32])],
         Vec::new(),
