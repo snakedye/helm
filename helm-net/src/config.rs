@@ -4,6 +4,7 @@ Configuration loader for the network node.
 Use `Config::from_env()` to construct a configuration from environment variables or a `.env` file.
 */
 
+use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -11,7 +12,6 @@ use std::net::IpAddr;
 
 use const_hex as hex;
 use helm_core::PublicKey;
-use libp2p::identity::ed25519::{Keypair, SecretKey};
 
 /// Error type for config parsing issues.
 #[derive(Debug)]
@@ -39,28 +39,38 @@ impl fmt::Display for ConfigError {
 
 impl Error for ConfigError {}
 
-/// Read an environment variable, returning `None` when unset or empty.
-/// The returned value is always trimmed.
-fn env_var(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+struct Settings(HashMap<String, String>);
 
-/// Parse an environment variable as `T`, naming the expected type in errors.
-fn parse_env<T>(name: &'static str, kind: &str) -> Result<Option<T>, ConfigError>
-where
-    T: std::str::FromStr,
-    T::Err: fmt::Display,
-{
-    env_var(name)
-        .map(|value| {
-            value
-                .parse::<T>()
-                .map_err(|err| ConfigError::new(name, format!("invalid {kind}: {err}")))
-        })
-        .transpose()
+impl Settings {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn parse<T>(&self, name: &'static str) -> Result<Option<T>, ConfigError>
+    where
+        T: std::str::FromStr,
+        T::Err: fmt::Display,
+    {
+        self.get(name)
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|err| ConfigError::new(name, format!("invalid value: {err}")))
+            })
+            .transpose()
+    }
+
+    fn flag(&self, name: &'static str, default: bool) -> Result<bool, ConfigError> {
+        match self.get(name).map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(default),
+            Some("true" | "1") => Ok(true),
+            Some("false" | "0") => Ok(false),
+            _ => Err(ConfigError::new(name, "expected true or false")),
+        }
+    }
 }
 
 /// The configuration consumed by the HTTP API layer.
@@ -93,7 +103,7 @@ impl fmt::Debug for ApiConfig {
     }
 }
 
-/// The configuration of an [`crate::EuppNode`].
+/// The configuration of a HELM node.
 #[derive(Clone)]
 pub struct Config {
     /// Optional TCP port for the HTTP API.
@@ -174,11 +184,6 @@ pub struct Config {
     /// Environment variable: `HELM_MIN_RELAY_FEE_RATE`
     pub min_relay_fee_rate: f64,
 
-    /// Local outbound gossip delay for accepted/mined blocks in milliseconds.
-    ///
-    /// Environment variable: `HELM_BLOCK_PROPAGATION_DELAY_MS`
-    pub block_propagation_delay_ms: u64,
-
     /// Whether mDNS peer discovery is enabled.
     ///
     /// Environment variable: `HELM_MDNS`
@@ -208,7 +213,6 @@ impl Default for Config {
             api_max_body_bytes: 1_048_576,
             api_timeout_secs: 30,
             min_relay_fee_rate: 1.0,
-            block_propagation_delay_ms: 0,
             mdns_enabled: true,
             peer_discovery_explicit: false,
         }
@@ -233,10 +237,6 @@ impl fmt::Debug for Config {
             .field("api_max_body_bytes", &self.api_max_body_bytes)
             .field("api_timeout_secs", &self.api_timeout_secs)
             .field("min_relay_fee_rate", &self.min_relay_fee_rate)
-            .field(
-                "block_propagation_delay_ms",
-                &self.block_propagation_delay_ms,
-            )
             .field("mdns_enabled", &self.mdns_enabled)
             .field("peer_discovery_explicit", &self.peer_discovery_explicit)
             .finish()
@@ -244,70 +244,47 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    /// Load configuration from environment variables or a `.env` file.
-    ///
-    /// Recognized environment variables:
-    /// - `HELM_API_PORT` - optional HTTP API port (u16)
-    /// - `HELM_API_BIND` - HTTP API bind address (defaults to `127.0.0.1`)
-    /// - `HELM_API_CORS_ORIGINS` - comma-separated CORS origins (empty disables)
-    /// - `HELM_API_RATE_LIMIT_PER_MIN` - per-IP fixed-window rate limit (`0` disables)
-    /// - `HELM_API_MAX_BODY_BYTES` - request body limit in bytes
-    /// - `HELM_API_TIMEOUT_SECS` - request timeout in seconds
-    /// - `HELM_MIN_RELAY_FEE_RATE` - mempool relay floor in units per vbyte
-    /// - `HELM_P2P_PORT` - optional libp2p port (u16), OS-assigned if omitted
-    /// - `HELM_SECRET_KEY` - required hex-encoded 32-byte ed25519 secret key
-    /// - `HELM_MINING_ENABLED` - optional bool, defaults to `false`
-    /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
-    /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
-    /// - `HELM_BLOCK_FILE` - optional path to the full block store (omit for pruning)
-    /// - `HELM_GOSSIP_NAMESPACE` - optional prefix for the gossipsub topic
-    /// - `HELM_BLOCK_PROPAGATION_DELAY_MS` - optional outbound block gossip delay (default 0)
-    /// - `HELM_MDNS` - optional bool (default `true`; harness sets `false`)
-    /// - `HELM_PEER_DISCOVERY` - `explicit` limits peers to configured/dialled peers
-    /// - `HELM_BOOTSTRAP_MULTIADDR` - optional bootstrap node multiaddr used for initial dialing
+    /// Process variables override the working directory's optional `.env`.
+    /// Never mutate the process environment from the running Tokio runtime.
     pub fn from_env() -> Result<Self, ConfigError> {
-        // Load .env if present, ignore errors
-        let _ = dotenv::dotenv();
+        let mut values = HashMap::new();
+        match dotenvy::from_path_iter(".env") {
+            Ok(entries) => {
+                for entry in entries {
+                    // Parsing errors can include the entire line, including key material.
+                    let (name, value) =
+                        entry.map_err(|_| ConfigError::new(".env", "invalid entry"))?;
+                    values.entry(name).or_insert(value);
+                }
+            }
+            Err(err) if err.not_found() => {}
+            Err(_) => return Err(ConfigError::new(".env", "cannot read configuration")),
+        }
+        for (name, value) in env::vars_os() {
+            let Ok(name) = name.into_string() else {
+                continue;
+            };
+            if name.starts_with("HELM_") || name == "SECRET_KEY" {
+                let value = value.into_string().map_err(|_| {
+                    ConfigError::new("environment", "invalid UTF-8 in node settings")
+                })?;
+                values.insert(name, value);
+            }
+        }
+        Self::from_settings(Settings(values))
+    }
 
-        let api_port = env_var("HELM_API_PORT")
-            .map(|s| {
-                s.parse::<u16>()
-                    .map_err(|e| ConfigError::new("HELM_API_PORT", format!("invalid u16: {e}")))
-            })
-            .transpose()?;
+    fn from_settings(settings: Settings) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
+        let api_port = settings.parse("HELM_API_PORT")?;
+        let p2p_port = settings.parse("HELM_P2P_PORT")?;
+        let mining_enabled = settings.flag("HELM_MINING_ENABLED", defaults.mining_enabled)?;
+        let lazy = settings.flag("HELM_MINING_LAZY", defaults.lazy)?;
+        let index_db_path = settings.get("HELM_INDEX_DB_PATH").map(str::to_owned);
+        let block_file_path = settings.get("HELM_BLOCK_FILE").map(str::to_owned);
 
-        let p2p_port = env_var("HELM_P2P_PORT")
-            .map(|s| {
-                s.parse::<u16>()
-                    .map_err(|e| ConfigError::new("HELM_P2P_PORT", format!("invalid u16: {e}")))
-            })
-            .transpose()?;
-
-        let mining_enabled = env_var("HELM_MINING_ENABLED")
-            .map(|value| parse_bool("HELM_MINING_ENABLED", &value))
-            .transpose()?
-            .unwrap_or(false);
-
-        let lazy = env_var("HELM_MINING_LAZY")
-            .map(|s| match s.to_ascii_lowercase().as_str() {
-                "true" | "1" => Ok(true),
-                "false" | "0" => Ok(false),
-                _ => Err(ConfigError::new(
-                    "HELM_MINING_LAZY",
-                    format!("invalid bool `{s}` (expected `true` or `false`)"),
-                )),
-            })
-            .transpose()?
-            .unwrap_or(true);
-
-        let index_db_path = env_var("HELM_INDEX_DB_PATH");
-        let block_file_path = env_var("HELM_BLOCK_FILE");
-
-        let mdns_requested = env_var("HELM_MDNS")
-            .map(|value| parse_bool("HELM_MDNS", &value))
-            .transpose()?
-            .unwrap_or(true);
-        let peer_discovery_explicit = match env_var("HELM_PEER_DISCOVERY").as_deref() {
+        let mdns_requested = settings.flag("HELM_MDNS", defaults.mdns_enabled)?;
+        let peer_discovery_explicit = match settings.get("HELM_PEER_DISCOVERY") {
             None => false,
             Some("explicit") => true,
             Some("mdns" | "auto" | "default") => false,
@@ -319,17 +296,14 @@ impl Config {
             }
         };
         let mdns_enabled = mdns_requested && !peer_discovery_explicit;
-        let block_propagation_delay_ms =
-            parse_env::<u64>("HELM_BLOCK_PROPAGATION_DELAY_MS", "u64")?.unwrap_or(0);
+        let gossip_namespace = settings.get("HELM_GOSSIP_NAMESPACE").map(str::to_owned);
+        let bootstrap_multiaddr = settings.get("HELM_BOOTSTRAP_MULTIADDR").map(str::to_owned);
 
-        let gossip_namespace = env_var("HELM_GOSSIP_NAMESPACE");
-
-        let bootstrap_multiaddr = env_var("HELM_BOOTSTRAP_MULTIADDR");
-
-        let api_bind =
-            parse_env::<IpAddr>("HELM_API_BIND", "IP")?.unwrap_or(IpAddr::from([127, 0, 0, 1]));
-
-        let api_cors_origins = env_var("HELM_API_CORS_ORIGINS")
+        let api_bind = settings
+            .parse("HELM_API_BIND")?
+            .unwrap_or(defaults.api_bind);
+        let api_cors_origins = settings
+            .get("HELM_API_CORS_ORIGINS")
             .map(|s| {
                 s.split(',')
                     .map(str::trim)
@@ -339,11 +313,13 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let api_rate_limit_per_min =
-            parse_env::<u32>("HELM_API_RATE_LIMIT_PER_MIN", "u32")?.unwrap_or(120);
+        let api_rate_limit_per_min = settings
+            .parse("HELM_API_RATE_LIMIT_PER_MIN")?
+            .unwrap_or(defaults.api_rate_limit_per_min);
 
-        let api_max_body_bytes =
-            parse_env::<usize>("HELM_API_MAX_BODY_BYTES", "usize")?.unwrap_or(1_048_576);
+        let api_max_body_bytes = settings
+            .parse("HELM_API_MAX_BODY_BYTES")?
+            .unwrap_or(defaults.api_max_body_bytes);
         if !(1024..=16_777_216).contains(&api_max_body_bytes) {
             return Err(ConfigError::new(
                 "HELM_API_MAX_BODY_BYTES",
@@ -351,7 +327,9 @@ impl Config {
             ));
         }
 
-        let api_timeout_secs = parse_env::<u64>("HELM_API_TIMEOUT_SECS", "u64")?.unwrap_or(30);
+        let api_timeout_secs = settings
+            .parse("HELM_API_TIMEOUT_SECS")?
+            .unwrap_or(defaults.api_timeout_secs);
         if !(1..=300).contains(&api_timeout_secs) {
             return Err(ConfigError::new(
                 "HELM_API_TIMEOUT_SECS",
@@ -359,7 +337,9 @@ impl Config {
             ));
         }
 
-        let min_relay_fee_rate = parse_env::<f64>("HELM_MIN_RELAY_FEE_RATE", "f64")?.unwrap_or(1.0);
+        let min_relay_fee_rate = settings
+            .parse("HELM_MIN_RELAY_FEE_RATE")?
+            .unwrap_or(defaults.min_relay_fee_rate);
         if !min_relay_fee_rate.is_finite() || min_relay_fee_rate < 0.0 {
             return Err(ConfigError::new(
                 "HELM_MIN_RELAY_FEE_RATE",
@@ -367,19 +347,17 @@ impl Config {
             ));
         }
 
-        let sk_hex = env_var("HELM_SECRET_KEY")
-            .or_else(|| env_var("SECRET_KEY"))
+        let sk_hex = settings
+            .get("HELM_SECRET_KEY")
+            .or_else(|| settings.get("SECRET_KEY"))
             .ok_or_else(|| {
                 ConfigError::new("HELM_SECRET_KEY", "hex-encoded 32-byte key not set")
             })?;
 
         let sk_hex_trimmed = sk_hex.trim_start_matches("0x");
 
-        let secret_key = hex::decode_to_array(sk_hex_trimmed).map_err(|e| {
-            ConfigError::new(
-                "HELM_SECRET_KEY",
-                format!("invalid hex (expected 64 hex chars): {e}"),
-            )
+        let secret_key = hex::decode_to_array(sk_hex_trimmed).map_err(|_| {
+            ConfigError::new("HELM_SECRET_KEY", "invalid hex (expected 64 hex chars)")
         })?;
 
         Ok(Config {
@@ -398,7 +376,6 @@ impl Config {
             api_max_body_bytes,
             api_timeout_secs,
             min_relay_fee_rate,
-            block_propagation_delay_ms,
             mdns_enabled,
             peer_discovery_explicit,
         })
@@ -411,9 +388,9 @@ impl Config {
 
     /// Retrieve the public key.
     pub fn public_key(&self) -> PublicKey {
-        let sk = SecretKey::try_from_bytes(self.secret_key.clone().as_mut()).unwrap();
-        let kp = Keypair::from(sk);
-        kp.public().to_bytes()
+        helm_core::keypair(&self.secret_key)
+            .verifying_key()
+            .to_bytes()
     }
 
     /// Whether mDNS discovery should be active for this configuration.
@@ -432,49 +409,20 @@ impl Config {
     }
 }
 
-fn parse_bool(var: &'static str, value: &str) -> Result<bool, ConfigError> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err(ConfigError::new(
-            var,
-            format!("invalid bool `{value}` (expected `true` or `false`)"),
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    fn from_env_parses_explicit_discovery_and_disables_mdns() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let values = [
-            ("HELM_GOSSIP_NAMESPACE", "helm-mdns-test".to_string()),
-            ("HELM_MINING_ENABLED", "true".to_string()),
-            ("HELM_BLOCK_FILE", "/tmp/helm-mdns-blocks.dat".to_string()),
-            ("HELM_SECRET_KEY", hex::encode([9u8; 32])),
-            ("HELM_MDNS", "false".to_string()),
-            ("HELM_PEER_DISCOVERY", "explicit".to_string()),
-        ];
-        // SAFETY: serialized by ENV_LOCK.
-        unsafe {
-            for (key, value) in &values {
-                env::set_var(key, value);
-            }
-        }
-        let config = Config::from_env().unwrap();
-        // SAFETY: serialized by ENV_LOCK.
-        unsafe {
-            for (key, _) in &values {
-                env::remove_var(key);
-            }
-        }
+    fn explicit_discovery_disables_mdns() {
+        let settings = Settings(HashMap::from([
+            ("HELM_GOSSIP_NAMESPACE".into(), "helm-mdns-test".into()),
+            ("HELM_MINING_ENABLED".into(), "true".into()),
+            ("HELM_SECRET_KEY".into(), hex::encode([9u8; 32])),
+            ("HELM_MDNS".into(), "true".into()),
+            ("HELM_PEER_DISCOVERY".into(), "explicit".into()),
+        ]));
+        let config = Config::from_settings(settings).unwrap();
         assert!(!config.mdns_enabled);
         assert!(config.peer_discovery_explicit);
         assert_eq!(config.gossip_namespace.as_deref(), Some("helm-mdns-test"));
@@ -483,6 +431,15 @@ mod tests {
 
     #[test]
     fn mining_is_disabled_by_default() {
-        assert!(!Config::default().mining_enabled);
+        let key = hex::encode([9u8; 32]);
+        let config = Config::from_settings(Settings(HashMap::from([(
+            "HELM_SECRET_KEY".into(),
+            key.clone(),
+        )])))
+        .unwrap();
+        assert!(!config.mining_enabled);
+        assert!(config.lazy);
+        assert!(config.api_bind.is_loopback());
+        assert!(!format!("{config:?}").contains(&key));
     }
 }

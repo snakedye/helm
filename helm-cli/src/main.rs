@@ -5,14 +5,13 @@ use helm_core::{
     ledger::{OutputEntry, Query},
     sighash,
 };
+use reqwest::blocking::{Client, RequestBuilder};
 use std::time::Duration;
 
-// ============================================================================
-// CLI STRUCTURES
-// ============================================================================
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// A CLI for interacting with the Eupp node via its HTTP REST API.
-#[derive(Parser, Debug)]
+/// A CLI for interacting with the HELM node via its HTTP REST API.
+#[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
     /// The base URL of the node's REST API (e.g. http://127.0.0.1:3000).
@@ -22,13 +21,17 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 enum Command {
     /// Send a P2PKH transaction to a recipient identified by their public key hash (address).
     SendTo {
         /// The secret key to sign the transaction with (hex-encoded).
-        #[arg(long)]
+        #[arg(long, env = "HELM_WALLET_SECRET_KEY", hide_env_values = true)]
         secret_key: String,
+
+        /// Absolute Fee in ledger units, deducted in addition to the amount.
+        #[arg(long, default_value_t = 0)]
+        fee: u64,
 
         /// The public key hash (address/commitment) of the recipient (hex-encoded, 32 bytes).
         #[arg(long)]
@@ -65,71 +68,22 @@ enum Command {
     },
 }
 
-// ============================================================================
-// UTILITY FUNCTIONS
-// ============================================================================
-
-fn build_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("Failed to build HTTP client")
-}
-
-fn base_url(peer: &str) -> String {
-    peer.trim_end_matches('/').to_string()
-}
-
-fn post_json<B, T>(client: &reqwest::blocking::Client, url: String, body: &B, action: &str) -> T
-where
-    B: serde::Serialize,
-    T: serde::de::DeserializeOwned,
-{
-    let resp = client
-        .post(url)
-        .json(body)
-        .send()
-        .unwrap_or_else(|error| panic!("Failed to {action}: {error}"));
-
-    let status = resp.status();
-    let text = resp.text().unwrap_or_default();
+fn request<T: serde::de::DeserializeOwned>(builder: RequestBuilder) -> Result<T> {
+    let response = builder.send()?;
+    let status = response.status();
     if !status.is_success() {
-        panic!("Failed to {action}: {text}");
+        return Err(format!("node returned {status}: {}", response.text()?).into());
     }
-
-    serde_json::from_str(&text)
-        .unwrap_or_else(|error| panic!("Failed to parse {action} response: {error}: {text}"))
+    Ok(response.json()?)
 }
 
-fn fetch_outputs(
-    client: &reqwest::blocking::Client,
-    base: &str,
-    query: &Query,
-) -> Vec<OutputEntry> {
-    post_json(
-        client,
-        format!("{base}/outputs/search"),
-        query,
-        "fetch UTXOs",
-    )
+fn broadcast(client: &Client, base: &str, tx: &Transaction) -> Result<TransactionHash> {
+    let hash: TransactionHash = request(client.post(format!("{base}/transactions")).json(tx))?;
+    if hash != tx.hash() {
+        return Err("node returned a different Transaction Hash".into());
+    }
+    Ok(hash)
 }
-
-fn broadcast_transaction(
-    client: &reqwest::blocking::Client,
-    base: &str,
-    tx: &Transaction,
-) -> TransactionHash {
-    post_json(
-        client,
-        format!("{base}/transactions"),
-        tx,
-        "broadcast transaction",
-    )
-}
-
-// ============================================================================
-// OUTPUT FORMATTING
-// ============================================================================
 
 fn print_section(title: &str) {
     println!("\n╭─ {} ─────────────────────────────────────", title);
@@ -143,64 +97,71 @@ fn print_end_section() {
     println!("╰────────────────────────────────────────────\n");
 }
 
-// ============================================================================
-// COMMAND HANDLERS
-// ============================================================================
-
-fn cmd_send_to(peer: &str, secret_key: &str, address_hex: Option<&String>, amount: u64) {
-    let base = base_url(peer);
-    let client = build_client();
-
-    // --- Parse credentials ---
-    let secret_key = hex::decode_to_array(secret_key).expect("Invalid hex for secret key");
+fn cmd_send_to(
+    client: &Client,
+    base: &str,
+    secret_key: &str,
+    address_hex: Option<&str>,
+    amount: u64,
+    fee: u64,
+) -> Result<()> {
+    let secret_key =
+        hex::decode_to_array(secret_key).map_err(|_| "expected a 32-byte hex wallet key")?;
     let signing_key = keypair(&secret_key);
     let public_key = signing_key.verifying_key().to_bytes();
     let data = [0_u8; 32];
     let self_address = commitment(&public_key, Some(data.as_slice()));
-
-    // --- Parse recipient address ---
     let recipient_address: Hash = address_hex
-        .map(|hex| hex::decode_to_array(hex).expect("Invalid hex for recipient address"))
+        .map(hex::decode_to_array)
+        .transpose()
+        .map_err(|_| "expected a 32-byte hex recipient address")?
         .unwrap_or(self_address);
 
-    // --- Fetch UTXOs ---
     let query = Query::Addresses(vec![self_address]);
-    let outputs = fetch_outputs(&client, &base, &query);
-    let utxos = outputs.iter().take(255);
-    let balance: u64 = utxos.clone().map(|entry| entry.output.amount()).sum();
+    let outputs: Vec<OutputEntry> =
+        request(client.post(format!("{base}/outputs/search")).json(&query))?;
+    // The address index includes every Output Version. Only spend the
+    // Single-Key Outputs locked to this wallet's key and data.
+    let utxos = outputs
+        .iter()
+        .filter(|entry| {
+            entry.output.version() == Version::ONE
+                && entry.output.address() == &self_address
+                && entry.output.data() == &data
+                && entry.output.amount() > 0
+        })
+        .take(256);
+    let balance = utxos
+        .clone()
+        .try_fold(0_u64, |total, entry| {
+            total.checked_add(entry.output.amount())
+        })
+        .ok_or("wallet balance overflow")?;
+    let change = balance
+        .checked_sub(amount)
+        .and_then(|rest| rest.checked_sub(fee))
+        .ok_or("insufficient spendable balance for amount and fee")?;
 
     print_section("Wallet Information");
     print_entry("Address", &hex::encode_prefixed(self_address));
     print_entry("Spendable Balance", &format!("{} units", balance));
     print_end_section();
 
-    if amount > balance {
-        panic!(
-            "\n  ❌ Insufficient balance: have {} but trying to send {}",
-            balance, amount
-        );
-    }
-
-    // --- Build transaction ---
-    let data: Hash = [0u8; 32];
     let to_remote = Output::to_address(Version::ONE, amount, &recipient_address, &data);
-    let change = balance.saturating_sub(amount);
     let to_self = Output::new_v1(change, &public_key, &data);
     let new_outputs = vec![to_remote, to_self];
 
-    // --- Sign inputs ---
     let sighash_val = sighash(utxos.clone().map(|entry| &entry.id), &new_outputs);
 
     let inputs: Vec<Input> = utxos
-        .clone()
         .map(|entry| {
             Input::builder()
                 .with_output_id(entry.id)
                 .sign(signing_key.as_bytes(), sighash_val)
                 .build()
-                .unwrap()
         })
-        .collect();
+        .collect::<Option<_>>()
+        .ok_or("failed to sign input")?;
     let tx = Transaction::new(inputs, new_outputs);
 
     let tx_hash = tx.hash();
@@ -208,49 +169,32 @@ fn cmd_send_to(peer: &str, secret_key: &str, address_hex: Option<&String>, amoun
     print_entry("Hash", &format!("0x{}", hex::encode(tx_hash)));
     print_entry("Amount", &format!("{} units", amount));
     print_entry("Recipient", &hex::encode_prefixed(recipient_address));
+    print_entry("Fee", &format!("{} units", fee));
     print_entry("Change", &format!("{} units", change));
     print_end_section();
 
-    // --- Broadcast transaction ---
-    let broadcasted_hash = broadcast_transaction(&client, &base, &tx);
+    let broadcasted_hash = broadcast(client, base, &tx)?;
     print_section("Broadcast Status");
     print_entry("Status", "✓ Success");
     print_entry("Transaction Hash", &hex::encode_prefixed(broadcasted_hash));
     print_end_section();
+    Ok(())
 }
 
-fn cmd_broadcast(peer: &str, tx_json: &str) {
-    let base = base_url(peer);
-    let client = build_client();
-
-    // --- Parse and display transaction ---
-    let tx: Transaction = serde_json::from_str(tx_json).expect("Failed to parse transaction JSON");
+fn cmd_broadcast(client: &Client, base: &str, tx_json: &str) -> Result<()> {
+    let tx: Transaction = serde_json::from_str(tx_json)?;
     let tx_hash = tx.hash();
 
     print_section("Transaction Information");
     print_entry("Hash", &hex::encode_prefixed(tx_hash));
     print_end_section();
 
-    // --- Broadcast transaction ---
-    let broadcasted_hash = broadcast_transaction(&client, &base, &tx);
+    let broadcasted_hash = broadcast(client, base, &tx)?;
     print_section("Broadcast Status");
     print_entry("Status", "✓ Success");
     print_entry("Confirmed Hash", &hex::encode(broadcasted_hash));
     print_end_section();
-}
-
-fn get_json(client: &reqwest::blocking::Client, url: String, action: &str) -> serde_json::Value {
-    let resp = client
-        .get(url)
-        .send()
-        .unwrap_or_else(|error| panic!("Failed to {action}: {error}"));
-    let status = resp.status();
-    let text = resp.text().unwrap_or_default();
-    if !status.is_success() {
-        panic!("Failed to {action}: {text}");
-    }
-    serde_json::from_str(&text)
-        .unwrap_or_else(|error| panic!("Failed to parse {action} response: {error}: {text}"))
+    Ok(())
 }
 
 fn display_value(value: &serde_json::Value, key: &str) -> String {
@@ -264,10 +208,8 @@ fn display_value(value: &serde_json::Value, key: &str) -> String {
     }
 }
 
-fn cmd_info(peer: &str) {
-    let base = base_url(peer);
-    let client = build_client();
-    let info = get_json(&client, format!("{base}/info"), "fetch network info");
+fn cmd_info(client: &Client, base: &str) -> Result<()> {
+    let info = request(client.get(format!("{base}/info")))?;
 
     print_section("Network Information");
     print_entry("Status", &display_value(&info, "status"));
@@ -296,12 +238,11 @@ fn cmd_info(peer: &str) {
     print_entry("Public Key", &display_value(&info, "public_key"));
     print_entry("Peers", &display_value(&info, "peers"));
     print_end_section();
+    Ok(())
 }
 
-fn cmd_supply(peer: &str) {
-    let base = base_url(peer);
-    let client = build_client();
-    let supply = get_json(&client, format!("{base}/supply"), "fetch supply");
+fn cmd_supply(client: &Client, base: &str) -> Result<()> {
+    let supply = request(client.get(format!("{base}/supply")))?;
 
     print_section("Supply Information");
     print_entry("Tip Hash", &display_value(&supply, "tip_hash"));
@@ -327,17 +268,12 @@ fn cmd_supply(peer: &str) {
         &display_value(&supply, "tip_announced_difficulty"),
     );
     print_end_section();
+    Ok(())
 }
 
-fn cmd_settlement(peer: &str, tx_hash: &str) {
-    let base = base_url(peer);
-    let client = build_client();
+fn cmd_settlement(client: &Client, base: &str, tx_hash: &str) -> Result<()> {
     let hash = tx_hash.trim_start_matches("0x");
-    let settlement = get_json(
-        &client,
-        format!("{base}/transactions/{hash}/settlement"),
-        "fetch transaction settlement",
-    );
+    let settlement = request(client.get(format!("{base}/transactions/{hash}/settlement")))?;
 
     print_section("Transaction Settlement");
     print_entry("Tx Hash", &display_value(&settlement, "tx_hash"));
@@ -356,17 +292,16 @@ fn cmd_settlement(peer: &str, tx_hash: &str) {
         &display_value(&settlement, "included_height"),
     );
     print_end_section();
+    Ok(())
 }
 
-fn cmd_block(peer: &str, hash: &str) {
-    let base = base_url(peer);
-    let client = build_client();
+fn cmd_block(client: &Client, base: &str, hash: &str) -> Result<()> {
     let path = if hash == "latest" {
         format!("{base}/blocks/latest")
     } else {
         format!("{base}/blocks/{}", hash.trim_start_matches("0x"))
     };
-    let block = get_json(&client, path, "fetch block");
+    let block = request(client.get(path))?;
 
     print_section("Block Information");
     print_entry("Version", &display_value(&block, "version"));
@@ -402,25 +337,31 @@ fn cmd_block(peer: &str, hash: &str) {
     print_entry("Lead Tx Hash", &display_value(&block, "lead_tx_hash"));
     print_entry("Merkle Root", &display_value(&block, "merkle_root"));
     print_end_section();
+    Ok(())
 }
 
-// ============================================================================
-// MAIN ENTRY POINT
-// ============================================================================
-
 fn main() {
-    let cli = Cli::parse();
+    if let Err(err) = run(Cli::parse()) {
+        eprintln!("helm-cli: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let base = cli.peer.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
 
     match cli.command {
         Command::SendTo {
             secret_key,
             address,
             amount,
-        } => cmd_send_to(&cli.peer, &secret_key, address.as_ref(), amount),
-        Command::Broadcast { tx } => cmd_broadcast(&cli.peer, &tx),
-        Command::Info => cmd_info(&cli.peer),
-        Command::Supply => cmd_supply(&cli.peer),
-        Command::Settlement { tx_hash } => cmd_settlement(&cli.peer, &tx_hash),
-        Command::Block { hash } => cmd_block(&cli.peer, &hash),
+            fee,
+        } => cmd_send_to(&client, base, &secret_key, address.as_deref(), amount, fee),
+        Command::Broadcast { tx } => cmd_broadcast(&client, base, &tx),
+        Command::Info => cmd_info(&client, base),
+        Command::Supply => cmd_supply(&client, base),
+        Command::Settlement { tx_hash } => cmd_settlement(&client, base, &tx_hash),
+        Command::Block { hash } => cmd_block(&client, base, &hash),
     }
 }

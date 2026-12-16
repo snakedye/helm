@@ -14,6 +14,6 @@ accepted
 ## Consequences
 
 - Everything that consumes block structure must preserve the ordering contract: mining transaction first, its first input is the prior Lead UTXO, its first output is the new Lead UTXO. Reordering transactions, or prepending a non-mining transaction, invalidates the block.
-- Reward detection is also positional: `Transaction::verify` treats a transaction whose first input equals the previous block's lead output as the reward transaction and skips the normal balance check. That check is replaced by the block-level supply-preservation rule.
+- [ADR 0013](0013-native-proof-of-work-with-a-fixed-lutxo-covenant.md) supersedes the Tip-based balance exemption. Only candidate Block validation can authorize a LUTXO spend against the candidate parent.
 - Reorg handling must restore the spent Lead UTXO so a competing branch can spend it; `helm-db` does this explicitly when applying a block.
 - The convention is invisible in the type system. A well-meaning refactor that introduces a `MiningTransaction` type is changing consensus shape, not just code structure.

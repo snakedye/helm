@@ -1,7 +1,7 @@
-//! Experimental network profiles: consensus parameters, Reward Curve, pinned
+//! Network profiles: consensus parameters, Reward Curve, pinned
 //! Genesis construction, and derived network identity.
 
-use std::{fmt, sync::OnceLock};
+use std::fmt;
 
 use blake2::{Blake2s256, Digest};
 use const_hex as hex;
@@ -41,7 +41,7 @@ pub enum ProfileError {
     ZeroRewardCap,
     /// The Reward Curve ratio must satisfy `0 < reward_num < reward_den`.
     InvalidRewardRatio { reward_num: u16, reward_den: u16 },
-    /// Experimental descendants must use Block Version 1.
+    /// Descendants must use Block Version 1.
     UnsupportedDescendantBlockVersion(u8),
     /// The stored Genesis hash does not match the canonical Genesis parameters.
     GenesisHashMismatch { expected: Hash, actual: Hash },
@@ -93,7 +93,7 @@ impl fmt::Display for ProfileError {
 
 impl std::error::Error for ProfileError {}
 
-/// Consensus inputs for constructing an experimental [`NetworkProfile`].
+/// Consensus inputs for constructing a [`NetworkProfile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkProfileParams {
     /// Amount placed in the Genesis LUTXO.
@@ -114,7 +114,7 @@ pub struct NetworkProfileParams {
     pub descendant_block_version: Version,
 }
 
-/// A validated experimental HELM network profile.
+/// A validated HELM network profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkProfile {
     parameters: NetworkProfileParams,
@@ -163,6 +163,13 @@ struct ProfileOutput {
     supply_semantics: &'static str,
 }
 
+impl Default for NetworkProfile {
+    /// The HELM network compiled into the node.
+    fn default() -> Self {
+        Self::from_json(include_str!("../network.json")).expect("valid built-in HELM profile")
+    }
+}
+
 impl NetworkProfile {
     /// Validate consensus parameters and pin their Genesis Block Header hash.
     pub fn new(parameters: NetworkProfileParams) -> Result<Self, ProfileError> {
@@ -174,7 +181,7 @@ impl NetworkProfile {
         })
     }
 
-    /// Returns the published pilot profile.
+    /// Small, distinct network used for bounded-difficulty and isolation tests.
     pub fn pilot() -> Self {
         Self::new(NetworkProfileParams {
             initial_supply: 1_000_000,
@@ -355,12 +362,6 @@ fn pilot_initial_mask() -> Hash {
     mask
 }
 
-/// Shared pilot profile.
-pub fn pilot_profile() -> &'static NetworkProfile {
-    static PILOT: OnceLock<NetworkProfile> = OnceLock::new();
-    PILOT.get_or_init(NetworkProfile::pilot)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +374,26 @@ mod tests {
     }
 
     #[test]
-    fn pilot_profile_round_trips_and_matches_published_vectors() {
+    fn default_network_matches_consensus_vectors() {
+        let profile = NetworkProfile::default();
+        assert_eq!(profile.verify_profile(), Ok(()));
+        assert_eq!(profile.parameters().initial_supply, u64::MAX);
+        assert_eq!(profile.parameters().max_difficulty, 256);
+        assert_eq!(
+            hex::encode(profile.genesis_hash()),
+            "77a082128134c5cdd35059ff6a17b3f60199d0f6e7a9c3485d0dc68d4c77d05f"
+        );
+        assert_eq!(
+            hex::encode(profile.network_id()),
+            "5fb5ddf274aac2ed9502a96d6ecf33d758ad015f267f2755c4e052bf16184253"
+        );
+        for (difficulty, reward) in [(0, 0), (4, 1_747_237), (16, 5_361_289), (256, 9_999_964)] {
+            assert_eq!(profile.reward(difficulty), reward);
+        }
+    }
+
+    #[test]
+    fn pilot_profile_round_trips_and_matches_vectors() {
         let profile = NetworkProfile::pilot();
         assert_eq!(profile.verify_profile(), Ok(()));
         let json = profile.to_json_pretty().unwrap();
@@ -407,11 +427,10 @@ mod tests {
             hex::encode(profile.network_id()),
             "c3658bd0684dac6d3d837d8bca0ad2f4143d0b7348a1bce30b0cec59644d2a47"
         );
-        assert_eq!(pilot_profile(), &profile);
     }
 
     #[test]
-    fn pilot_reward_curve_matches_published_vectors() {
+    fn pilot_reward_curve_matches_vectors() {
         let profile = NetworkProfile::pilot();
         let vectors = [
             (0, 0),
@@ -449,7 +468,7 @@ mod tests {
     #[test]
     fn profile_json_rejects_unknown_fields_and_invalid_json() {
         let unknown = alternate_json(|value| {
-            value["name"] = serde_json::json!("helm-revised-pilot-v1");
+            value["name"] = serde_json::json!("test-network");
         });
         assert!(matches!(
             NetworkProfile::from_json(&unknown),

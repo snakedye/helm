@@ -1,4 +1,4 @@
-//! Real peer-path synchronization tests for the revised protocol.
+//! Real peer-path synchronization tests for the protocol.
 
 use const_hex as hex;
 use helm_core::{
@@ -51,7 +51,7 @@ async fn start_node(
     let port = free_port();
     let db_path: PathBuf = dir.path().join("index.db");
     let block_path = dir.path().join("blocks.dat");
-    let indexer = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
+    let indexer = RedbIndexer::open(&db_path, &profile).unwrap();
     let mut indexer = indexer
         .with_scanner(|_| true)
         .with_fs(FileStore::new(&block_path).unwrap());

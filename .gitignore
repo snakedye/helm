@@ -1,20 +1,12 @@
-/target
+/target/
 .env
-.*.dat
-.*.db
+.env.*
+!.env.template
+*.dat
+*.db
+/var/
+.zed/
+.absolute-work/
 
-.zed
-.absolute-work
-
-# Generated experiment run artifacts (keep README docs and profile inputs)
-docs/experiments/**/repetition-*/
-docs/experiments/**/blocks/
-docs/experiments/**/logs/
-docs/experiments/**/nodes/
-docs/experiments/**/comparison.json
-docs/experiments/**/comparison.md
-docs/experiments/**/manifest.json
-docs/experiments/**/observations.jsonl
-docs/experiments/**/summary.json
-docs/experiments/**/summary.md
-docs/experiments/**/profile.json
+# Local run data from retired tooling
+/docs/experiments/

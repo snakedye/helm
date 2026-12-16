@@ -7,10 +7,6 @@
 //! ```sh
 //! cargo build -p helm-cli && cargo test -p helm --test cli -- --ignored
 //! ```
-//!
-//! Tests hold a process-wide lock for their whole body. Nodes on the same host
-//! share one mDNS namespace, so concurrent nodes would discover and sync each
-//! other's chains even though each runs on its own port and directory.
 
 mod support;
 
@@ -20,7 +16,8 @@ use axum::{
 };
 use const_hex as hex;
 use helm_core::{
-    Hash, Input, Output, PublicKey, SecretKey, Transaction, Version, commitment, keypair,
+    Hash, Input, NetworkProfile, Output, PublicKey, SecretKey, Transaction, Version, commitment,
+    keypair,
     ledger::{OutputEntry, Query},
     sighash,
 };
@@ -31,11 +28,10 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Output as ProcessOutput},
-    sync::{Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
-use support::{HttpClient, HttpResult, JsonResponse, node_profile};
+use support::{HttpClient, HttpResult, JsonResponse};
 
 /// Output data used by single-key wallets, matching `helm-cli`.
 const DATA: Hash = [0; 32];
@@ -95,6 +91,7 @@ impl Node {
                 "HELM_GOSSIP_NAMESPACE",
                 format!("helm-cli-e2e-{}", std::process::id()),
             )
+            .env("HELM_PEER_DISCOVERY", "explicit")
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", miner.secret_hex())
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
@@ -284,21 +281,10 @@ fn field<'a>(output: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no `{key}` field in helm-cli output:\n{output}"))
 }
 
-/// Held for the whole body of every test: nodes share the host's mDNS
-/// namespace, so two live nodes would sync each other's chains.
-static NODE_LOCK: Mutex<()> = Mutex::new(());
-
-fn exclusive_node() -> MutexGuard<'static, ()> {
-    // Ignore poisoning so one failing test does not cascade into the rest.
-    NODE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Start a node and mine the two bootstrap blocks that fund the miner.
 ///
 /// The miner only builds a block when the mempool is non-empty. A zero-amount
-/// self-send from an empty wallet is valid (no inputs, zero outputs), so it
+/// self-send from an empty wallet is valid (no inputs, zero-value outputs), so it
 /// starts the chain. Both blocks solve the inherited parent Mask (Difficulty 4).
 fn funded_node() -> (Node, Wallet) {
     let miner = Wallet::new(1);
@@ -317,7 +303,7 @@ fn funded_node() -> (Node, Wallet) {
         });
     }
     let funded = node.balance(miner.address());
-    let expected = node_profile().reward(4) * 2;
+    let expected = NetworkProfile::default().reward(4) * 2;
     assert!(
         funded >= expected,
         "miner should be funded after two blocks, has {funded} (expected at least {expected})"
@@ -344,7 +330,6 @@ fn send(node: &Node, from: &Wallet, to: &Wallet, amount: u64) -> String {
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
 fn cli_info_reports_the_node_key() {
-    let _guard = exclusive_node();
     let miner = Wallet::new(1);
     let node = Node::start(&miner, true);
 
@@ -358,11 +343,10 @@ fn cli_info_reports_the_node_key() {
 
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
-fn cli_reports_revised_supply_settlement_and_block() {
-    let _guard = exclusive_node();
+fn cli_reports_supply_settlement_and_block() {
     let miner = Wallet::new(1);
     let node = Node::start(&miner, false);
-    let profile = node_profile();
+    let profile = NetworkProfile::default();
     let initial_supply = u64::MAX.to_string();
     let genesis = profile.genesis_block();
     let genesis_hash = hex::encode(profile.genesis_hash());
@@ -414,11 +398,10 @@ fn cli_reports_revised_supply_settlement_and_block() {
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
 fn cli_send_to_self_funds_the_miner() {
-    let _guard = exclusive_node();
     let (node, miner) = funded_node();
 
     let funded = node.balance(miner.address());
-    let expected = node_profile().reward(4) * 2;
+    let expected = NetworkProfile::default().reward(4) * 2;
     assert!(
         funded >= expected,
         "miner should be funded after two blocks, has {funded} (expected at least {expected})"
@@ -428,7 +411,6 @@ fn cli_send_to_self_funds_the_miner() {
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
 fn cli_send_to_recipient() {
-    let _guard = exclusive_node();
     let (node, miner) = funded_node();
     let bob = Wallet::new(2);
 
@@ -444,7 +426,6 @@ fn cli_send_to_recipient() {
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
 fn cli_broadcast() {
-    let _guard = exclusive_node();
     let (node, miner) = funded_node();
     let bob = Wallet::new(2);
     let alice = Wallet::new(3);
@@ -487,7 +468,6 @@ fn cli_broadcast() {
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
 fn api_mempool_lists_pending_transactions() {
-    let _guard = exclusive_node();
     let miner = Wallet::new(1);
     // Disable mining so the broadcast transaction stays pending.
     let node = Node::start(&miner, false);
@@ -520,7 +500,6 @@ fn api_mempool_lists_pending_transactions() {
 #[test]
 #[ignore = "end-to-end: needs `cargo build -p helm-cli` and mines real blocks"]
 fn cli_send_to_key_the_node_does_not_own() {
-    let _guard = exclusive_node();
     let (node, miner) = funded_node();
     let bob = Wallet::new(2);
     let alice = Wallet::new(3);
@@ -528,6 +507,29 @@ fn cli_send_to_key_the_node_does_not_own() {
 
     // Address search covers every output, so a remote wallet can find and spend
     // its own UTXOs through the node.
-    let bob_send_hash = send(&node, &bob, &alice, 6_000);
-    assert_eq!(node.tx_outputs(&bob_send_hash)[0], (alice.address(), 6_000));
+    let result = Command::new(cli_binary())
+        .env("HELM_WALLET_SECRET_KEY", bob.secret_hex())
+        .arg(&node.url)
+        .args([
+            "send-to",
+            "--address",
+            &hex::encode(alice.address()),
+            "--amount",
+            "6000",
+            "--fee",
+            "500",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(!out.contains(&bob.secret_hex()));
+    let bob_send_hash = field(&out, "Transaction Hash");
+    node.wait_confirmed(bob_send_hash);
+    assert_eq!(node.balance(bob.address()), 3_500);
+    assert_eq!(node.tx_outputs(bob_send_hash)[0], (alice.address(), 6_000));
 }

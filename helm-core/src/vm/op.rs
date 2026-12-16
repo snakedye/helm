@@ -26,13 +26,13 @@ pub mod r#const {
     pub const OP_SELF_AMT: u8 = 0x20; // Pushes the amount of the UTXO being spent.
     pub const OP_SELF_DATA: u8 = 0x21; // Pushes the 32-byte Output Data of the UTXO being spent.
     pub const OP_SELF_COMM: u8 = 0x22; // Pushes the commitment of the UTXO being spent.
-    pub const OP_OUT_AMT: u8 = 0x23; // Pops a U8 index, pushes the amount of Output[index].
-    pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of Output[index].
-    pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of Output[index].
+    pub const OP_OUT_AMT: u8 = 0x23; // Pops a U8 index, pushes the amount of `Output[index]`.
+    pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of `Output[index]`.
+    pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of `Output[index]`.
     pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U32.
     pub const OP_SELF_VERSION: u8 = 0x27; // Pushes the version of the UTXO being spent as a U8.
-    pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of Output[index] as a U8.
-    pub const OP_LOCK_VERSION: u8 = 0x29; // Macro: expands to [OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]. Pops a U8 index; fails unless Output[index] has the spent UTXO's version. Leaves a U8(0) on success.
+    pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of `Output[index]` as a U8.
+    pub const OP_LOCK_VERSION: u8 = 0x29; // Macro: expands to [OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]. Pops a U8 index; fails unless `Output[index]` has the spent UTXO's version. Leaves a U8(0) on success.
 
     // Sighash Operations
     pub const OP_SIGHASH_ALL: u8 = 0x30; // Pushes the sighash for all inputs and outputs onto the stack.
@@ -116,22 +116,22 @@ pub enum Op<'a> {
     SelfComm,
     /// Pushes the version of the UTXO being spent as a `U8`.
     SelfVersion,
-    /// Pops a `U8` index, pushes Amount of Output[index].
+    /// Pops a `U8` index, pushes Amount of `Output[index]`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutAmt,
-    /// Pops a `U8` index, pushes the 32-byte Output Data of Output[index].
+    /// Pops a `U8` index, pushes the 32-byte Output Data of `Output[index]`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutData,
-    /// Pops a `U8` index, pushes Commitment of Output[index].
+    /// Pops a `U8` index, pushes Commitment of `Output[index]`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutComm,
-    /// Pops a `U8` index, pushes the version of Output[index] as a `U8`.
+    /// Pops a `U8` index, pushes the version of `Output[index]` as a `U8`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.

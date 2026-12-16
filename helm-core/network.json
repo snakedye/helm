@@ -1,0 +1,11 @@
+{
+  "initial_supply": 18446744073709551615,
+  "initial_mask": "0f00000000000000000000000000000000000000000000000000000000000000",
+  "max_difficulty": 256,
+  "max_increase": 2,
+  "reward_cap": 10000000,
+  "reward_num": 61,
+  "reward_den": 64,
+  "descendant_block_version": 1,
+  "supply_semantics": "outside_mint_pool"
+}

@@ -1,4 +1,4 @@
-//! OpenAPI document for the Stage 1 wallet API.
+//! OpenAPI document for the wallet API.
 //!
 //! The document is assembled here so route registration and the published
 //! contract stay in one place. DTO shapes are generated from the `ToSchema`
@@ -45,7 +45,7 @@ fn components() -> Components {
         .build()
 }
 
-/// Every Stage 1 route. Token authentication is deferred (ADR 0007), so no
+/// Wallet routes. Token authentication is deferred (ADR 0007), so no
 /// `securitySchemes` entry is published.
 pub fn document() -> OpenApi {
     let mut document: OpenApi = serde_json::from_value(json!({

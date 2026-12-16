@@ -16,8 +16,8 @@ use axum::{
 };
 use const_hex as hex;
 use helm_core::{
-    Block, Hash, Input, Output, OutputId, SecretKey, Transaction, Version, commitment, keypair,
-    matches_mask, miner::mining_solution, sighash,
+    Block, Hash, Input, NetworkProfile, Output, OutputId, SecretKey, Transaction, Version,
+    commitment, keypair, matches_mask, miner::mining_solution, sighash,
 };
 use helm_net::protocol::{
     AddressSummary, BlockSubmission, BlockSubmissionStatus, BlockSummary, DeriveAddressResponse,
@@ -31,7 +31,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::{HttpClient, JsonResponse, node_profile};
+use support::{HttpClient, JsonResponse};
 
 struct Node {
     child: Child,
@@ -355,7 +355,7 @@ fn api_plan_and_broadcast_flow() {
         .get(&format!("/addresses/{}", hex::encode(miner_address)))
         .json()
         .expect("address summary");
-    let expected_balance = node_profile().reward(4) * 2;
+    let expected_balance = NetworkProfile::default().reward(4) * 2;
     assert!(
         summary.balance >= expected_balance,
         "miner should be funded, has {} (expected at least {expected_balance})",
@@ -422,8 +422,7 @@ fn api_plan_and_broadcast_flow() {
     assert_eq!(status.status, helm_net::protocol::TxStatus::Confirmed);
     assert!(status.confirmations >= 1);
 
-    // Revised nodes always keep the full block store, so full transaction
-    // lookup is available.
+    // Full nodes can also return the confirmed Transaction body.
     let lookup = node.get(&format!("/transactions/{broadcast_hash}"));
     assert_eq!(lookup.status(), StatusCode::OK);
     let details: TransactionDetails = lookup.json().expect("transaction details json");
@@ -468,10 +467,10 @@ fn api_timeout_returns_json() {
 
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
-fn api_revised_supply_settlement_block_and_submission() {
-    let network_name = "helm-api-revised-test";
+fn api_supply_settlement_block_and_submission() {
+    let network_name = "helm-api-test";
     let node = Node::start(false, &[("HELM_GOSSIP_NAMESPACE", network_name)]);
-    let profile = node_profile();
+    let profile = NetworkProfile::default();
     let initial_supply = u64::MAX.to_string();
     let genesis = profile.genesis_block();
     let genesis_hash = profile.genesis_hash();
@@ -565,7 +564,7 @@ fn pruned_node_resumes_and_mines_without_a_block_file() {
     let index_path = index_path.to_str().unwrap();
     let node = Node::start_with_block_file(false, &[("HELM_INDEX_DB_PATH", index_path)], false);
 
-    let profile = node_profile();
+    let profile = NetworkProfile::default();
     let genesis = profile.genesis_block();
     let reward = profile.reward(4);
     let secret = [8; 32];
@@ -628,7 +627,7 @@ fn pruned_node_resumes_and_mines_without_a_block_file() {
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_branch_switch_updates_settlement_supply_and_orphans() {
     let node = Node::start(false, &[]);
-    let profile = node_profile();
+    let profile = NetworkProfile::default();
     let initial_supply = profile.parameters().initial_supply;
     let genesis = profile.genesis_block();
     let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);

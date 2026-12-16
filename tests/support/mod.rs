@@ -2,7 +2,6 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     http::{Method, Request, Response, header, request},
 };
-use helm_core::{NetworkProfile, NetworkProfileParams};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -10,16 +9,6 @@ use hyper_util::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{error::Error, time::Duration};
 use tokio::runtime::{Builder, Runtime};
-
-pub fn node_profile() -> NetworkProfile {
-    NetworkProfile::new(NetworkProfileParams {
-        initial_supply: u64::MAX,
-        max_difficulty: 256,
-        reward_cap: 10_000_000,
-        ..*NetworkProfile::pilot().parameters()
-    })
-    .expect("valid node profile")
-}
 
 pub type HttpResult<T> = Result<T, Box<dyn Error>>;
 

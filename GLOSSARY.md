@@ -239,14 +239,14 @@ _Avoid_: puzzle
 The **Transaction Hash** of a **Mining Transaction** with the new **LUTXO**'s **Output Commitment** replaced by 32 zero bytes. Blinding the **Nonce** breaks the circular dependency between mining and the **Merkle Root**.
 
 **Mining Root**:
-The **Merkle Root** whose leaf 0 is the **Mining Template Hash** and whose remaining leaves are the other **Transaction Hashes**. Version 1 proof of work commits to it, binding the work to every **Block** field covered by those hashes except the **Nonce**.
+The **Merkle Root** whose leaf 0 is the **Mining Template Hash** and whose remaining leaves are the other **Transaction Hashes**. Proof of Work commits to it, binding the work to every **Block** field covered by those hashes except the **Nonce**.
 
 **Nonce**:
-The miner-chosen value combined with the previous **Block Header** hash, the miner's **Public Key**, and, in version 1, the **Mining Root** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
+The miner-chosen value combined with the previous **Block Header** hash, the miner's **Public Key**, and the **Mining Root** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
 _Avoid_: counter, salt
 
 **Mining Solution**:
-The hash of the previous **Block Header** hash, the miner's **Public Key**, and the **Nonce** in version 0, with the **Mining Root** inserted before the **Nonce** in version 1, tested against the **Mask**.
+The BLAKE2s-256 hash of the parent **Block Header** hash, miner's **Public Key**, **Mining Root** and **Nonce**, concatenated in that order and tested against the parent **Mask**.
 _Avoid_: proof, hash attempt
 
 **Proof of Work**:
@@ -254,11 +254,11 @@ A **Mining Solution** that satisfies the **Mask**; publishing it in the new **LU
 _Avoid_: puzzle solution
 
 **Cumulative Work**:
-The exact sum over a chain of `2^Difficulty` per **Block**; the **Genesis Block** contributes zero work and each descendant contributes `2^d` for the **Difficulty** it solved. The **Canonical Chain** is the chain with the greatest **Cumulative Work**. Revised profiles use arbitrary-precision decimal-string encoding so Difficulty 256 and totals above old 256-bit widths are neither truncated nor saturated.
+The exact sum over a chain of `2^Difficulty` per **Block**; the **Genesis Block** contributes zero work and each descendant contributes `2^d` for the **Difficulty** it solved. The **Canonical Chain** is the chain with the greatest **Cumulative Work**. The wire format uses an exact decimal string, including for totals above 256 bits.
 _Avoid_: chain weight, total difficulty
 
 **Network Profile**:
-The set of revised consensus parameters: initial supply, initial **Mask**, upper **Difficulty** bound, per-Block increase cap, **Reward Curve** parameters, and descendant **Block** version. A profile derives and verifies its own **Genesis Block** and **Network Identity**.
+The set of consensus parameters: initial supply, initial **Mask**, upper **Difficulty** bound, per-Block increase cap, **Reward Curve** parameters, and descendant **Block** version. A profile derives and verifies its own **Genesis Block** and **Network Identity**.
 _Avoid_: network config, chain params
 
 **Network Identity**:

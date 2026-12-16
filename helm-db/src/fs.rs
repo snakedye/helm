@@ -2,7 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{error::Error, fmt};
 
 use serde::{Deserialize, Serialize};
@@ -44,11 +43,16 @@ impl Error for LedgerError {
     }
 }
 
-/// A very small file-backed block store. Blocks are appended as JSON and buffered in
-/// memory until `commit` is called.
+/// Append-only Postcard store. The file position and pending records move
+/// together under one lock, so a reader cannot race a commit.
 pub struct FileStore {
-    inner: Mutex<(File, Vec<u8>)>,
-    file_end: AtomicU64,
+    inner: Mutex<Store>,
+}
+
+struct Store {
+    file: File,
+    file_end: u64,
+    pending: Vec<u8>,
 }
 
 impl AsRef<Self> for FileStore {
@@ -69,10 +73,14 @@ impl FileStore {
             .read(true)
             .append(true)
             .open(&path)?;
+        f.try_lock().map_err(std::io::Error::from)?;
         let file_end = f.seek(SeekFrom::End(0))?;
         Ok(FileStore {
-            inner: Mutex::new((f, Vec::new())),
-            file_end: AtomicU64::new(file_end),
+            inner: Mutex::new(Store {
+                file: f,
+                file_end,
+                pending: Vec::new(),
+            }),
         })
     }
 
@@ -81,23 +89,30 @@ impl FileStore {
     pub fn append<T: Serialize>(&self, data: &T) -> Result<(u64, usize), LedgerError> {
         let bytes = postcard::to_allocvec(data)?;
         let mut inner = self.inner.lock().unwrap();
-        let (_, ref mut buf) = *inner;
-        let start = self.file_end.load(Ordering::Acquire) + buf.len() as u64;
-        buf.extend_from_slice(&bytes);
-        buf.push(b'\n');
+        let start = inner.file_end + inner.pending.len() as u64;
+        inner.pending.extend_from_slice(&bytes);
+        inner.pending.push(b'\n');
         Ok((start, bytes.len()))
     }
 
     /// Flush buffered blocks to disk.
     pub fn commit(&self) -> Result<(), LedgerError> {
-        let (ref mut file, ref mut buf) = *self.inner.lock().unwrap();
+        let Store {
+            file,
+            pending: buf,
+            file_end,
+        } = &mut *self.inner.lock().unwrap();
         if buf.is_empty() {
             return Ok(());
+        }
+        // Never append a second copy after a partial write or a failed sync.
+        if file.metadata()?.len() != *file_end {
+            return Err(std::io::Error::other("unexpected block file length").into());
         }
         file.write_all(buf)?;
         file.flush()?;
         file.sync_data()?;
-        self.file_end.fetch_add(buf.len() as u64, Ordering::Release);
+        *file_end += buf.len() as u64;
         buf.clear();
         Ok(())
     }
@@ -108,25 +123,27 @@ impl FileStore {
     where
         for<'a> T: Deserialize<'a>,
     {
-        let file_end = self.file_end.load(Ordering::Acquire);
-        let (ref mut file, ref buf) = *self.inner.lock().unwrap();
-        let bytes = if pos + len as u64 <= file_end {
-            file.seek(SeekFrom::Start(pos))?;
-            let mut b = vec![0u8; len];
-            file.read_exact(&mut b)?;
-            b
+        let mut store = self.inner.lock().unwrap();
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "invalid block cursor");
+        if pos < store.file_end {
+            // A truncated file can end in the middle of a record.
+            if len as u64 > store.file_end - pos {
+                return Err(invalid().into());
+            }
+            store.file.seek(SeekFrom::Start(pos))?;
+            let mut bytes = vec![0; len];
+            store.file.read_exact(&mut bytes)?;
+            Ok(postcard::from_bytes(&bytes)?)
         } else {
-            let start = (pos - file_end) as usize;
-            buf.get(start..start + len)
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "read past end of buffer",
-                    )
-                })?
-                .to_vec()
-        };
-        Ok(postcard::from_bytes(&bytes)?)
+            let start = usize::try_from(pos - store.file_end).map_err(|_| invalid())?;
+            let bytes = store
+                .pending
+                .get(start..)
+                .and_then(|tail| tail.get(..len))
+                .ok_or_else(invalid)?;
+            Ok(postcard::from_bytes(bytes)?)
+        }
     }
 }
 
@@ -144,6 +161,28 @@ mod tests {
         // ensure clean file
         let _ = fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn rejects_duplicate_writers_and_invalid_cursors() {
+        let path = temp_path("invalid_cursor");
+        let store = FileStore::new(&path).unwrap();
+        assert!(FileStore::new(&path).is_err());
+        let (pos, len) = store.append(&[42u8; 32]).unwrap();
+        assert!(store.get::<u8>(u64::MAX, usize::MAX).is_err());
+        store.commit().unwrap();
+        drop(store);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+        let store = FileStore::new(&path).unwrap();
+        assert!(store.get::<[u8; 32]>(pos, len).is_err());
+        assert!(store.get::<u8>(1, usize::MAX).is_err());
+        drop(store);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

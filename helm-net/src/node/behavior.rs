@@ -5,34 +5,34 @@ use libp2p::{
 };
 
 #[derive(NetworkBehaviour)]
-#[behaviour(to_swarm = "EuppBehaviourEvent")]
-pub struct EuppBehaviour {
+#[behaviour(to_swarm = "HelmBehaviourEvent")]
+pub struct HelmBehaviour {
     pub gossipsub: gossipsub::Behaviour,
     pub mdns: Toggle<mdns::tokio::Behaviour>,
     pub sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
 }
 
 #[derive(Debug)]
-pub enum EuppBehaviourEvent {
+pub enum HelmBehaviourEvent {
     Mdns(mdns::Event),
     Gossipsub(gossipsub::Event),
     Sync(request_response::Event<SyncRequest, SyncResponse>),
 }
 
-impl From<mdns::Event> for EuppBehaviourEvent {
+impl From<mdns::Event> for HelmBehaviourEvent {
     fn from(event: mdns::Event) -> Self {
-        EuppBehaviourEvent::Mdns(event)
+        HelmBehaviourEvent::Mdns(event)
     }
 }
 
-impl From<gossipsub::Event> for EuppBehaviourEvent {
+impl From<gossipsub::Event> for HelmBehaviourEvent {
     fn from(event: gossipsub::Event) -> Self {
-        EuppBehaviourEvent::Gossipsub(event)
+        HelmBehaviourEvent::Gossipsub(event)
     }
 }
 
-impl From<request_response::Event<SyncRequest, SyncResponse>> for EuppBehaviourEvent {
+impl From<request_response::Event<SyncRequest, SyncResponse>> for HelmBehaviourEvent {
     fn from(event: request_response::Event<SyncRequest, SyncResponse>) -> Self {
-        EuppBehaviourEvent::Sync(event)
+        HelmBehaviourEvent::Sync(event)
     }
 }

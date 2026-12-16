@@ -1,4 +1,4 @@
-//! Signed node admission and replay matrix for the revised protocol (#94).
+//! Signed node admission and replay matrix for the protocol.
 
 use const_hex as hex;
 use helm_core::{
@@ -67,6 +67,41 @@ fn run_node_expect_failure(command: &mut Command) -> std::process::Output {
     }
 }
 
+#[test]
+fn startup_fails_on_occupied_peer_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
+    command
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HELM_SECRET_KEY", hex::encode([3u8; 32]))
+        .env("HELM_API_PORT", "0")
+        .env("HELM_PEER_DISCOVERY", "explicit")
+        .env(
+            "HELM_P2P_PORT",
+            listener.local_addr().unwrap().port().to_string(),
+        );
+    let result = run_node_expect_failure(&mut command);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("AddrInUse"));
+}
+
+#[test]
+fn malformed_env_file_fails_without_disclosing_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = hex::encode([9u8; 32]);
+    std::fs::write(dir.path().join(".env"), format!("HELM_SECRET_KEY='{key}")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
+    command.current_dir(dir.path()).env_clear();
+    let result = run_node_expect_failure(&mut command);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains(".env"));
+    for bytes in [result.stdout, result.stderr] {
+        assert!(!String::from_utf8_lossy(&bytes).contains(&key));
+    }
+}
+
 async fn start_node_at(
     profile: NetworkProfile,
     network_name: &str,
@@ -76,7 +111,7 @@ async fn start_node_at(
     let port = free_port();
     let db_path = dir.join("index.db");
     let block_path = dir.join("blocks.dat");
-    let indexer = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
+    let indexer = RedbIndexer::open(&db_path, &profile).unwrap();
     let mut indexer = indexer
         .with_scanner(|_| true)
         .with_fs(FileStore::new(&block_path).unwrap());
@@ -401,7 +436,7 @@ fn assert_same_state(before: &(NodeInfo, SupplyInfo), after: &(NodeInfo, SupplyI
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let profile = NetworkProfile::pilot();
-    let network = format!("helm-revised-admission-{}", std::process::id());
+    let network = format!("helm-admission-{}", std::process::id());
     let (node, _dir) = start_node(profile.clone(), &network, 11).await;
     let genesis = profile.genesis_block();
     let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
@@ -726,7 +761,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_admission_replays_recycling_lifecycle_metrics() {
     let profile = NetworkProfile::pilot();
-    let network = format!("helm-revised-recycling-{}", std::process::id());
+    let network = format!("helm-recycling-{}", std::process::id());
     let (node, _dir) = start_node(profile.clone(), &network, 12).await;
     let miner_sk = [31u8; 32];
     let owner_sk = [32u8; 32];
@@ -878,7 +913,7 @@ async fn submit_accepted(client: &RpcClient, store: &mut BodyStore, block: &Bloc
 async fn signed_admission_enforces_sponsorship_fixtures() {
     let requested_mask = bits_mask(4);
     let profile = custom_profile(1_000_000, requested_mask, 16, 2, 100_000, 3, 4);
-    let network = format!("helm-revised-sponsor-{}", std::process::id());
+    let network = format!("helm-sponsor-{}", std::process::id());
     let (node, _dir) = start_node(profile.clone(), &network, 13).await;
     let miner_sk = [41u8; 32];
     let miner_pk = pk(&miner_sk);
@@ -1037,7 +1072,7 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winner() {
     let profile = custom_profile(100_000, bits_mask(1), 3, 1, 10_000, 3, 4);
-    let network = format!("helm-revised-fork-{}", std::process::id());
+    let network = format!("helm-fork-{}", std::process::id());
     let (a, _a_dir) = start_node(profile.clone(), &network, 14).await;
     let (b, _b_dir) = start_node(profile.clone(), &network, 15).await;
     let (c, _c_dir) = start_node(profile.clone(), &network, 16).await;
@@ -1297,7 +1332,7 @@ fn branch_script() -> Hash {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
     let profile = custom_profile(100_000, bits_mask(1), 3, 1, 100_000, 3, 4);
-    let network = format!("helm-revised-branch-{}", std::process::id());
+    let network = format!("helm-branch-{}", std::process::id());
     let dir = tempfile::tempdir().unwrap();
     let node = start_node_at(profile.clone(), &network, 17, dir.path()).await;
     let miner_sk = [61u8; 32];
@@ -1595,10 +1630,10 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
 async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     let temp = tempfile::tempdir().unwrap();
 
-    // Storage from the published pilot is rejected by the default node binary.
+    // Storage from the pilot is rejected by the default node binary.
     let profile = NetworkProfile::pilot();
     let db_path = temp.path().join("mismatch.db");
-    let mut db = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
+    let mut db = RedbIndexer::open(&db_path, &profile).unwrap();
     db.add_block(&profile.genesis_block()).unwrap();
     drop(db);
     let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
@@ -1607,7 +1642,7 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
         .env_clear()
         .env("HELM_INDEX_DB_PATH", &db_path)
         .env("HELM_BLOCK_FILE", temp.path().join("mismatch.dat"))
-        .env("HELM_GOSSIP_NAMESPACE", "helm-revised-storage-reject")
+        .env("HELM_GOSSIP_NAMESPACE", "helm-storage-reject")
         .env("HELM_SECRET_KEY", hex::encode([2u8; 32]))
         .env("HELM_API_PORT", free_port().to_string());
     let output = run_node_expect_failure(&mut command);
@@ -1635,7 +1670,7 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
 
     // Two real nodes on different profiles ignore each other's peer data even
     // when explicitly dialled under the same network name.
-    let network = format!("helm-revised-cross-profile-{}", std::process::id());
+    let network = format!("helm-cross-profile-{}", std::process::id());
     let (node_a, _dir_a) = start_node(profile.clone(), &network, 19).await;
     let other_profile = custom_profile(1_000_000, bits_mask(4), 16, 1, 100_000, 61, 64);
     let (node_b, _dir_b) = start_node(other_profile.clone(), &network, 20).await;

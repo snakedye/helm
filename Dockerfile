@@ -1,17 +1,15 @@
-FROM rust:1.93-bookworm AS node
-
+FROM rust:1.97-bookworm AS build
 WORKDIR /usr/src/helm
-
 COPY . .
-RUN cp .env.template .env
-RUN cargo build -p helm --release && mv target/release/helm /usr/local/bin/
+RUN cargo build --locked --release -p helm
 
-RUN mkdir -p /home/helm
+FROM debian:bookworm-slim
+RUN groupadd --gid 10001 helm && useradd --uid 10001 --gid helm --create-home helm
+COPY --from=build /usr/src/helm/target/release/helm /usr/local/bin/helm
+USER helm
+ENV HELM_API_PORT=3333 \
+    HELM_P2P_PORT=9000 \
+    HELM_BLOCK_FILE=/home/helm/blocks.dat \
+    HELM_INDEX_DB_PATH=/home/helm/index.db
 EXPOSE 3333 9000
-
-ENV HELM_API_PORT=3333
-ENV HELM_P2P_PORT=9000
-ENV HELM_BLOCK_FILE=/home/helm/blocks.dat
-ENV HELM_INDEX_DB_PATH=/home/helm/index.db
-
 ENTRYPOINT ["helm"]

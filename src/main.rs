@@ -1,9 +1,7 @@
 mod api;
 
 use helm_core::{
-    MAX_BLOCK_SIZE, NetworkProfile, NetworkProfileParams, Output, ReplayView, SecretKey, TryAsRef,
-    VirtualSize,
-    ledger::{Indexer, Ledger},
+    MAX_BLOCK_SIZE, NetworkProfile, Output, ReplayView, SecretKey, VirtualSize, ledger::Indexer,
     mask_difficulty, miner,
 };
 use helm_db::{FileStore, RedbIndexer};
@@ -31,19 +29,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("HELM node starting...");
 
     let config = Config::from_env()?;
-    let profile = NetworkProfile::new(NetworkProfileParams {
-        initial_supply: u64::MAX,
-        max_difficulty: 256,
-        reward_cap: 10_000_000,
-        ..*NetworkProfile::pilot().parameters()
-    })?;
-    // Create a ledger
-    // Index every output, not just the node's own wallet. Address queries are
-    // how wallets find their UTXOs; restricting the index to the node's key
-    // makes those outputs invisible to clients.
+    let profile = NetworkProfile::default();
+
+    // Address queries must include every wallet.
     let indexer = match config.index_db_path() {
-        Some(path) => RedbIndexer::open_experimental(path, &profile)?,
-        None => RedbIndexer::in_memory_experimental(&profile)?,
+        Some(path) => RedbIndexer::open(path, &profile)?,
+        None => RedbIndexer::in_memory(&profile)?,
     };
     let block_store = config.block_file_path().map(FileStore::new).transpose()?;
     let mut indexer = indexer.with_scanner(|_| true).with_block_store(block_store);
@@ -51,12 +42,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reconcile a full store from retained Blocks before serving requests.
     indexer.reconcile()?;
 
-    let genesis_block = profile.genesis_block();
-    let genesis_block_hash = genesis_block.header().hash();
+    let genesis_block_hash = profile.genesis_hash();
     if indexer.get_tip().is_none() {
-        indexer.add_block(&genesis_block).map_err(|err| {
+        indexer.add_block(&profile.genesis_block()).map_err(|err| {
             format!(
-                "failed to add pinned revised genesis {}: {err}",
+                "failed to add pinned genesis {}: {err}",
                 const_hex::encode(genesis_block_hash)
             )
         })?;
@@ -64,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hash = %const_hex::encode(genesis_block_hash),
             network_id = %const_hex::encode(profile.network_id()),
             gossip_namespace = ?config.gossip_namespace,
-            "Added pinned revised genesis block",
+            "Added pinned genesis block",
         );
     } else {
         if indexer
@@ -82,11 +72,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hash = %const_hex::encode(profile.genesis_hash()),
             network_id = %const_hex::encode(profile.network_id()),
             gossip_namespace = ?config.gossip_namespace,
-            "Resumed revised ledger",
+            "Resumed ledger",
         );
     }
 
-    // Create a mempool
     let mempool = SimpleMempool::new(MempoolConfig {
         min_relay_fee_rate: config.min_relay_fee_rate,
     });
@@ -101,63 +90,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let api_addr = SocketAddr::from((api_config.bind, api_config.port));
     let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
-    info!(address = %api_addr, "Starting HTTP API");
+    info!(address = %api_listener.local_addr()?, "Starting HTTP API");
 
     let node = HelmNode::new(config.clone(), profile.clone(), indexer, mempool);
     let sync_handle = node.sync_handle();
     let indexer_handle = node.indexer_handle();
 
-    // Run the node in the current task. If it returns an error, log it.
-    if let Err(e) = node
-        .run(move |rpc_client| {
-            // Build the Axum router using the `api` module (routes wired to RpcClient).
-            let app = api::router(rpc_client.clone(), api_config.clone());
+    let (ready, client) = tokio::sync::oneshot::channel();
+    let network = node.run(move |rpc| {
+        let _ = ready.send(rpc);
+    });
+    let services = async move {
+        let rpc_client = client.await?;
+        if let Some(multiaddr) = config.bootstrap_multiaddr.as_deref()
+            && let Err(err) = rpc_client.dial(multiaddr).await
+        {
+            error!(?err, multiaddr, "bootstrap dial failed");
+        }
+        if config.mining_enabled {
+            tokio::spawn(mining_loop(
+                sync_handle,
+                config.secret_key(),
+                rpc_client.clone(),
+                indexer_handle,
+                profile,
+                config.lazy,
+            ));
+        }
 
-            let rpc_client_clone = rpc_client.clone();
-            let bootstrap_multiaddr = config.bootstrap_multiaddr.clone();
+        let app = api::router(rpc_client, api_config);
+        axum::serve(
+            api_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+        Ok(())
+    };
 
-            // Spawn the HTTP server as a background task, and run the node in the main task.
-            tokio::spawn(async move {
-                if let Some(multiaddr) = bootstrap_multiaddr.as_deref()
-                    && let Err(err) = rpc_client_clone.dial(multiaddr).await
-                {
-                    error!(?err, multiaddr, "bootstrap dial failed");
-                }
-                if let Err(err) = axum::serve(
-                    api_listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await
-                {
-                    error!(?err, "HTTP API server error");
-                }
-            });
-
-            if config.mining_enabled {
-                let secret_key = config.secret_key();
-                tokio::spawn(mining_loop(
-                    sync_handle,
-                    secret_key,
-                    rpc_client,
-                    indexer_handle,
-                    profile,
-                    config.lazy,
-                ));
-            }
-        })
-        .await
-    {
-        error!(?e, "Node error");
+    // Keep the network and HTTP server under one supervisor. The node applies
+    // a Block synchronously, so cancellation cannot interrupt a commit.
+    tokio::select! {
+        result = network => result,
+        result = services => result,
+        result = shutdown_signal() => {
+            result?;
+            info!("Stopping HELM node");
+            Ok(())
+        }
     }
+}
 
-    Ok(())
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 /// Conservative upper bound on the virtual size of the mining transaction plus
 /// the block header. Used to reserve space before selecting mempool transactions.
 const MINING_TX_RESERVE: usize = 260;
 
-/// Mine revised template Blocks, refreshing the template every iteration.
+/// Mine template Blocks, refreshing the template every iteration.
 async fn mining_loop<I>(
     sync: SyncHandle,
     secret_key: SecretKey,
@@ -166,10 +167,9 @@ async fn mining_loop<I>(
     profile: NetworkProfile,
     lazy: bool,
 ) where
-    I: Indexer + Ledger + TryAsRef<dyn Ledger> + Send + Sync + 'static,
+    I: Indexer + Send + Sync + 'static,
 {
     let node_pk = helm_core::keypair(&secret_key).verifying_key().to_bytes();
-    // Larger batch size for more mining attempts per iteration
     const BATCH_SIZE: u64 = 10_000;
 
     loop {
@@ -202,12 +202,12 @@ async fn mining_loop<I>(
         for entry in entries {
             let tx_vsize = entry.transaction.vsize();
             if tx_vsize > remaining {
-                break;
+                continue;
             }
-            remaining -= tx_vsize;
             let Some(next_fees) = fees.checked_add(entry.fee as u128) else {
                 continue;
             };
+            remaining -= tx_vsize;
             fees = next_fees;
             selected.push(entry.transaction);
         }
@@ -223,19 +223,11 @@ async fn mining_loop<I>(
             let Some(parent_hash) = guard.get_tip() else {
                 continue;
             };
-            let view = if guard.try_as_ref().is_some() {
-                let view = ReplayView::from_ledger(&*guard, &profile, &parent_hash);
-                if let Err(err) = &view {
-                    debug!(?err, "cannot build mining parent view");
-                }
-                view.ok()
-            } else {
-                let inputs = selected
-                    .iter()
-                    .flat_map(|tx| tx.inputs.iter().map(|input| input.output_id()));
-                ReplayView::from_tip(&*guard, inputs)
-            };
-            let Some(view) = view else {
+            // Only the selected Inputs and their creators are needed to mine on the Tip.
+            let inputs = selected
+                .iter()
+                .flat_map(|tx| tx.inputs.iter().map(|input| input.output_id()));
+            let Some(view) = ReplayView::from_tip(&*guard, inputs) else {
                 continue;
             };
             let Some(parent_lutxo) = view.get_output(&view.metadata().lead_output) else {

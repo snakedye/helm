@@ -340,8 +340,7 @@ pub enum NodeStatus {
     Ok,
 }
 
-/// An overview of the current state and health of the node on the revised
-/// network profile.
+/// An overview of the current state and health of the node.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(ToSchema))]
 pub struct NodeInfo {
@@ -360,9 +359,9 @@ pub struct NodeInfo {
     pub tip_height: u64,
     /// Configured peer gossip namespace, or an empty string when unset.
     pub network_name: String,
-    /// Revised profile network identity (hex).
+    /// Network Identity (hex).
     pub network_id: String,
-    /// Revised profile pinned Genesis header hash (hex).
+    /// Pinned Genesis header hash (hex).
     pub genesis_hash: String,
     /// Initial supply as a decimal string.
     pub initial_supply: String,
@@ -390,8 +389,7 @@ pub struct NodeInfo {
     pub peers: Vec<String>,
 }
 
-/// The block summary is a lightweight representation of a block on the revised
-/// network profile.
+/// The block summary is a lightweight representation of a block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(ToSchema))]
 pub struct BlockSummary {
@@ -492,7 +490,7 @@ impl<T: AsRef<BlockMetadata>> From<T> for BlockSummary {
     }
 }
 
-/// Canonical settlement view of a Transaction on the revised network.
+/// Canonical settlement view of a Transaction on the network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(ToSchema))]
 pub struct TransactionSettlement {
@@ -1009,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn revised_node_info_uses_exact_strings_and_no_legacy_aliases() {
+    fn node_info_uses_exact_strings_and_no_legacy_aliases() {
         let info = NodeInfo {
             status: NodeStatus::Ok,
             syncing: false,

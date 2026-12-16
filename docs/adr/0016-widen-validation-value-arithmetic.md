@@ -29,7 +29,7 @@ the Block is valid, because Fees are paid from outside the Mint Pool.
 - `Transaction::fee` returns `Result<u64, TransactionError>` and returns
   `TransactionError::MissingOutput(OutputId)` when an Input references an
   Output the Indexer does not know.
-- `Block::fees` aggregates the same fallible Fee and propagates both failures.
+- `verify_candidate_block` sums the validated Fees once for the Mining Transaction.
 - Do not use saturating arithmetic to decide whether an untrusted Transaction
   or Block is valid. Fee is not a validity decision: its result is clamped at
   zero when outputs exceed inputs, and Transaction validation rejects that

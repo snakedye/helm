@@ -19,7 +19,7 @@ use tracing::{debug, error, info};
 use crate::{config::Config, node::behavior::*, protocol::*};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Represents the synchronization state advertised by a peer.
@@ -31,11 +31,9 @@ struct PeerSyncState {
     tip_hash: Hash,
 }
 
-/// Represents a full node in the Eupp network.
 type RpcResponder = tokio::sync::oneshot::Sender<Result<RpcResponse, RpcError>>;
 type RpcRequestMessage = (RpcRequest, RpcResponder);
 
-/// Formats a Block hash for rejection logs without hashing an oversized Block.
 #[derive(Debug, PartialEq, Eq)]
 enum SyncProgress {
     Wait,
@@ -81,13 +79,13 @@ fn block_hash_for_log(block: &Block) -> String {
     }
 }
 
-/// An RPC client to interact with the [`EuppNode`].
+/// An RPC client to interact with the [`HelmNode`].
 #[derive(Clone)]
 pub struct RpcClient {
     inner: tokio::sync::mpsc::Sender<RpcRequestMessage>,
 }
 
-/// An handle to the synchronization state of the [`EuppNode`].
+/// A handle to the synchronization state of the [`HelmNode`].
 pub struct SyncHandle(Weak<RwLock<Option<PeerId>>>);
 
 impl SyncHandle {
@@ -1120,7 +1118,6 @@ enum BlockAcceptance {
     },
 }
 
-/// Represents a full node in the Helm network.
 pub struct HelmNode<I, M: Mempool> {
     /// The indexer that maintains the blockchain state.
     indexer: Arc<RwLock<I>>,
@@ -1139,9 +1136,6 @@ pub struct HelmNode<I, M: Mempool> {
 
     /// Block hashes already requested from the active sync peer.
     requested_sync_blocks: HashSet<Hash>,
-
-    /// Blocks accepted locally waiting for the configured outbound gossip delay.
-    delayed_block_gossip: Vec<(Instant, Block)>,
 
     /// Advertised Tip hash that started the active sync, used to reconcile
     /// reported work with recomputed accepted work on completion.
@@ -1164,7 +1158,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             mempool: Arc::new(RwLock::new(mempool)),
             pending_sync_blocks: HashMap::new(),
             requested_sync_blocks: HashSet::new(),
-            delayed_block_gossip: Vec::new(),
             sync_goal_hash: None,
             peers_sync_state: HashMap::new(),
             sync_target: Arc::new(RwLock::new(None)),
@@ -1190,7 +1183,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         self.sync_target.read().unwrap().is_some()
     }
 
-    /// Returns an handle to the synchronization state of the Eupp node.
+    /// Returns a handle to the synchronization state of the HELM node.
     pub fn sync_handle(&self) -> SyncHandle {
         SyncHandle(Arc::downgrade(&self.sync_target))
     }
@@ -1278,7 +1271,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     }
 
     /// Requests the chain tip from peers and initiates synchronization if a suitable peer is found.
-    fn request_chain_tip(&mut self, swarm: &mut Swarm<EuppBehaviour>, topic: gossipsub::IdentTopic)
+    fn request_chain_tip(&mut self, swarm: &mut Swarm<HelmBehaviour>, topic: gossipsub::IdentTopic)
     where
         I: Indexer,
     {
@@ -1399,7 +1392,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     /// by hash. Its ancestors are fetched as missing parents are discovered.
     fn initiate_sync(
         &mut self,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         peer_id: PeerId,
         state: &PeerSyncState,
     ) where
@@ -1423,7 +1416,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     /// the Block and fetching the missing parent chain from the gossip source.
     fn start_missing_parent_sync(
         &mut self,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         peer: PeerId,
         block: Block,
         missing_parent: Hash,
@@ -1491,7 +1484,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     /// missing parents until the branch reaches a known ancestor.
     fn handle_sync_block_response(
         &mut self,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         peer: PeerId,
         block: Option<Block>,
     ) where
@@ -1521,7 +1514,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
 
     /// Retry buffered sync Blocks after an external admission path accepts an
     /// ancestor Block (for example via gossip or `POST /blocks`).
-    fn retry_pending_sync(&mut self, swarm: &mut Swarm<EuppBehaviour>)
+    fn retry_pending_sync(&mut self, swarm: &mut Swarm<HelmBehaviour>)
     where
         I: Indexer + TryAsRef<dyn Ledger>,
     {
@@ -1534,7 +1527,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         self.drain_sync_pending(swarm, peer);
     }
 
-    fn drain_sync_pending(&mut self, swarm: &mut Swarm<EuppBehaviour>, peer: PeerId)
+    fn drain_sync_pending(&mut self, swarm: &mut Swarm<HelmBehaviour>, peer: PeerId)
     where
         I: Indexer + TryAsRef<dyn Ledger>,
     {
@@ -1637,7 +1630,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     async fn handle_gossip_message(
         &mut self,
         message: gossipsub::Message,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         topic: gossipsub::IdentTopic,
     ) -> Result<(), Box<dyn std::error::Error>>
     where
@@ -1798,7 +1791,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     fn handle_mdns_event(
         &mut self,
         event: mdns::Event,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         topic: gossipsub::IdentTopic,
     ) {
         if let mdns::Event::Discovered(list) = event {
@@ -1840,7 +1833,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     async fn handle_sync_event(
         &mut self,
         event: request_response::Event<SyncRequest, SyncResponse>,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
     ) where
         I: Indexer + TryAsRef<dyn Ledger>,
     {
@@ -1951,7 +1944,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
     async fn broadcast_transaction(
         &mut self,
         tx: Transaction,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         topic: &gossipsub::IdentTopic,
     ) -> Result<AddOutcome, RpcError>
     where
@@ -2008,14 +2001,17 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         }
     }
 
-    fn publish_block_gossip_now(
-        swarm: &mut Swarm<EuppBehaviour>,
-        network_id: Hash,
+    fn publish_block_gossip(
+        &self,
+        swarm: &mut Swarm<HelmBehaviour>,
         topic: &gossipsub::IdentTopic,
         block: Block,
     ) {
         let block_hash = block.header().hash();
-        let msg = GossipMessage::NewBlock { network_id, block };
+        let msg = GossipMessage::NewBlock {
+            network_id: self.profile.network_id(),
+            block,
+        };
         if let Err(err) = swarm
             .behaviour_mut()
             .gossipsub
@@ -2029,51 +2025,11 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         }
     }
 
-    fn publish_block_gossip(
-        &mut self,
-        swarm: &mut Swarm<EuppBehaviour>,
-        topic: &gossipsub::IdentTopic,
-        block: Block,
-    ) {
-        let delay_ms = self.config.block_propagation_delay_ms;
-        if delay_ms > 0 {
-            self.delayed_block_gossip
-                .push((Instant::now() + Duration::from_millis(delay_ms), block));
-            return;
-        }
-        Self::publish_block_gossip_now(swarm, self.profile.network_id(), topic, block);
-    }
-
-    fn flush_delayed_block_gossip(
-        &mut self,
-        swarm: &mut Swarm<EuppBehaviour>,
-        topic: &gossipsub::IdentTopic,
-    ) {
-        if self.delayed_block_gossip.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let mut ready = Vec::new();
-        let mut pending = Vec::with_capacity(self.delayed_block_gossip.len());
-        for (due, block) in self.delayed_block_gossip.drain(..) {
-            if due <= now {
-                ready.push(block);
-            } else {
-                pending.push((due, block));
-            }
-        }
-        self.delayed_block_gossip = pending;
-        let network_id = self.profile.network_id();
-        for block in ready {
-            Self::publish_block_gossip_now(swarm, network_id, topic, block);
-        }
-    }
-
     /// Handles incoming internal RPC requests.
     async fn handle_rpc_event(
         &mut self,
         request: RpcRequest,
-        swarm: &mut Swarm<EuppBehaviour>,
+        swarm: &mut Swarm<HelmBehaviour>,
         topic: gossipsub::IdentTopic,
     ) -> Result<RpcResponse, RpcError>
     where
@@ -2477,7 +2433,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 } else {
                     None
                 };
-                Ok(EuppBehaviour {
+                Ok(HelmBehaviour {
                     gossipsub: gossipsub::Behaviour::new(
                         gossipsub::MessageAuthenticity::Signed(key.clone()),
                         gossip_config,
@@ -2506,21 +2462,20 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         let mut sync_check_interval = tokio::time::interval(Duration::from_secs(5)); // Periodic sync check
 
         loop {
-            let delayed_deadline = self.delayed_block_gossip.iter().map(|(due, _)| *due).min();
             // Main event loop
             tokio::select! {
                 event = swarm.select_next_some() => match event {
-                    SwarmEvent::Behaviour(EuppBehaviourEvent::Mdns(event)) => {
+                    SwarmEvent::Behaviour(HelmBehaviourEvent::Mdns(event)) => {
                         if self.config.mdns_active() {
                             self.handle_mdns_event(event, &mut swarm, topic.clone());
                         }
                     },
-                    SwarmEvent::Behaviour(EuppBehaviourEvent::Gossipsub(gossipsub::Event::Message { message, .. })) => {
+                    SwarmEvent::Behaviour(HelmBehaviourEvent::Gossipsub(gossipsub::Event::Message { message, .. })) => {
                         if let Err(e) = self.handle_gossip_message(message, &mut swarm, topic.clone()).await {
                              error!(?e, "gossip_message_handle_failed");
                         }
                     },
-                    SwarmEvent::Behaviour(EuppBehaviourEvent::Sync(event)) => {
+                    SwarmEvent::Behaviour(HelmBehaviourEvent::Sync(event)) => {
                         self.handle_sync_event(event, &mut swarm).await;
                     }
                     SwarmEvent::NewListenAddr { address, .. } => {
@@ -2544,19 +2499,6 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                         &mut swarm,
                         topic.clone(),
                     );
-                }
-                _ = async {
-                    match delayed_deadline {
-                        Some(deadline) => {
-                            tokio::time::sleep(
-                                deadline.saturating_duration_since(Instant::now()),
-                            )
-                            .await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    self.flush_delayed_block_gossip(&mut swarm, &topic);
                 }
             }
         }
@@ -3613,7 +3555,7 @@ mod tests {
         let owner_b_sk = [23u8; 32];
         let owner_b_pk = helm_core::keypair(&owner_b_sk).verifying_key().to_bytes();
 
-        let mut indexer = helm_db::RedbIndexer::in_memory_experimental(&profile).unwrap();
+        let mut indexer = helm_db::RedbIndexer::in_memory(&profile).unwrap();
         indexer.add_block(&genesis).unwrap();
         let mask1 = test_mask(1);
         let block1 = test_block(

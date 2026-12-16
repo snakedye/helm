@@ -20,7 +20,7 @@ pub enum BranchViewError {
     MissingHistory,
     /// The replayed chain does not start at the profile's pinned Genesis.
     GenesisMismatch,
-    /// A stored Block failed experimental validation during replay.
+    /// A stored Block failed validation during replay.
     InvalidBlock(BlockError),
 }
 

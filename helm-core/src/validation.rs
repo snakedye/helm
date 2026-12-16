@@ -1,4 +1,4 @@
-//! Revised protocol validation: explicit candidate context, LUTXO placement
+//! Protocol validation: explicit candidate context, LUTXO placement
 //! and fixed covenant, ordinary transaction checks before Fee credit.
 
 use crate::{
@@ -20,8 +20,8 @@ pub enum TxValidationMode {
     /// Standalone, Mempool, and non-mining Block Transactions: reject every
     /// Version 0 Input spend and Output creation and require balance.
     Ordinary,
-    /// Transaction zero of a non-Genesis Block: input[0] spends the parent
-    /// LUTXO under the fixed covenant and output[0] creates the sole Version 0
+    /// Transaction zero of a non-Genesis Block: `input[0]` spends the parent
+    /// LUTXO under the fixed covenant and `output[0]` creates the sole Version 0
     /// Output; every other Input/Output is ordinary and balance is replaced by
     /// Block-level conservation.
     MiningCandidate,
@@ -47,11 +47,11 @@ pub fn verify_transaction_for_mode<L: Indexer>(
 }
 
 /// Verify a candidate Block against its parent branch view under the selected
-/// revised Network Profile.
+/// Network Profile.
 ///
 /// `parent_view` must be the branch view at `block.prev_block_hash`.
 /// `require_pinned_genesis = true` is used for startup/Genesis validation:
-/// `block.prev_block_hash == 0` must equal the profile's pinned Genesis hash.
+/// the Genesis Block must have a zero parent and match the pinned hash.
 /// Non-Genesis calls pass false and require a matching `parent_view`.
 pub fn verify_candidate_block<L: Indexer>(
     block: &Block,

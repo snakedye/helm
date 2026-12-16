@@ -1,12 +1,9 @@
 # Multisig on the HELM protocol
 
-HELM already enforces general m-of-n on-chain. Issue #47 added `OP_CHECKMULTISIG` and `MultisigPolicy`, and every node that runs the current code enforces them. This note looks for a smaller encoding that the current verifier already accepts: no new **Opcode**, no consensus rule change, and no change to the **Output** or **Input** formats.
-
-> Update 2026-12-11: the `MultisigPolicy` helper, its CLI commands, and the
-> node's multisig plan/spend endpoints were removed from this repository.
-> `OP_CHECKMULTISIG` remains a VM primitive; scripts and witnesses are now
-> wallet-defined. References to `MultisigPolicy` below describe the helper as
-> it existed before removal.
+> **Historical research.** [ADR 0011](../adr/0011-multisig-reads-the-input-fields.md)
+> records the selected layout. The VM enforces `OP_CHECKMULTISIG`. Wallets
+> construct policies, Scripts and Witnesses. References to `MultisigPolicy`
+> and its CLI and API describe the former helper.
 
 Two encodings beat today's. A FROST(Ed25519) group key in a **Single-Key Output** is the smallest by far: 81 vsize per **Input** for any m-of-n. For an on-chain **Multisig Policy**, an *input-field layout* moves key 1 and the first **Signature** out of the **Witness** and into the **Input**'s own **Public Key** and **Signature** fields. Today those fields carry 96 unused bytes. The change saves 48 vsize on every policy **Input** and changes only wallet code. It also pins `Input.public_key`, which closes the **Transaction Hash** malleability that `docs/research/payment-channels.md` lists as gap 6. Every other idea evaluated here either needs a protocol change or makes spends larger.
 

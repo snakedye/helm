@@ -24,7 +24,7 @@ const LEGACY_TIP_KEY: &str = "main_chain_tip";
 const LEGACY_PUBLIC_KEY_KEY: &str = "public_key";
 const LEGACY_METADATA_TABLE_NAME: &str = "block_index";
 
-/// Current experimental storage schema version.
+/// Current storage schema version.
 pub const SCHEMA_VERSION: u32 = 3;
 
 const RECOVERY_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("recovery_table");
@@ -55,7 +55,7 @@ struct BlockUndo {
 
 /// Errors opening or checking profile-isolated storage.
 pub enum StorageError {
-    /// Storage belongs to another profile/schema; use fresh experimental storage.
+    /// Storage belongs to another profile/schema; use fresh storage.
     ProfileMismatch(String),
     /// Underlying database error.
     Database(String),
@@ -203,7 +203,7 @@ enum IdentityState {
 
 impl RedbIndexer {
     /// Creates an in-memory or supplied-database indexer bound to `profile`,
-    /// creating or verifying its revised profile identity.
+    /// creating or verifying its profile identity.
     pub fn with_profile(
         db: redb::Database,
         profile: helm_core::NetworkProfile,
@@ -225,10 +225,10 @@ impl RedbIndexer {
         })
     }
 
-    /// Opens revised storage for `profile`, creating a fresh identity or
+    /// Opens storage for `profile`, creating a fresh identity or
     /// verifying that the existing identity matches. Existing storage is
     /// inspected read-only first so mismatches leave the file untouched.
-    pub fn open_experimental(
+    pub fn open(
         path: impl AsRef<Path>,
         profile: &helm_core::NetworkProfile,
     ) -> Result<Self, StorageError> {
@@ -271,10 +271,8 @@ impl RedbIndexer {
         }
     }
 
-    /// Creates an in-memory revised indexer bound to `profile`.
-    pub fn in_memory_experimental(
-        profile: &helm_core::NetworkProfile,
-    ) -> Result<Self, StorageError> {
+    /// Creates an in-memory indexer bound to `profile`.
+    pub fn in_memory(profile: &helm_core::NetworkProfile) -> Result<Self, StorageError> {
         let db = redb::Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .map_err(|err| StorageError::Database(err.to_string()))?;
@@ -289,7 +287,7 @@ impl RedbIndexer {
         D: ReadableDatabase + ?Sized,
     {
         const FRESH_PATH_GUIDANCE: &str =
-            "use fresh storage paths for this revised network; existing data was left unchanged";
+            "use fresh storage paths for this network; existing data was left unchanged";
         let expected_schema = SCHEMA_VERSION.to_string().into_bytes();
         let read_tx = db
             .begin_read()
@@ -323,35 +321,35 @@ impl RedbIndexer {
 
         match schema {
             Some(bytes) if bytes == expected_schema => {
-                const REVISED_TABLES: [&str; 5] = [
+                const SCHEMA_TABLES: [&str; 5] = [
                     "recovery_table",
                     "block_index_v2",
                     "utxo_set_v2",
                     "canonical_tx_table_v2",
                     "block_undo_v2",
                 ];
-                const REVISED_MULTIMAPS: [&str; 2] = ["address_table_v2", "transaction_blocks_v2"];
+                const SCHEMA_MULTIMAPS: [&str; 2] = ["address_table_v2", "transaction_blocks_v2"];
                 if table_names
                     .iter()
-                    .any(|name| !REVISED_TABLES.contains(&name.as_str()))
+                    .any(|name| !SCHEMA_TABLES.contains(&name.as_str()))
                     || multimap_names
                         .iter()
-                        .any(|name| !REVISED_MULTIMAPS.contains(&name.as_str()))
+                        .any(|name| !SCHEMA_MULTIMAPS.contains(&name.as_str()))
                 {
                     return Err(StorageError::ProfileMismatch(format!(
-                        "storage schema tables do not match the revised layout; {FRESH_PATH_GUIDANCE}"
+                        "storage schema tables do not match the layout; {FRESH_PATH_GUIDANCE}"
                     )));
                 }
                 if table_names.iter().any(|name| name == "block_index_v2")
-                    && (REVISED_TABLES
+                    && (SCHEMA_TABLES
                         .iter()
                         .any(|name| !table_names.iter().any(|table| table == name))
-                        || REVISED_MULTIMAPS
+                        || SCHEMA_MULTIMAPS
                             .iter()
                             .any(|name| !multimap_names.iter().any(|table| table == name)))
                 {
                     return Err(StorageError::ProfileMismatch(format!(
-                        "storage is missing revised canonical tables; {FRESH_PATH_GUIDANCE}"
+                        "storage is missing canonical tables; {FRESH_PATH_GUIDANCE}"
                     )));
                 }
                 let table = recovery_table.expect("recovery table exists");
@@ -399,7 +397,7 @@ impl RedbIndexer {
                     .any(|name| name == LEGACY_METADATA_TABLE_NAME);
                 if legacy_marker || legacy_table {
                     return Err(StorageError::ProfileMismatch(format!(
-                        "legacy v1 storage cannot be opened by the revised runtime; {FRESH_PATH_GUIDANCE}"
+                        "legacy v1 storage cannot be opened by this runtime; {FRESH_PATH_GUIDANCE}"
                     )));
                 }
                 if recovery_non_empty
@@ -407,7 +405,7 @@ impl RedbIndexer {
                     || !multimap_names.is_empty()
                 {
                     return Err(StorageError::ProfileMismatch(format!(
-                        "storage is missing a revised profile identity; {FRESH_PATH_GUIDANCE}"
+                        "storage is missing a profile identity; {FRESH_PATH_GUIDANCE}"
                     )));
                 }
                 Ok(IdentityState::Fresh)
@@ -915,7 +913,7 @@ where
     S: Fn(&Output) -> bool,
     Fs: TryAsRef<FileStore>,
 {
-    fn add_block_experimental(&mut self, block: &Block) -> Result<(), BlockError> {
+    fn validate_and_commit(&mut self, block: &Block) -> Result<(), BlockError> {
         if block.version != Version::ONE {
             return Err(BlockError::UnsupportedBlockVersion(block.version.inner()));
         }
@@ -942,12 +940,12 @@ where
         let old_tip = self
             .get_tip()
             .ok_or(BlockError::InvalidBlockHash(parent_hash))?;
-        let pruned = self.is_pruned();
-        if pruned && parent_hash != old_tip {
-            return Err(BlockError::MissingParentHistory);
-        }
-        let validated = if pruned {
+        // The canonical index already represents the Tip. Only a competing
+        // parent needs a separate branch view reconstructed from Block bodies.
+        let validated = if parent_hash == old_tip {
             helm_core::validation::verify_candidate_block(block, &profile, self, false)?
+        } else if self.is_pruned() {
+            return Err(BlockError::MissingParentHistory);
         } else {
             let view = helm_core::ReplayView::from_ledger(self, &profile, &parent_hash)
                 .map_err(Self::map_branch_error)?;
@@ -1097,7 +1095,7 @@ where
     F: Fn(&Output) -> bool,
 {
     fn add_block(&mut self, block: &helm_core::Block) -> Result<(), BlockError> {
-        self.add_block_experimental(block)
+        self.validate_and_commit(block)
     }
     fn get_block_metadata(&'_ self, hash: &Hash) -> Option<Cow<'_, BlockMetadata>> {
         let read_tx = self.db.begin_read().ok()?;
@@ -1265,16 +1263,16 @@ mod tests {
     }
 
     #[test]
-    fn no_tip_on_fresh_revised_storage() {
+    fn no_tip_on_fresh_storage() {
         let profile = helm_core::NetworkProfile::pilot();
-        let indexer = RedbIndexer::in_memory_experimental(&profile).unwrap();
+        let indexer = RedbIndexer::in_memory(&profile).unwrap();
         assert_eq!(indexer.get_tip(), None);
     }
 
     #[test]
     fn unsupported_block_versions_rejected_before_state_mutation() {
         let profile = helm_core::NetworkProfile::pilot();
-        let mut indexer = RedbIndexer::in_memory_experimental(&profile).unwrap();
+        let mut indexer = RedbIndexer::in_memory(&profile).unwrap();
         for version in [Version::ZERO, Version::TWO, Version::THREE] {
             let mut genesis_shaped = profile.genesis_block();
             genesis_shaped.version = version;
@@ -1298,14 +1296,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_storage_initializes_revised_identity_and_resumes() {
+    fn fresh_storage_initializes_identity_and_resumes() {
         let profile = helm_core::NetworkProfile::pilot();
         let genesis = profile.genesis_block();
         let genesis_hash = genesis.header().hash();
-        let (db_path, block_path) = temp_paths("revised_pilot");
+        let (db_path, block_path) = temp_paths("pilot");
 
         {
-            let mut indexer = RedbIndexer::open_experimental(&db_path, &profile)
+            let mut indexer = RedbIndexer::open(&db_path, &profile)
                 .unwrap()
                 .with_fs(FileStore::new(&block_path).unwrap());
             assert!(indexer.get_tip().is_none());
@@ -1347,7 +1345,7 @@ mod tests {
             );
         }
 
-        // Fresh storage persisted the revised schema and profile identity.
+        // Fresh storage persisted the schema and profile identity.
         {
             let db = Database::builder().open(&db_path).unwrap();
             let read_tx = db.begin_read().unwrap();
@@ -1380,9 +1378,9 @@ mod tests {
             );
         }
 
-        // Matching restart resumes the revised storage.
+        // Matching restart resumes the storage.
         {
-            let indexer = RedbIndexer::open_experimental(&db_path, &profile)
+            let indexer = RedbIndexer::open(&db_path, &profile)
                 .unwrap()
                 .with_fs(FileStore::new(&block_path).unwrap());
             assert_eq!(indexer.get_tip(), Some(genesis_hash));
@@ -1402,7 +1400,7 @@ mod tests {
         assert_eq!(alternate.genesis_hash(), profile.genesis_hash());
         assert_ne!(alternate.network_id(), profile.network_id());
         let bytes_before = std::fs::read(&db_path).unwrap();
-        let err = RedbIndexer::open_experimental(&db_path, &alternate)
+        let err = RedbIndexer::open(&db_path, &alternate)
             .err()
             .expect("non-Genesis parameter mismatch must be rejected");
         assert!(matches!(err, StorageError::ProfileMismatch(_)));
@@ -1427,7 +1425,7 @@ mod tests {
                 profile.network_id().to_vec()
             );
         }
-        let reopened = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
+        let reopened = RedbIndexer::open(&db_path, &profile).unwrap();
         assert_eq!(reopened.get_tip(), Some(genesis_hash));
 
         cleanup(&db_path, &block_path);
@@ -1459,7 +1457,7 @@ mod tests {
         }
 
         let bytes_before = std::fs::read(&db_path).unwrap();
-        let err = RedbIndexer::open_experimental(&db_path, &profile)
+        let err = RedbIndexer::open(&db_path, &profile)
             .err()
             .expect("legacy v1 storage must be rejected");
         assert!(matches!(err, StorageError::ProfileMismatch(_)));
@@ -1473,7 +1471,7 @@ mod tests {
             "legacy storage rejection must not modify existing storage"
         );
 
-        // Existing data and the absence of a revised schema remain untouched.
+        // Existing data and the absence of a schema remain untouched.
         {
             let db = Database::builder().open(&db_path).unwrap();
             let read_tx = db.begin_read().unwrap();
@@ -1508,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_revised_schema_is_rejected_without_modification() {
+    fn mismatched_schema_is_rejected_without_modification() {
         let profile = helm_core::NetworkProfile::pilot();
         let (db_path, _) = temp_paths("schema_mismatch");
         {
@@ -1528,9 +1526,9 @@ mod tests {
         }
 
         let bytes_before = std::fs::read(&db_path).unwrap();
-        let err = RedbIndexer::open_experimental(&db_path, &profile)
+        let err = RedbIndexer::open(&db_path, &profile)
             .err()
-            .expect("unsupported revised schema must be rejected");
+            .expect("unsupported schema must be rejected");
         assert!(matches!(err, StorageError::ProfileMismatch(_)));
         let message = err.to_string();
         assert!(message.contains("storage_profile_mismatch"));
@@ -1579,7 +1577,7 @@ mod tests {
         let lead = tx.outputs[0];
         let address = *lead.address();
 
-        let mut indexer = RedbIndexer::in_memory_experimental(&profile)
+        let mut indexer = RedbIndexer::in_memory(&profile)
             .unwrap()
             .with_scanner(move |output| output.address() == &address);
         indexer.add_block(&genesis).unwrap();
@@ -1608,7 +1606,7 @@ mod tests {
         let genesis_hash = genesis.header().hash();
         let (db_path, block_path) = temp_paths("fs_roundtrip");
 
-        let mut indexer = RedbIndexer::open_experimental(&db_path, &profile)
+        let mut indexer = RedbIndexer::open(&db_path, &profile)
             .unwrap()
             .with_fs(FileStore::new(&block_path).unwrap());
         indexer.add_block(&genesis).unwrap();
@@ -1620,7 +1618,7 @@ mod tests {
     #[test]
     fn defensive_utxo_apply_rejects_double_spend_within_block() {
         let profile = helm_core::NetworkProfile::pilot();
-        let indexer = RedbIndexer::in_memory_experimental(&profile).unwrap();
+        let indexer = RedbIndexer::in_memory(&profile).unwrap();
 
         let output = Output::new_v1(42, &[0u8; 32], &[0u8; 32]);
         let source_tx = Transaction::new(vec![], vec![output]);
@@ -1673,7 +1671,7 @@ mod tests {
     fn add_genesis_and_get_utxo() {
         let profile = helm_core::NetworkProfile::pilot();
         let genesis = profile.genesis_block();
-        let mut indexer = RedbIndexer::in_memory_experimental(&profile).unwrap();
+        let mut indexer = RedbIndexer::in_memory(&profile).unwrap();
         indexer.add_block(&genesis).unwrap();
 
         let lead = &genesis.transactions[0].outputs[0];
@@ -1745,7 +1743,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_branch_switch_updates_all_canonical_views_and_survives_restart() {
+    fn branch_switch_updates_all_canonical_views_and_survives_restart() {
         let profile = helm_core::NetworkProfile::pilot();
         let genesis = profile.genesis_block();
         let genesis_hash = profile.genesis_hash();
@@ -1753,7 +1751,7 @@ mod tests {
         let miner_sk = [7; 32];
         let miner_pk = helm_core::keypair(&miner_sk).verifying_key().to_bytes();
         let (db_path, block_path) = temp_paths("branch_switch");
-        let mut indexer = RedbIndexer::open_experimental(&db_path, &profile)
+        let mut indexer = RedbIndexer::open(&db_path, &profile)
             .unwrap()
             .with_scanner(|_| true)
             .with_fs(FileStore::new(&block_path).unwrap());
@@ -1905,7 +1903,7 @@ mod tests {
         drop(indexer);
 
         // Clean restart and reconciliation preserve the winning canonical view.
-        let mut reopened = RedbIndexer::open_experimental(&db_path, &profile)
+        let mut reopened = RedbIndexer::open(&db_path, &profile)
             .unwrap()
             .with_scanner(|_| true)
             .with_fs(FileStore::new(&block_path).unwrap());
@@ -1953,7 +1951,7 @@ mod tests {
         let owner_sk = [9; 32];
         let owner_pk = helm_core::keypair(&owner_sk).verifying_key().to_bytes();
         let (db_path, block_path) = temp_paths("duplicate_tx_branches");
-        let mut indexer = RedbIndexer::open_experimental(&db_path, &profile)
+        let mut indexer = RedbIndexer::open(&db_path, &profile)
             .unwrap()
             .with_scanner(|_| true)
             .with_fs(FileStore::new(&block_path).unwrap());
@@ -2055,7 +2053,7 @@ mod tests {
         let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
         let miner_sk = [31; 32];
         let miner_pk = helm_core::keypair(&miner_sk).verifying_key().to_bytes();
-        let mut indexer = RedbIndexer::in_memory_experimental(&profile).unwrap();
+        let mut indexer = RedbIndexer::in_memory(&profile).unwrap();
         indexer.add_block(&genesis).unwrap();
         let branch = |tag: u8| {
             mine_candidate(

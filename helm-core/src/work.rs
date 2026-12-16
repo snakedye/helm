@@ -38,7 +38,7 @@ impl fmt::Display for WorkError {
 
 impl std::error::Error for WorkError {}
 
-// A single limb covers the pilot chain. Larger values spill to the heap
+// Small totals fit in one inline limb. Larger values spill to the heap
 // without changing the arbitrary-precision representation.
 type Limbs = SmallVec<[u64; 1]>;
 
