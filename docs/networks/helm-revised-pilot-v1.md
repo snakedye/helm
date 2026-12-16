@@ -2,8 +2,9 @@
 
 This document publishes the consensus parameters, pinned Genesis, network
 identity, Reward Curve, script-visible supply semantics, and target experiment
-workload for the revised HELM network. The `helm` binary gets its Network
-Profile from [`NetworkProfile::pilot()`](../../helm-core/src/network.rs).
+workload for the revised HELM network. The `helm` binary selects its Network
+Profile in [`src/main.rs`](../../src/main.rs) by calling
+[`NetworkProfile::pilot()`](../../helm-core/src/network.rs).
 
 ## Profile parameters
 
@@ -193,7 +194,7 @@ Every node requires the full block store and fresh or matching revised storage.
 Start the published pilot with the following settings.
 
 ```bash
-HELM_NETWORK_NAME=helm-exp-pilot \
+HELM_GOSSIP_NAMESPACE=helm-exp-pilot \
 HELM_INDEX_DB_PATH=./var/pilot/node-0/index.db \
 HELM_BLOCK_FILE=./var/pilot/node-0/blocks.dat \
 HELM_SECRET_KEY=0000000000000000000000000000000000000000000000000000000000000001 \
@@ -204,17 +205,23 @@ HELM_PEER_DISCOVERY=explicit \
 ./target/debug/helm
 ```
 
-For an alternate network, set its parameters in Rust and build a matching
-node binary. `NetworkProfile::derive_identity()` validates the parameters and
-derives the Genesis hash and Network Identity. Fresh paths initialize storage
+For an alternate network, construct its profile in `src/main.rs` and build a
+matching node binary. `NetworkProfile::derive_identity()` validates the parameters
+and derives the Genesis hash and Network Identity. Fresh paths initialize storage
 with that identity. Restarting with matching storage resumes the same Ledger
 and pinned Genesis. Startup requires `HELM_BLOCK_FILE`. Legacy v1 paths and
 storage with a mismatched revised identity or schema fail with
 `storage_profile_mismatch` and fresh-path guidance.
 
-Set `HELM_NETWORK_NAME` to the peer gossip namespace for the node. The
-gossip topic is `{HELM_NETWORK_NAME}/{network_id_hex}`, and peer sync messages
-carry `network_id`. Check both values through `GET /info`.
+The gossip topic defaults to the Network Identity in hex. Set
+`HELM_GOSSIP_NAMESPACE` to use `{namespace}/{network_id_hex}`. Direct peer sync
+checks `network_id`. To isolate runs that share a profile, dial only peers in
+the same run.
+
+To migrate an existing setup, copy the value of `HELM_NETWORK_NAME` to
+`HELM_GOSSIP_NAMESPACE` on each peer to keep its gossip topic. Replace any
+`HELM_MINING_DIFFICULTY` setting used to enable mining with
+`HELM_MINING_ENABLED=true`.
 
 ```bash
 curl -s http://127.0.0.1:3000/info
@@ -223,9 +230,10 @@ curl -s http://127.0.0.1:3000/info
 `/info` reports `network_name`, `network_id`, `genesis_hash`, `initial_supply`,
 `cumulative_work`, `tip_solved_difficulty`, `tip_announced_difficulty`,
 `locked_supply`, `outside_pool`, and `historical_available_supply` with exact
-decimal strings for monetary/work values. Genesis uses solved Difficulty 0,
-announced Difficulty 4 (`mask_difficulty(initial_mask)`), and cumulative work
-`"0"`.
+decimal strings for monetary/work values. Both `/info` and `/supply` report
+`network_name` as an empty string when the namespace is unset. Genesis uses
+solved Difficulty 0, announced Difficulty 4 (`mask_difficulty(initial_mask)`),
+and cumulative work `"0"`.
 
 Wallet, explorer, and experiment clients can query canonical snapshots:
 
@@ -250,7 +258,7 @@ a peer announcement only selects what to fetch, and acceptance recomputes work
 from the stored Blocks and inherited Masks. Missing parents are fetched by
 hash and buffered out-of-order Blocks are applied once their ancestry is known;
 equal-work delivery keeps the local Tip. Set `HELM_MDNS=false` and
-`HELM_PEER_DISCOVERY=explicit` with a run-unique `HELM_NETWORK_NAME` for
+`HELM_PEER_DISCOVERY=explicit` with a run-unique `HELM_GOSSIP_NAMESPACE` for
 isolated local experiments; mDNS discovery is otherwise used by default.
 
 Block Version dispatch is explicit: Version 1 is the only accepted Block
@@ -266,14 +274,13 @@ from the parent LUTXO, draws the full permitted Reward Curve allowance from the
 Mint Pool, and pays the conservation remainder to the node key.
 
 ```bash
-HELM_MINING_DIFFICULTY=20 \
-HELM_MINING_LAZY=false
+export HELM_MINING_ENABLED=true
+export HELM_MINING_LAZY=false
 ```
 
-- `HELM_MINING_DIFFICULTY`: enables the revised node mining loop when set; the
-  value is not used as a Mask.
-- `HELM_MINING_LAZY`: defaults to `true`; set `false` for local mining when the
-  Mempool is empty.
+- `HELM_MINING_ENABLED` defaults to `false`. Set `true` to run the node miner.
+- `HELM_MINING_LAZY` defaults to `true`. Set `false` to mine with an empty
+  Mempool.
 
 The node miner makes no conditional payments; its successor Mask is inherited
 and its payout is the conservation remainder to the node key. Sponsorship and

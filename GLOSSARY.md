@@ -266,7 +266,7 @@ The derived `network_id`, `Blake2s256` over the canonical bytes of the **Network
 _Avoid_: chain id, magic number
 
 **Network Name**:
-The peer gossip namespace configured through `HELM_NETWORK_NAME`. Nodes append the **Network Identity** to form the gossip topic. A given **Network Profile** can be used under multiple Network Names.
+The optional peer gossip namespace configured through `HELM_GOSSIP_NAMESPACE` and reported as `network_name` by the API. The gossip topic is the **Network Identity** in hex, with the namespace and `/` prepended when configured. A given **Network Profile** can be used under multiple Network Names.
 
 ### Scripting and validation
 

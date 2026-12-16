@@ -46,7 +46,6 @@ openssl rand -hex 32
 2. Export the required settings and run:
 ```sh
 export HELM_SECRET_KEY=<your-64-hex>
-export HELM_NETWORK_NAME=helm-local
 export HELM_BLOCK_FILE=./var/node/blocks.dat
 export HELM_INDEX_DB_PATH=./var/node/index.db
 cargo run -p helm --release
@@ -57,6 +56,9 @@ defined in Rust. Build a node with different profile parameters to run a
 different network. Use fresh paths for a new network and matching storage
 to resume a Ledger. See
 [docs/networks/helm-revised-pilot-v1.md](./docs/networks/helm-revised-pilot-v1.md).
+
+Set `HELM_GOSSIP_NAMESPACE` if you need a separate gossip topic on the same
+profile. Set `HELM_MINING_ENABLED=true` to start the node miner.
 
 ## Docker
 
@@ -69,7 +71,7 @@ Run a node:
 ```
 docker run -d --name helm-node \
   -e HELM_SECRET_KEY=$(openssl rand -hex 32) \
-  -e HELM_MINING_DIFFICULTY=20 \
+  -e HELM_MINING_ENABLED=true \
   -e HELM_MINING_LAZY=false \
   -e HELM_API_BIND=0.0.0.0 \
   -p 3333:3333 \

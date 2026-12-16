@@ -10,7 +10,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use const_hex as hex;
-use helm_core::{NetworkProfile, PublicKey};
+use helm_core::PublicKey;
 use libp2p::identity::ed25519::{Keypair, SecretKey};
 
 /// Error type for config parsing issues.
@@ -112,12 +112,11 @@ pub struct Config {
     /// The environment value should be a hex-encoded 32-byte secret (64 hex chars).
     pub secret_key: [u8; 32],
 
-    /// Optional switch that enables the revised node mining loop when set.
-    /// Successor Mask is inherited from the parent Mask; this number is not
-    /// used as a Mask.
+    /// Whether to run the node miner. Defaults to `false`.
+    /// The miner inherits the successor Mask from the parent Mask.
     ///
-    /// Environment variable: `HELM_MINING_DIFFICULTY`
-    pub difficulty: Option<usize>,
+    /// Environment variable: `HELM_MINING_ENABLED`
+    pub mining_enabled: bool,
 
     /// When `true`, only mine while the mempool is non-empty; when `false`,
     /// mine continuously. Defaults to `true`.
@@ -136,10 +135,10 @@ pub struct Config {
     /// Environment variable: `HELM_BLOCK_FILE`
     pub block_file_path: Option<String>,
 
-    /// Peer gossip namespace, combined with the Network Identity to form the topic.
+    /// Optional prefix for the peer gossip topic. The topic always includes the Network Identity.
     ///
-    /// Environment variable: `HELM_NETWORK_NAME`
-    pub network_name: String,
+    /// Environment variable: `HELM_GOSSIP_NAMESPACE`
+    pub gossip_namespace: Option<String>,
 
     /// Optional bootstrap node multiaddr used for initial dialing.
     ///
@@ -176,9 +175,6 @@ pub struct Config {
     /// Environment variable: `HELM_MIN_RELAY_FEE_RATE`
     pub min_relay_fee_rate: f64,
 
-    /// Network Profile supplied by the node's code.
-    pub network_profile: NetworkProfile,
-
     /// Local outbound gossip delay for accepted/mined blocks in milliseconds.
     ///
     /// Environment variable: `HELM_BLOCK_PROPAGATION_DELAY_MS`
@@ -201,11 +197,11 @@ impl Default for Config {
             api_port: None,
             p2p_port: None,
             secret_key: Default::default(),
-            difficulty: None,
+            mining_enabled: false,
             lazy: true,
             index_db_path: None,
             block_file_path: None,
-            network_name: String::new(),
+            gossip_namespace: None,
             bootstrap_multiaddr: None,
             api_bind: IpAddr::from([127, 0, 0, 1]),
             api_cors_origins: Vec::new(),
@@ -213,7 +209,6 @@ impl Default for Config {
             api_max_body_bytes: 1_048_576,
             api_timeout_secs: 30,
             min_relay_fee_rate: 1.0,
-            network_profile: NetworkProfile::pilot(),
             block_propagation_delay_ms: 0,
             mdns_enabled: true,
             peer_discovery_explicit: false,
@@ -227,11 +222,11 @@ impl fmt::Debug for Config {
             .field("api_port", &self.api_port)
             .field("p2p_port", &self.p2p_port)
             .field("secret_key", &"<redacted>")
-            .field("difficulty", &self.difficulty)
+            .field("mining_enabled", &self.mining_enabled)
             .field("lazy", &self.lazy)
             .field("index_db_path", &self.index_db_path)
             .field("block_file_path", &self.block_file_path)
-            .field("network_name", &self.network_name)
+            .field("gossip_namespace", &self.gossip_namespace)
             .field("bootstrap_multiaddr", &self.bootstrap_multiaddr)
             .field("api_bind", &self.api_bind)
             .field("api_cors_origins", &self.api_cors_origins)
@@ -239,7 +234,6 @@ impl fmt::Debug for Config {
             .field("api_max_body_bytes", &self.api_max_body_bytes)
             .field("api_timeout_secs", &self.api_timeout_secs)
             .field("min_relay_fee_rate", &self.min_relay_fee_rate)
-            .field("network_id", &hex::encode(self.network_id()))
             .field(
                 "block_propagation_delay_ms",
                 &self.block_propagation_delay_ms,
@@ -263,11 +257,11 @@ impl Config {
     /// - `HELM_MIN_RELAY_FEE_RATE` - mempool relay floor in units per vbyte
     /// - `HELM_P2P_PORT` - optional libp2p port (u16), OS-assigned if omitted
     /// - `HELM_SECRET_KEY` - required hex-encoded 32-byte ed25519 secret key
-    /// - `HELM_MINING_DIFFICULTY` - optional switch that enables the revised mining loop; successor Mask is inherited from the parent Mask
+    /// - `HELM_MINING_ENABLED` - optional bool, defaults to `false`
     /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
     /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
     /// - `HELM_BLOCK_FILE` - required path to the full block store
-    /// - `HELM_NETWORK_NAME` - required network name / gossipsub topic
+    /// - `HELM_GOSSIP_NAMESPACE` - optional prefix for the gossipsub topic
     /// - `HELM_BLOCK_PROPAGATION_DELAY_MS` - optional outbound block gossip delay (default 0)
     /// - `HELM_MDNS` - optional bool (default `true`; harness sets `false`)
     /// - `HELM_PEER_DISCOVERY` - `explicit` limits peers to configured/dialled peers
@@ -290,13 +284,10 @@ impl Config {
             })
             .transpose()?;
 
-        let mining_difficulty = env_var("HELM_MINING_DIFFICULTY")
-            .map(|s| {
-                s.parse::<usize>().map_err(|e| {
-                    ConfigError::new("HELM_MINING_DIFFICULTY", format!("invalid usize: {e}"))
-                })
-            })
-            .transpose()?;
+        let mining_enabled = env_var("HELM_MINING_ENABLED")
+            .map(|value| parse_bool("HELM_MINING_ENABLED", &value))
+            .transpose()?
+            .unwrap_or(false);
 
         let lazy = env_var("HELM_MINING_LAZY")
             .map(|s| match s.to_ascii_lowercase().as_str() {
@@ -332,8 +323,7 @@ impl Config {
         let block_propagation_delay_ms =
             parse_env::<u64>("HELM_BLOCK_PROPAGATION_DELAY_MS", "u64")?.unwrap_or(0);
 
-        let network_name = env_var("HELM_NETWORK_NAME")
-            .ok_or_else(|| ConfigError::new("HELM_NETWORK_NAME", "not set"))?;
+        let gossip_namespace = env_var("HELM_GOSSIP_NAMESPACE");
 
         let bootstrap_multiaddr = env_var("HELM_BOOTSTRAP_MULTIADDR");
 
@@ -397,11 +387,11 @@ impl Config {
             api_port,
             p2p_port,
             secret_key,
-            difficulty: mining_difficulty,
+            mining_enabled,
             lazy,
             index_db_path,
             block_file_path,
-            network_name,
+            gossip_namespace,
             bootstrap_multiaddr,
             api_bind,
             api_cors_origins,
@@ -409,7 +399,6 @@ impl Config {
             api_max_body_bytes,
             api_timeout_secs,
             min_relay_fee_rate,
-            network_profile: NetworkProfile::pilot(),
             block_propagation_delay_ms,
             mdns_enabled,
             peer_discovery_explicit,
@@ -441,31 +430,6 @@ impl Config {
     /// Optional path to the block file where blocks are stored (if configured).
     pub fn block_file_path(&self) -> Option<&str> {
         self.block_file_path.as_deref()
-    }
-
-    /// The configured peer gossip namespace.
-    pub fn network_name(&self) -> &str {
-        &self.network_name
-    }
-
-    /// Selected revised network profile.
-    pub fn network_profile(&self) -> &NetworkProfile {
-        &self.network_profile
-    }
-
-    /// Network identity used by peer messages.
-    pub fn network_id(&self) -> [u8; 32] {
-        self.network_profile.network_id
-    }
-
-    /// Gossipsub topic, always bound to the selected Network Identity:
-    /// `{name}/{network_id_hex}`.
-    pub fn gossipsub_topic(&self) -> String {
-        format!(
-            "{}/{}",
-            self.network_name,
-            hex::encode(self.network_profile.network_id)
-        )
     }
 }
 
@@ -501,11 +465,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let values = [
-            ("HELM_NETWORK_NAME", "helm-mdns-test".to_string()),
-            (
-                "HELM_NETWORK_PROFILE",
-                "file:/unused-profile.json".to_string(),
-            ),
+            ("HELM_GOSSIP_NAMESPACE", "helm-mdns-test".to_string()),
+            ("HELM_MINING_ENABLED", "true".to_string()),
             ("HELM_BLOCK_FILE", "/tmp/helm-mdns-blocks.dat".to_string()),
             ("HELM_SECRET_KEY", hex::encode([9u8; 32])),
             ("HELM_MDNS", "false".to_string()),
@@ -526,19 +487,13 @@ mod tests {
         }
         assert!(!config.mdns_enabled);
         assert!(config.peer_discovery_explicit);
-        assert_eq!(config.network_profile(), &NetworkProfile::pilot());
+        assert_eq!(config.gossip_namespace.as_deref(), Some("helm-mdns-test"));
+        assert!(config.mining_enabled);
     }
 
     #[test]
-    fn default_configuration_uses_the_published_pilot() {
-        let config = Config::default();
-        let profile = NetworkProfile::pilot();
-        assert_eq!(config.network_profile(), &profile);
-        assert_eq!(config.network_id(), profile.network_id);
-        assert_eq!(
-            profile.genesis_block().header().hash(),
-            profile.genesis_hash
-        );
+    fn mining_is_disabled_by_default() {
+        assert!(!Config::default().mining_enabled);
     }
 
     #[test]
@@ -550,27 +505,5 @@ mod tests {
             require_block_file_path(Some("./blocks.dat".into())).unwrap(),
             "./blocks.dat"
         );
-    }
-
-    #[test]
-    fn peer_topic_always_includes_network_identity() {
-        let profile = NetworkProfile::pilot();
-        let mut config = Config {
-            network_name: "mesh".into(),
-            ..Config::default()
-        };
-        assert_eq!(
-            config.gossipsub_topic(),
-            format!("mesh/{}", hex::encode(profile.network_id))
-        );
-        assert_eq!(config.network_id(), profile.network_id);
-        assert!(!config.gossipsub_topic().ends_with('/'));
-        assert_ne!(config.gossipsub_topic(), "mesh");
-        config.network_name = "another-mesh".into();
-        assert_eq!(
-            config.gossipsub_topic(),
-            format!("another-mesh/{}", hex::encode(profile.network_id))
-        );
-        assert_eq!(config.network_id(), profile.network_id);
     }
 }

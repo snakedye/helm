@@ -79,13 +79,7 @@ struct Node {
 }
 
 impl Node {
-    fn start(miner: &Wallet) -> Self {
-        Self::start_with_difficulty(miner, "8")
-    }
-
-    /// Start a node with mining enabled, or with mining disabled when
-    /// `difficulty` is `"64"` so transactions stay pending.
-    fn start_with_difficulty(miner: &Wallet, difficulty: &str) -> Self {
+    fn start(miner: &Wallet, mining_enabled: bool) -> Self {
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -99,18 +93,16 @@ impl Node {
             .env("HELM_INDEX_DB_PATH", dir.path().join("index.db"))
             .env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"))
             .env(
-                "HELM_NETWORK_NAME",
+                "HELM_GOSSIP_NAMESPACE",
                 format!("helm-cli-e2e-{}", std::process::id()),
             )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", miner.secret_hex())
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
             .env("HELM_MIN_RELAY_FEE_RATE", "0")
+            .env("HELM_MINING_ENABLED", mining_enabled.to_string())
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
-        if difficulty != "64" {
-            command.env("HELM_MINING_DIFFICULTY", difficulty);
-        }
         if let Ok(filter) = std::env::var("RUST_LOG") {
             command.env("RUST_LOG", filter);
         }
@@ -311,7 +303,7 @@ fn exclusive_node() -> MutexGuard<'static, ()> {
 /// starts the chain. Both blocks solve the inherited parent Mask (Difficulty 4).
 fn funded_node() -> (Node, Wallet) {
     let miner = Wallet::new(1);
-    let node = Node::start(&miner);
+    let node = Node::start(&miner, true);
     for _ in 0..2 {
         let before = node.info()["tip_height"].as_u64().unwrap_or(0);
         node.cli(&[
@@ -355,7 +347,7 @@ fn send(node: &Node, from: &Wallet, to: &Wallet, amount: u64) -> String {
 fn cli_info_reports_the_node_key() {
     let _guard = exclusive_node();
     let miner = Wallet::new(1);
-    let node = Node::start(&miner);
+    let node = Node::start(&miner, true);
 
     let out = node.cli(&["info"]);
     assert!(
@@ -370,7 +362,7 @@ fn cli_info_reports_the_node_key() {
 fn cli_reports_revised_supply_settlement_and_block() {
     let _guard = exclusive_node();
     let miner = Wallet::new(1);
-    let node = Node::start_with_difficulty(&miner, "64");
+    let node = Node::start(&miner, false);
     let profile = NetworkProfile::pilot();
     let genesis = profile.genesis_block();
     let genesis_hash = hex::encode(profile.genesis_hash);
@@ -494,9 +486,8 @@ fn cli_broadcast() {
 fn api_mempool_lists_pending_transactions() {
     let _guard = exclusive_node();
     let miner = Wallet::new(1);
-    // Practically infeasible difficulty: no block is mined, so a broadcast
-    // transaction stays pending for the whole test.
-    let node = Node::start_with_difficulty(&miner, "64");
+    // Disable mining so the broadcast transaction stays pending.
+    let node = Node::start(&miner, false);
 
     assert!(
         node.mempool().is_empty(),

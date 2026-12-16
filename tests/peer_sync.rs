@@ -61,14 +61,14 @@ async fn start_node(
     let config = Config {
         p2p_port: Some(port),
         secret_key: [seed; 32],
-        network_name: network_name.to_string(),
-        network_profile: profile,
+        gossip_namespace: Some(network_name.to_owned()),
         mdns_enabled,
         peer_discovery_explicit,
         ..Config::default()
     };
     let node = HelmNode::new(
         config,
+        profile,
         indexer,
         SimpleMempool::new(MempoolConfig {
             min_relay_fee_rate: 0.0,

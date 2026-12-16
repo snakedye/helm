@@ -31,10 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("HELM node starting...");
 
-    // Create a config. Every node runs a revised network profile and requires
-    // the full block store; there is no legacy startup path.
     let config = Config::from_env()?;
-    let profile = config.network_profile().clone();
+    let profile = NetworkProfile::pilot();
     let block_file_path = config
         .block_file_path()
         .ok_or("experimental_network_requires_block_store: HELM_BLOCK_FILE is required")?
@@ -68,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!(
             hash = %const_hex::encode(genesis_block_hash),
             network_id = %const_hex::encode(profile.network_id),
-            network_name = %config.network_name(),
+            gossip_namespace = ?config.gossip_namespace,
             "Added pinned revised genesis block",
         );
     } else {
@@ -83,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!(
             hash = %const_hex::encode(profile.genesis_hash),
             network_id = %const_hex::encode(profile.network_id),
-            network_name = %config.network_name(),
+            gossip_namespace = ?config.gossip_namespace,
             "Resumed revised ledger",
         );
     }
@@ -108,12 +106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
     info!(address = %api_addr, "Starting HTTP API");
 
-    // Create the EuppNode (do not block the current task yet)
-    let node = HelmNode::new(config.clone(), ledger, mempool);
+    let node = HelmNode::new(config.clone(), profile.clone(), ledger, mempool);
     let sync_handle = node.sync_handle();
     let indexer_handle = node.indexer_handle();
-    let mining_enabled = config.difficulty.is_some();
-    let mining_lazy = config.lazy;
 
     // Run the node in the current task. If it returns an error, log it.
     if let Err(e) = node
@@ -141,16 +136,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
 
-            if mining_enabled {
+            if config.mining_enabled {
                 let secret_key = config.secret_key();
-                let profile = config.network_profile().clone();
                 tokio::spawn(mining_loop(
                     sync_handle,
                     secret_key,
                     rpc_client,
                     indexer_handle,
                     profile,
-                    mining_lazy,
+                    config.lazy,
                 ));
             }
         })

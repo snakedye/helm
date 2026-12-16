@@ -358,7 +358,7 @@ pub struct NodeInfo {
     pub tip_hash: Hash,
     /// The height of the current tip block.
     pub tip_height: u64,
-    /// Configured peer gossip namespace.
+    /// Configured peer gossip namespace, or an empty string when unset.
     pub network_name: String,
     /// Revised profile network identity (hex).
     pub network_id: String,
@@ -530,6 +530,7 @@ pub struct SupplyInfo {
     #[cfg_attr(feature = "schema", schema(value_type = String))]
     pub tip_hash: Hash,
     pub network_id: String,
+    /// Configured peer gossip namespace, or an empty string when unset.
     pub network_name: String,
     pub cumulative_work: String,
     pub initial_supply: String,

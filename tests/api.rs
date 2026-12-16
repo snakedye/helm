@@ -40,7 +40,7 @@ struct Node {
 }
 
 impl Node {
-    fn start(difficulty: &str, extra_env: &[(&str, &str)]) -> Self {
+    fn start(mining_enabled: bool, extra_env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -51,10 +51,6 @@ impl Node {
             .env_clear()
             .env("HELM_INDEX_DB_PATH", dir.path().join("index.db"))
             .env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"))
-            .env(
-                "HELM_NETWORK_NAME",
-                format!("helm-api-e2e-{}-{port}", std::process::id()),
-            )
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
@@ -63,8 +59,8 @@ impl Node {
             .env("HELM_PEER_DISCOVERY", "explicit")
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
-        if difficulty != "64" {
-            command.env("HELM_MINING_DIFFICULTY", difficulty);
+        if mining_enabled {
+            command.env("HELM_MINING_ENABLED", "true");
         }
         for (key, value) in extra_env {
             command.env(key, value);
@@ -184,10 +180,11 @@ fn signed_block(
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_info_version_openapi_and_error_shape() {
-    let node = Node::start("64", &[]);
+    let node = Node::start(false, &[]);
 
     let info: NodeInfo = node.get("/info").json().expect("info json");
     assert_eq!(info.status, NodeStatus::Ok);
+    assert!(info.network_name.is_empty());
     assert_ne!(info.tip_hash, [0u8; 32]);
     assert_ne!(info.public_key, [0u8; 32]);
 
@@ -268,7 +265,7 @@ fn api_info_version_openapi_and_error_shape() {
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_rate_limit_is_per_ip_and_exempts_info() {
-    let node = Node::start("64", &[("HELM_API_RATE_LIMIT_PER_MIN", "2")]);
+    let node = Node::start(false, &[("HELM_API_RATE_LIMIT_PER_MIN", "2")]);
 
     for _ in 0..5 {
         assert_eq!(node.get("/info").status(), StatusCode::OK);
@@ -294,7 +291,7 @@ fn api_rate_limit_is_per_ip_and_exempts_info() {
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_body_limit_is_json_and_configurable() {
-    let node = Node::start("64", &[("HELM_API_MAX_BODY_BYTES", "1024")]);
+    let node = Node::start(false, &[("HELM_API_MAX_BODY_BYTES", "1024")]);
     let body = serde_json::json!({
         "inputs": [],
         "outputs": [],
@@ -307,7 +304,7 @@ fn api_body_limit_is_json_and_configurable() {
 
     // A larger configured limit lets a >2 MiB body reach the handler, proving
     // Axum's default 2 MiB cap was disabled.
-    let node = Node::start("64", &[("HELM_API_MAX_BODY_BYTES", "16777216")]);
+    let node = Node::start(false, &[("HELM_API_MAX_BODY_BYTES", "16777216")]);
     let body = serde_json::json!({
         "inputs": [],
         "outputs": [],
@@ -322,7 +319,7 @@ fn api_body_limit_is_json_and_configurable() {
 #[ignore = "end-to-end: spawns a helm node and mines blocks"]
 fn api_plan_and_broadcast_flow() {
     let miner: SecretKey = [1u8; 32];
-    let node = Node::start("8", &[]);
+    let node = Node::start(true, &[]);
     let miner_address = address(&miner);
 
     // Two zero-value self-sends start the chain; with the relay floor disabled
@@ -447,7 +444,7 @@ fn api_plan_and_broadcast_flow() {
 #[cfg(debug_assertions)]
 fn api_timeout_returns_json() {
     let node = Node::start(
-        "64",
+        false,
         &[
             ("HELM_TEST_SLOW_HANDLER_MS", "2000"),
             ("HELM_API_TIMEOUT_SECS", "1"),
@@ -463,7 +460,7 @@ fn api_timeout_returns_json() {
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_revised_supply_settlement_block_and_submission() {
     let network_name = "helm-api-revised-test";
-    let node = Node::start("64", &[("HELM_NETWORK_NAME", network_name)]);
+    let node = Node::start(false, &[("HELM_GOSSIP_NAMESPACE", network_name)]);
     let profile = NetworkProfile::pilot();
     let genesis = profile.genesis_block();
     let genesis_hash = profile.genesis_hash;
@@ -552,7 +549,7 @@ fn api_revised_supply_settlement_block_and_submission() {
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_branch_switch_updates_settlement_supply_and_orphans() {
-    let node = Node::start("64", &[]);
+    let node = Node::start(false, &[]);
     let profile = NetworkProfile::pilot();
     let genesis = profile.genesis_block();
     let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
@@ -719,7 +716,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
 #[test]
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_validation_reports_bad_and_empty_transactions() {
-    let node = Node::start("64", &[]);
+    let node = Node::start(false, &[]);
 
     let empty = Transaction::new(Vec::new(), Vec::new());
     let response = node.post_json("/transactions/validate", &empty);

@@ -87,8 +87,7 @@ async fn start_node_at(
     let config = Config {
         p2p_port: Some(port),
         secret_key: [seed; 32],
-        network_name: network_name.to_string(),
-        network_profile: profile,
+        gossip_namespace: Some(network_name.to_owned()),
         mdns_enabled: false,
         peer_discovery_explicit: true,
         min_relay_fee_rate: 0.0,
@@ -96,6 +95,7 @@ async fn start_node_at(
     };
     let node = HelmNode::new(
         config,
+        profile,
         indexer,
         SimpleMempool::new(MempoolConfig {
             min_relay_fee_rate: 0.0,
@@ -1605,7 +1605,7 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
         .env_clear()
         .env("HELM_INDEX_DB_PATH", &db_path)
         .env("HELM_BLOCK_FILE", temp.path().join("mismatch.dat"))
-        .env("HELM_NETWORK_NAME", "helm-revised-storage-reject")
+        .env("HELM_GOSSIP_NAMESPACE", "helm-revised-storage-reject")
         .env("HELM_SECRET_KEY", hex::encode([2u8; 32]))
         .env("HELM_API_PORT", free_port().to_string());
     let output = run_node_expect_failure(&mut command);
