@@ -5,14 +5,17 @@ use super::{
     op::{Op, r#const::*},
 };
 
+// An unexpanded Script Output has at most 32 Opcodes. Larger expansions
+// and Witness Scripts spill to heap storage under the same operation limit.
+pub(super) type Ops<'a> = smallvec::SmallVec<[Op<'a>; 32]>;
+
 struct Scanner<'a> {
     bytes: &'a [u8],
 }
 
-pub(super) fn decode(code: &[u8]) -> Result<Vec<Op<'_>>, DecodeError> {
-    // A Script Output holds 32 bytes. Keep the initial reservation bounded
-    // for Witness Scripts with long immediates or malformed input.
-    let mut ops = Vec::with_capacity(code.len().min(32));
+#[inline]
+pub(super) fn decode(code: &[u8]) -> Result<Ops<'_>, DecodeError> {
+    let mut ops = Ops::new();
     Scanner { bytes: code }.scan_all(0, &mut ops, true)?;
     Ok(ops)
 }
@@ -31,12 +34,7 @@ impl<'a> Scanner<'a> {
         Ok(self.read_exact(1, opcode)?[0])
     }
 
-    fn scan_all(
-        &mut self,
-        depth: usize,
-        ops: &mut Vec<Op<'a>>,
-        emit: bool,
-    ) -> Result<(), DecodeError> {
+    fn scan_all(&mut self, depth: usize, ops: &mut Ops<'a>, emit: bool) -> Result<(), DecodeError> {
         while let Some((&opcode, rest)) = self.bytes.split_first() {
             self.bytes = rest;
             self.scan_op(opcode, depth, ops, emit)?;
@@ -48,7 +46,7 @@ impl<'a> Scanner<'a> {
         &mut self,
         opcode: u8,
         depth: usize,
-        ops: &mut Vec<Op<'a>>,
+        ops: &mut Ops<'a>,
         emit: bool,
     ) -> Result<(), DecodeError> {
         let mut expand = |bytes| Scanner { bytes }.scan_all(depth, ops, emit);
@@ -80,10 +78,19 @@ impl<'a> Scanner<'a> {
                 if start == end {
                     return Ok(());
                 }
-                Self::check_limit(start + (end - start) * count)?;
-                ops.reserve((end - start) * (count - 1));
-                for _ in 1..count {
-                    ops.extend_from_within(start..end);
+                let expanded = start + (end - start) * count;
+                Self::check_limit(expanded)?;
+                ops.reserve(expanded - end);
+                if end == start + 1 {
+                    let op = ops[start];
+                    ops.resize(expanded, op);
+                } else {
+                    for _ in 1..count {
+                        for index in start..end {
+                            let op = ops[index];
+                            ops.push(op);
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -140,7 +147,7 @@ mod tests {
     use crate::vm::{check_sig_script, p2pkh, p2wsh};
 
     fn scan(bytes: &[u8]) -> Vec<Op<'_>> {
-        decode(bytes).unwrap()
+        decode(bytes).unwrap().into_vec()
     }
 
     #[test]

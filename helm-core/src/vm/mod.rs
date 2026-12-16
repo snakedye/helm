@@ -284,6 +284,14 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+// Inputs signed by the same key often repeat an identical Sighash All
+// check. Retain one successful check per VM, including every operand.
+struct VerifiedSignature {
+    public_key: crate::PublicKey,
+    message: crate::Hash,
+    signature: crate::Signature,
+}
+
 /// VM runtime holding a reference to an indexer.
 pub struct Vm<'a, I> {
     input_index: usize,
@@ -294,6 +302,7 @@ pub struct Vm<'a, I> {
     // current Input. Each execution still starts with a fresh stack.
     sighash_all: OnceLock<crate::Hash>,
     sighash_out: OnceLock<crate::Hash>,
+    verified: OnceLock<VerifiedSignature>,
 }
 
 /// Represents a value on the VM stack.
@@ -406,6 +415,7 @@ impl<'a, I: Indexer> Vm<'a, I> {
             supply_semantics,
             sighash_all: OnceLock::new(),
             sighash_out: OnceLock::new(),
+            verified: OnceLock::new(),
         }
     }
 
@@ -466,11 +476,11 @@ impl<'a, I: Indexer> Vm<'a, I> {
         utxo: &Output,
         code: &[u8],
     ) -> Result<(), ExecError> {
-        static LUTXO: LazyLock<Vec<Op<'static>>> =
+        static LUTXO: LazyLock<scanner::Ops<'static>> =
             LazyLock::new(|| scanner::decode(lutxo_covenant()).unwrap());
-        static SINGLE_KEY: LazyLock<Vec<Op<'static>>> =
+        static SINGLE_KEY: LazyLock<scanner::Ops<'static>> =
             LazyLock::new(|| scanner::decode(p2pkh()).unwrap());
-        static WITNESS: LazyLock<Vec<Op<'static>>> =
+        static WITNESS: LazyLock<scanner::Ops<'static>> =
             LazyLock::new(|| scanner::decode(p2wsh()).unwrap());
         let decoded;
         let ops: &[Op<'_>] = if code == lutxo_covenant() {
@@ -484,6 +494,15 @@ impl<'a, I: Indexer> Vm<'a, I> {
             &decoded
         };
         self.input_index = index;
+        // Make room when switching signers, e.g. after the LUTXO Input.
+        // OP_CHECKSIG still compares all three actual stack operands.
+        if self
+            .verified
+            .get()
+            .is_some_and(|check| check.public_key != self.get_input().public_key)
+        {
+            self.verified.take();
+        }
         self.exec(ops, Some(utxo), None)
     }
 
@@ -514,19 +533,25 @@ impl<'a, I: Indexer> Vm<'a, I> {
                 _ => {}
             }
         }
-        let mut stack = VmStack::new(cats > 1);
-        let mut top = StackTop::default();
-        // Only OP_CAT and OP_HASH_B2 need storage for new byte strings.
-        // Each borrows its own slot for the remainder of execution.
-        let mut buffers = vec![None; cats + hashes];
+        // A Single-Key Output needs 64 bytes for OP_CAT and 32 for its
+        // digest. Keep those inline and give larger results stable storage
+        // until the last stack value or split slice borrowing them is gone.
+        let mut scratch = [0u8; 96];
+        let mut remaining = scratch.as_mut_slice();
+        let mut buffers = smallvec::SmallVec::<[Option<Box<[u8]>>; 2]>::new();
+        buffers.resize_with(cats + hashes, || None);
         let mut slots = buffers.iter_mut();
-        let mut store_bytes = |bytes: Box<[u8]>| -> &[u8] {
-            slots
-                .next()
-                .expect("one slot per byte-producing op")
-                .insert(bytes)
+        let mut allocate_bytes = |len| -> &mut [u8] {
+            remaining.split_off_mut(..len).unwrap_or_else(|| {
+                slots
+                    .next()
+                    .expect("one slot per byte-producing op")
+                    .insert(vec![0; len].into_boxed_slice())
+            })
         };
 
+        let mut stack = VmStack::new(cats > 1);
+        let mut top = StackTop::default();
         let mut iter = ops.iter().copied();
         while let Some(op) = iter.next() {
             match op {
@@ -694,6 +719,15 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         _ => return Err(ExecError::new(op, &stack, top)),
                     };
 
+                    if let Some(verified) = self.verified.get()
+                        && pk == verified.public_key
+                        && sighash == verified.message
+                        && sig == verified.signature
+                    {
+                        top = stack.push(parent3, true.into());
+                        continue;
+                    }
+
                     let signature = ed25519_dalek::Signature::from_slice(sig)
                         .map_err(|_| ExecError::new(op, &stack, top))?;
                     let pubkey_bytes: [u8; 32] =
@@ -702,6 +736,13 @@ impl<'a, I: Indexer> Vm<'a, I> {
                         .map_err(|_| ExecError::new(op, &stack, top))?;
 
                     let result = verifying_key.verify(sighash, &signature).is_ok();
+                    if result && let Ok(message) = sighash.try_into() {
+                        self.verified.get_or_init(|| VerifiedSignature {
+                            public_key: pubkey_bytes,
+                            message,
+                            signature: signature.to_bytes(),
+                        });
+                    }
                     top = stack.push(parent3, result.into());
                 }
                 Op::CheckMultisig(m, n) => {
@@ -796,7 +837,9 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
                     let hash: [u8; 32] =
                         value.with_bytes(|bytes| blake2::Blake2s256::digest(bytes).into());
-                    top = stack.push(parent, store_bytes(Box::new(hash)).into());
+                    let bytes = allocate_bytes(hash.len());
+                    bytes.copy_from_slice(&hash);
+                    top = stack.push(parent, StackValue::Bytes(bytes));
                 }
 
                 // Comparisons / arithmetic
@@ -832,17 +875,13 @@ impl<'a, I: Indexer> Vm<'a, I> {
                     if len > MAX_VALUE_SIZE {
                         return Err(ExecError::new(op, &stack, top));
                     }
-                    let mut bytes = Vec::with_capacity(len);
-                    a.with_bytes(|value| bytes.extend_from_slice(value));
-                    b.with_bytes(|value| bytes.extend_from_slice(value));
-                    let source = top;
-                    top = stack.push(
-                        parent2,
-                        StackValue::Stream {
-                            bytes: store_bytes(bytes.into_boxed_slice()),
-                            source,
-                        },
-                    );
+                    let bytes = allocate_bytes(len);
+                    let split = a.with_bytes(|value| {
+                        bytes[..value.len()].copy_from_slice(value);
+                        value.len()
+                    });
+                    b.with_bytes(|value| bytes[split..].copy_from_slice(value));
+                    top = stack.push(parent2, StackValue::Stream { bytes, source: top });
                 }
                 Op::Split(index) => {
                     let (value, parent) = Self::pop_stack(op, &stack, top)?;
@@ -1614,6 +1653,33 @@ mod tests {
     }
 
     #[test]
+    fn repeated_checksig_requires_all_three_operands_to_match() {
+        let ledger = MockLedger::default();
+        let tx = default_transaction();
+        let vm = create_vm(&ledger, 0, &tx);
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let pk = key.verifying_key().to_bytes();
+        let msg = [7; 32];
+        let sig = key.sign(&msg).to_bytes();
+        let check = |key: &[u8], message: &[u8], signature: &[u8]| {
+            let mut code = Vec::new();
+            for operand in [signature, message, key] {
+                code.extend([OP_PUSH_BYTES, operand.len() as u8]);
+                code.extend(operand);
+            }
+            code.push(OP_CHECKSIG);
+            vm.run(&code)
+        };
+        assert_eq!(check(&pk, &msg, &sig), Ok(OwnedStackValue::U8(1)));
+        assert_eq!(check(&pk, &msg, &sig), Ok(OwnedStackValue::U8(1)));
+        let other = SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes();
+        assert_eq!(check(&other, &msg, &sig), Ok(OwnedStackValue::U8(0)));
+        assert_eq!(check(&pk, &[8; 32], &sig), Ok(OwnedStackValue::U8(0)));
+        assert_eq!(check(&pk, &msg, &[0; 64]), Ok(OwnedStackValue::U8(0)));
+        assert!(check(&pk, &msg, &sig[..63]).is_err());
+    }
+
+    #[test]
     fn test_op_checksig_invalid() {
         let signing_key = SigningKey::from_bytes(&[1u8; 32]);
         let verifying_key = signing_key.verifying_key();
@@ -1894,6 +1960,20 @@ mod tests {
 
         let plain_bytes = [OP_TRUE, OP_FALSE, OP_CAT, OP_PUSH_BYTES, 2, 0, 1, OP_EQUAL];
         assert_eq!(vm.run(&plain_bytes), Ok(OwnedStackValue::U8(0)));
+    }
+
+    #[test]
+    fn stack_slices_survive_inline_and_heap_byte_storage() {
+        let indexer = MockLedger::default();
+        let tx = default_transaction();
+        let vm = create_vm(&indexer, 0, &tx);
+        let mut code = vec![OP_PUSH_BYTES, 64];
+        code.extend([9; 64]);
+        code.extend([
+            OP_DUP, OP_CAT, OP_SPLIT, 64, OP_HASH_B2, OP_DUP, OP_HASH_B2, OP_DUP, OP_HASH_B2,
+            OP_DUP, OP_HASH_B2, OP_DROP, OP_DROP, OP_DROP, OP_DROP,
+        ]);
+        assert_eq!(vm.run(&code), Ok(OwnedStackValue::Bytes(vec![9; 64])));
     }
 
     #[test]

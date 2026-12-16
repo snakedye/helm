@@ -583,6 +583,7 @@ fn amount_u64(total: u128) -> Result<u64, TransactionError> {
 
 pub(crate) fn ensure_unique_spends<'a>(
     output_ids: impl IntoIterator<Item = &'a OutputId>,
+    input_count: usize,
 ) -> Result<(), TransactionError> {
     let mut ids = output_ids.into_iter();
     let Some(first) = ids.next() else {
@@ -593,7 +594,7 @@ pub(crate) fn ensure_unique_spends<'a>(
     };
     // Borrow the IDs for the duration of this check. The common single
     // Input case needs no set at all.
-    let mut spent = HashSet::with_capacity(2 + ids.size_hint().0);
+    let mut spent = HashSet::with_capacity(input_count);
     spent.insert(first);
     for output_id in std::iter::once(second).chain(ids) {
         if !spent.insert(output_id) {

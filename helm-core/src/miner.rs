@@ -1,5 +1,7 @@
 /*! Mining template construction and body-bound proof-of-work search. */
 
+use std::collections::HashMap;
+
 use blake2::{Blake2s256, Digest};
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -37,16 +39,34 @@ pub struct PreparedMiningTemplate {
     parent_mask: Hash,
     mining_root: Hash,
     draft_transactions: Vec<Transaction>,
-    miner_owned_inputs: Vec<(usize, SecretKey)>,
+    extra_signers: Vec<ExtraSigner>,
     has_prebuilt_inputs: bool,
 }
 
 impl Drop for PreparedMiningTemplate {
     fn drop(&mut self) {
         self.miner_secret_key.fill(0);
-        for (_, key) in &mut self.miner_owned_inputs {
-            key.fill(0);
+    }
+}
+
+struct ExtraSigner {
+    key: SecretKey,
+    indices: smallvec::SmallVec<[usize; 1]>,
+}
+
+impl ExtraSigner {
+    // All supported miner-signed conditions use the same Sighash All.
+    fn sign(&self, tx: &mut Transaction, digest: Hash) {
+        let signature = SigningKey::from_bytes(&self.key).sign(&digest).to_bytes();
+        for &index in &self.indices {
+            tx.inputs[index].set_signature(signature);
         }
+    }
+}
+
+impl Drop for ExtraSigner {
+    fn drop(&mut self) {
+        self.key.fill(0);
     }
 }
 
@@ -204,6 +224,11 @@ pub fn prepare_mining_template(
                     .flat_map(|tx| tx.inputs.iter().map(|input| &input.output_id)),
             )
             .chain(std::iter::once(&parent_meta.lead_output)),
+        1 + ordinary_inputs.len()
+            + extra_transactions
+                .iter()
+                .map(|tx| tx.inputs.len())
+                .sum::<usize>(),
     )
     .map_err(|err| TemplateError::InvalidTransaction(err.to_string()))?;
 
@@ -220,21 +245,30 @@ pub fn prepare_mining_template(
         .ok_or_else(|| TemplateError::InvalidTransaction("miner key is invalid".into()))?;
     draft_tx.inputs.push(lead_input);
 
-    let mut miner_owned_inputs = Vec::new();
+    // Derive each supplied key at most once, stopping as soon as the
+    // requested key is found. Keep only the indices that require signing.
+    let mut keys = extra_signing_keys.0.iter();
+    let mut signers = HashMap::new();
     let mut has_prebuilt_inputs = false;
     for input in ordinary_inputs.drain(..) {
         let input_index = draft_tx.inputs.len();
         let utxo = view.get_output(&input.output_id()).ok_or_else(|| {
             TemplateError::InvalidTransaction("ordinary input output is missing".into())
         })?;
-        let matching_key = extra_signing_keys
-            .0
-            .iter()
-            .find(|key| key_pk(key) == input.public_key)
-            .copied();
-        if let Some(key) = matching_key {
+        if !signers.contains_key(&input.public_key) {
+            for key in keys.by_ref() {
+                let pk = key_pk(key);
+                signers
+                    .entry(pk)
+                    .or_insert_with(|| (key, smallvec::SmallVec::new()));
+                if pk == input.public_key {
+                    break;
+                }
+            }
+        }
+        if let Some((_, indices)) = signers.get_mut(&input.public_key) {
             if miner_signed_condition_supported(&utxo, &input)? {
-                miner_owned_inputs.push((input_index, key));
+                indices.push(input_index);
             } else {
                 has_prebuilt_inputs = true;
             }
@@ -255,12 +289,13 @@ pub fn prepare_mining_template(
     // Sign the Nonce-zero draft over Sighash All for template validation.
     let draft_digest = draft_tx.sighash_all();
     sign_input(&mut draft_tx.inputs[0], &signing_key, draft_digest);
-    for (index, key) in &miner_owned_inputs {
-        sign_input(
-            &mut draft_tx.inputs[*index],
-            &SigningKey::from_bytes(key),
-            draft_digest,
-        );
+    let extra_signers: Vec<_> = signers
+        .into_values()
+        .filter(|(_, indices)| !indices.is_empty())
+        .map(|(key, indices)| ExtraSigner { key: *key, indices })
+        .collect();
+    for signer in &extra_signers {
+        signer.sign(&mut draft_tx, draft_digest);
     }
 
     let (ordinary_inputs_total, ordinary_outputs) =
@@ -316,7 +351,7 @@ pub fn prepare_mining_template(
         parent_mask,
         mining_root,
         draft_transactions: draft_block.transactions,
-        miner_owned_inputs,
+        extra_signers,
         has_prebuilt_inputs,
     })
 }
@@ -371,12 +406,8 @@ pub fn finalize_template_block(
         &SigningKey::from_bytes(&prepared.miner_secret_key),
         final_digest,
     );
-    for (index, key) in &prepared.miner_owned_inputs {
-        sign_input(
-            &mut mining_tx.inputs[*index],
-            &SigningKey::from_bytes(key),
-            final_digest,
-        );
+    for signer in &prepared.extra_signers {
+        signer.sign(mining_tx, final_digest);
     }
 
     if let Err(err) = verify_transaction_for_mode(
@@ -807,6 +838,37 @@ mod tests {
         let block = finalize_template_block(prepared, nonce, &view.parent_hash()).unwrap();
         verify_candidate_block(&block, &profile, &view, false).unwrap();
         assert_eq!(block.transactions[0].inputs.len(), 2);
+    }
+
+    #[test]
+    fn mining_signatures_are_shared_only_by_inputs_with_the_same_key() {
+        let profile = large_reward_profile();
+        let keys = [[12; 32], [13; 32], [12; 32]];
+        let payouts = keys
+            .iter()
+            .map(|key| Output::new_v1(1, &key_pk(key), &[0; 32]))
+            .collect();
+        let (view, ids) = parent_view_with_payouts(&profile, payouts, [0; 32]);
+        let request = MiningTemplateRequest {
+            parent_hash: view.parent_hash(),
+            next_mask: [0; 32],
+            next_pool_amount: view.metadata().locked_supply,
+            ordinary_inputs: ids
+                .into_iter()
+                .zip(keys)
+                .map(|(id, key)| ordinary_input(id, &key_pk(&key)))
+                .collect(),
+            extra_signing_keys: vec![keys[1], keys[0]],
+            payout_outputs: vec![Output::new_v1(3, &[7; 32], &[0; 32])],
+            extra_transactions: vec![],
+        };
+        let prepared = prepare_mining_template(&view, &profile, &[7; 32], request).unwrap();
+        assert_eq!(prepared.extra_signers.len(), 2);
+        let block = finalize_template_block(prepared, [3; 32], &view.parent_hash()).unwrap();
+        let inputs = &block.transactions[0].inputs;
+        assert_eq!(inputs[1].signature, inputs[3].signature);
+        assert_ne!(inputs[1].signature, inputs[2].signature);
+        verify_candidate_block(&block, &profile, &view, false).unwrap();
     }
 
     #[test]

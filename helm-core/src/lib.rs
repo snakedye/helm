@@ -98,7 +98,7 @@ pub fn serialize_to_hex<S>(hash: &[u8], serializer: S) -> Result<S::Ok, S::Error
 where
     S: serde::Serializer,
 {
-    serializer.serialize_str(&hex::encode(hash))
+    hex::serde::no_prefix::serialize(hash, serializer)
 }
 
 /// Serialize a list of hashes to hexadecimal strings.
@@ -106,11 +106,13 @@ pub fn serialize_hashes_to_hex<S>(hashes: &[Hash], serializer: S) -> Result<S::O
 where
     S: serde::Serializer,
 {
-    hashes
-        .iter()
-        .map(hex::encode)
-        .collect::<Vec<_>>()
-        .serialize(serializer)
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(hashes.len()))?;
+    let mut buffer = hex::Buffer::<32>::new();
+    for hash in hashes {
+        seq.serialize_element(buffer.format(hash))?;
+    }
+    seq.end()
 }
 
 /// Deserialize a hexadecimal string into a fixed-size array.
@@ -118,8 +120,7 @@ pub fn deserialize_arr<'de, D, const N: usize>(deserializer: D) -> Result<[u8; N
 where
     D: serde::Deserializer<'de>,
 {
-    let s = String::deserialize(deserializer)?;
-    hex::decode_to_array(&s).map_err(serde::de::Error::custom)
+    hex::deserialize(deserializer)
 }
 
 /// Deserialize a list of hexadecimal strings into hashes.
@@ -127,10 +128,14 @@ pub fn deserialize_hashes_from_hex<'de, D>(deserializer: D) -> Result<Vec<Hash>,
 where
     D: serde::Deserializer<'de>,
 {
-    Vec::<String>::deserialize(deserializer)?
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct HexHash(#[serde(deserialize_with = "deserialize_arr")] Hash);
+
+    Ok(Vec::<HexHash>::deserialize(deserializer)?
         .into_iter()
-        .map(|s| hex::decode_to_array(&s).map_err(serde::de::Error::custom))
-        .collect()
+        .map(|hash| hash.0)
+        .collect())
 }
 
 /// Deserialize a hexadecimal string into a vector.
@@ -138,8 +143,7 @@ pub fn deserialize_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let s = String::deserialize(deserializer)?;
-    hex::decode(&s).map_err(serde::de::Error::custom)
+    hex::deserialize(deserializer)
 }
 
 impl<U, T> TryAsRef<U> for T
@@ -154,6 +158,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_lists_and_long_witnesses_keep_their_wire_format() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Fields {
+            #[serde(
+                serialize_with = "serialize_hashes_to_hex",
+                deserialize_with = "deserialize_hashes_from_hex"
+            )]
+            hashes: Vec<Hash>,
+            #[serde(
+                serialize_with = "serialize_to_hex",
+                deserialize_with = "deserialize_vec"
+            )]
+            witness: Vec<u8>,
+        }
+        let fields = Fields {
+            hashes: vec![[0xab; 32], [0; 32]],
+            witness: vec![0xcd; 1024],
+        };
+        let json = serde_json::to_string(&fields).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"hashes":["{}","{}"],"witness":"{}"}}"#,
+                "ab".repeat(32),
+                "00".repeat(32),
+                "cd".repeat(1024)
+            )
+        );
+        assert_eq!(serde_json::from_str::<Fields>(&json).unwrap(), fields);
+        assert!(serde_json::from_str::<Fields>(r#"{"hashes":["ff"],"witness":""}"#).is_err());
+    }
 
     /// Helper to create a mask with exactly `ones` bits set.
     /// Bits are filled starting from byte index 0, LSB-first within each byte.

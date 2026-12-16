@@ -118,6 +118,7 @@ pub fn verify_candidate_block<L: Indexer>(
             .transactions
             .iter()
             .flat_map(|tx| tx.inputs.iter().map(|input| &input.output_id)),
+        block.transactions.iter().map(|tx| tx.inputs.len()).sum(),
     )?;
 
     let tx0 = &block.transactions[0];
@@ -324,7 +325,10 @@ pub(crate) fn validate_transaction<L: Indexer>(
     if tx.inputs.is_empty() && tx.outputs.is_empty() {
         return Err(TransactionError::MissingInputs);
     }
-    ensure_unique_spends(tx.inputs.iter().map(|input| &input.output_id))?;
+    ensure_unique_spends(
+        tx.inputs.iter().map(|input| &input.output_id),
+        tx.inputs.len(),
+    )?;
 
     match mode {
         TxValidationMode::Ordinary => validate_ordinary(tx, view, profile),

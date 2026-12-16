@@ -1378,6 +1378,7 @@ dependencies = [
  "ethnum",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]

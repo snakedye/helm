@@ -8,6 +8,7 @@ use std::{cmp::Ordering, fmt, str::FromStr};
 
 use ethnum::U256;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use smallvec::SmallVec;
 
 /// Errors from Cumulative Work arithmetic or encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,13 +38,17 @@ impl fmt::Display for WorkError {
 
 impl std::error::Error for WorkError {}
 
+// A single limb covers the pilot chain. Larger values spill to the heap
+// without changing the arbitrary-precision representation.
+type Limbs = SmallVec<[u64; 1]>;
+
 /// Arbitrary-precision Cumulative Work.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CumulativeWork(Vec<u64>);
+pub struct CumulativeWork(Limbs);
 
 impl CumulativeWork {
     /// Zero work: the Genesis Block contribution and initial cumulative value.
-    pub const ZERO: Self = Self(Vec::new());
+    pub const ZERO: Self = Self(Limbs::new_const());
 
     fn normalize(&mut self) {
         while self.0.last() == Some(&0) {
@@ -151,7 +156,7 @@ impl CumulativeWork {
             .position(|&byte| byte != 0)
             .unwrap_or(bytes.len());
         let trimmed = &bytes[start..];
-        let mut limbs = Vec::with_capacity(trimmed.len().div_ceil(8));
+        let mut limbs = Limbs::with_capacity(trimmed.len().div_ceil(8));
         for chunk in trimmed.rchunks(8) {
             let mut encoded = [0u8; 8];
             let offset = 8 - chunk.len();
@@ -170,16 +175,17 @@ impl CumulativeWork {
 
     /// Convert to a 256-bit integer, failing if any higher bit is set.
     pub fn to_u256(&self) -> Result<U256, WorkError> {
-        let bytes = self.to_be_bytes();
-        if bytes.len() > 32 {
+        if self.0.len() > 4 {
             return Err(WorkError::Overflow);
         }
-        let mut padded = [0u8; 32];
-        padded[32 - bytes.len()..].copy_from_slice(&bytes);
-        Ok(U256::from_be_bytes(padded))
+        let mut bytes = [0; 32];
+        for (limb, chunk) in self.0.iter().zip(bytes.chunks_exact_mut(8)) {
+            chunk.copy_from_slice(&limb.to_le_bytes());
+        }
+        Ok(U256::from_le_bytes(bytes))
     }
 
-    fn div_rem_small(limbs: &mut Vec<u64>, divisor: u64) -> u64 {
+    fn div_rem_small(limbs: &mut Limbs, divisor: u64) -> u64 {
         let mut remainder = 0_u128;
         for limb in limbs.iter_mut().rev() {
             let current = (remainder << 64) | (*limb as u128);
@@ -190,20 +196,6 @@ impl CumulativeWork {
             limbs.pop();
         }
         remainder as u64
-    }
-
-    fn decimal_string(&self) -> String {
-        if self.0.is_empty() {
-            return "0".to_string();
-        }
-        let mut limbs = self.0.clone();
-        let mut digits = Vec::new();
-        while !limbs.is_empty() {
-            let digit = Self::div_rem_small(&mut limbs, 10) as u8;
-            digits.push(b'0' + digit);
-        }
-        digits.reverse();
-        String::from_utf8(digits).expect("decimal digits are UTF-8")
     }
 
     fn parse_decimal(input: &str) -> Result<Self, WorkError> {
@@ -223,7 +215,7 @@ impl CumulativeWork {
         if input == "0" {
             return Ok(Self::ZERO);
         }
-        let mut limbs: Vec<u64> = Vec::new();
+        let mut limbs = Limbs::new();
         for byte in input.bytes() {
             let digit = (byte - b'0') as u128;
             let mut carry = digit;
@@ -247,14 +239,31 @@ impl From<u64> for CumulativeWork {
         if value == 0 {
             Self::ZERO
         } else {
-            Self(vec![value])
+            Self(Limbs::from_buf([value]))
         }
     }
 }
 
 impl fmt::Display for CumulativeWork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.decimal_string())
+        match &self.0[..] {
+            [] => return f.write_str("0"),
+            [value] => return write!(f, "{value}"),
+            _ => {}
+        }
+
+        // Extract 19 digits per division. Five groups cover all consensus
+        // values, with room to grow for larger arbitrary-precision totals.
+        let mut limbs = self.0.clone();
+        let mut groups = SmallVec::<[u64; 5]>::new();
+        while !limbs.is_empty() {
+            groups.push(Self::div_rem_small(&mut limbs, 10_u64.pow(19)));
+        }
+        write!(f, "{}", groups.pop().unwrap())?;
+        for group in groups.iter().rev() {
+            write!(f, "{group:019}")?;
+        }
+        Ok(())
     }
 }
 
@@ -271,7 +280,7 @@ impl Serialize for CumulativeWork {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.decimal_string())
+        serializer.collect_str(self)
     }
 }
 
@@ -454,7 +463,12 @@ mod tests {
         assert!(serde_json::from_str::<CumulativeWork>(&format!("\"{oversized}\"")).is_err());
 
         let max = "9".repeat(128);
-        assert!(max.parse::<CumulativeWork>().is_ok());
+        assert_eq!(max.parse::<CumulativeWork>().unwrap().to_string(), max);
+        let padded = format!("1{}1", "0".repeat(113));
+        assert_eq!(
+            padded.parse::<CumulativeWork>().unwrap().to_string(),
+            padded
+        );
     }
 
     #[test]

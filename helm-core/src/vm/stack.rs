@@ -1,3 +1,4 @@
+use smallvec::SmallVec;
 use std::{collections::HashMap, hash::Hash};
 
 /// One-based node index. Zero represents the empty stack.
@@ -6,14 +7,14 @@ pub(super) struct StackTop(usize);
 
 /// Stores stack snapshots for the duration of a VM run.
 pub(super) struct Stack<T> {
-    nodes: Vec<(T, StackTop)>,
+    nodes: SmallVec<[(T, StackTop); 4]>,
     indices: Option<HashMap<(T, StackTop), StackTop>>,
 }
 
 impl<T: Copy + Eq + Hash> Stack<T> {
     pub(super) fn new(compare_sources: bool) -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: SmallVec::new(),
             indices: compare_sources.then(HashMap::new),
         }
     }
