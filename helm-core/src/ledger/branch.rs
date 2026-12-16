@@ -127,7 +127,7 @@ impl ReplayView {
             ));
         }
         if first.prev_block_hash != [0; 32]
-            || first.header().hash() != profile.genesis_hash
+            || first.header().hash() != profile.genesis_hash()
             || first != &profile.genesis_block()
         {
             return Err(BranchViewError::GenesisMismatch);
@@ -368,14 +368,14 @@ mod tests {
     fn genesis_metadata(profile: &NetworkProfile, genesis: &Block) -> BlockMetadata {
         BlockMetadata {
             version: Version::ONE,
-            hash: profile.genesis_hash,
+            hash: profile.genesis_hash(),
             prev_block_hash: [0; 32],
             height: 0,
             cumulative_work: CumulativeWork::ZERO,
             work_credit: CumulativeWork::ZERO,
             solved_difficulty: 0,
             announced_difficulty: 4,
-            locked_supply: profile.initial_supply,
+            locked_supply: profile.parameters().initial_supply,
             outside_pool: 0,
             historical_available_supply: 0,
             net_issuance: 0,
@@ -395,8 +395,8 @@ mod tests {
         let genesis_meta = genesis_metadata(&profile, &genesis);
         let lead_id = genesis_meta.lead_output;
         let block1 = mine_candidate(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             lead_id,
             &[7; 32],
             999_000,
@@ -412,7 +412,7 @@ mod tests {
                 // validation path.
                 let mut ledger = MockLedger::default();
                 ledger.insert_block(genesis.clone(), genesis_meta.clone());
-                ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap()
+                ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash()).unwrap()
             },
             false,
         )
@@ -487,10 +487,12 @@ mod tests {
 
             // A stored descendant with an unsupported version is rejected
             // during replay rather than treated as valid history.
-            let descendant = Block::new(version, profile.genesis_hash);
+            let descendant = Block::new(version, profile.genesis_hash());
             let descendant_hash = descendant.header().hash();
             let mut ledger = MockLedger::default();
-            ledger.blocks.insert(profile.genesis_hash, genesis.clone());
+            ledger
+                .blocks
+                .insert(profile.genesis_hash(), genesis.clone());
             ledger.blocks.insert(descendant_hash, descendant);
             assert_eq!(
                 ReplayView::from_ledger(&ledger, &profile, &descendant_hash).unwrap_err(),
@@ -509,8 +511,8 @@ mod tests {
         let common_pk = crate::keypair(&common_owner).verifying_key().to_bytes();
         let common_payout = Output::new_v1(1_000, &common_pk, &[0; 32]);
         let block1 = mine_candidate(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             genesis_lead,
             &[7; 32],
             999_000,
@@ -521,7 +523,7 @@ mod tests {
         let mut ledger = MockLedger::default();
         ledger.insert_block(genesis, genesis_meta);
         let genesis_view =
-            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap();
+            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash()).unwrap();
         let block1_meta = verify_candidate_block(&block1, &profile, &genesis_view, false)
             .unwrap()
             .metadata;
@@ -623,8 +625,8 @@ mod tests {
         let script_hash: Hash = script.try_into().unwrap();
         let script_output = Output::new_v2_with_commitment(1_000, &script_hash, &[0; 32]);
         let block1 = mine_candidate(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             lead_id,
             &[7; 32],
             999_000,
@@ -635,7 +637,7 @@ mod tests {
         let mut ledger = MockLedger::default();
         ledger.insert_block(genesis, genesis_meta);
         let genesis_view =
-            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap();
+            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash()).unwrap();
         let block1_meta = verify_candidate_block(&block1, &profile, &genesis_view, false)
             .unwrap()
             .metadata;
@@ -728,8 +730,8 @@ mod tests {
         let fund_output = Output::new_v1(500, &fund_pk, &[0x11; 32]);
 
         let block1 = mine_candidate(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             genesis_lead,
             &[7; 32],
             999_000,
@@ -740,7 +742,7 @@ mod tests {
         let mut ledger = MockLedger::default();
         ledger.insert_block(genesis, genesis_meta);
         let genesis_view =
-            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap();
+            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash()).unwrap();
         let block1_meta = verify_candidate_block(&block1, &profile, &genesis_view, false)
             .unwrap()
             .metadata;

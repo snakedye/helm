@@ -74,14 +74,15 @@ pub fn verify_candidate_block<L: Indexer>(
         // The pinned Genesis contains exactly one Transaction.
         let tx_hash = block.transactions[0].hash();
         let hash = block.header_with_root(tx_hash).hash();
-        if require_pinned_genesis && hash != profile.genesis_hash {
+        if require_pinned_genesis && hash != profile.genesis_hash() {
             return Err(BlockError::GenesisMismatch);
         }
         if parent_view.get_last_block_metadata().is_some() {
             return Err(BlockError::SecondGenesis);
         }
-        let announced_difficulty = u16::try_from(mask_difficulty(&profile.initial_mask))
-            .map_err(|_| BlockError::WorkOverflow)?;
+        let announced_difficulty =
+            u16::try_from(mask_difficulty(&profile.parameters().initial_mask))
+                .map_err(|_| BlockError::WorkOverflow)?;
         return Ok(ValidatedBlock {
             hash,
             metadata: BlockMetadata {
@@ -93,7 +94,7 @@ pub fn verify_candidate_block<L: Indexer>(
                 work_credit: CumulativeWork::ZERO,
                 solved_difficulty: 0,
                 announced_difficulty,
-                locked_supply: profile.initial_supply,
+                locked_supply: profile.parameters().initial_supply,
                 outside_pool: 0,
                 historical_available_supply: 0,
                 net_issuance: 0,
@@ -214,10 +215,10 @@ pub fn verify_candidate_block<L: Indexer>(
         fees,
     )?;
 
-    if announced_difficulty > profile.max_difficulty {
+    if announced_difficulty > profile.parameters().max_difficulty {
         return Err(BlockError::MaskTooDifficult);
     }
-    let max_announced = solved_difficulty as u32 + profile.max_increase as u32;
+    let max_announced = solved_difficulty as u32 + profile.parameters().max_increase as u32;
     if announced_difficulty as u32 > max_announced {
         return Err(BlockError::MaskIncreaseTooLarge);
     }
@@ -258,6 +259,7 @@ pub fn verify_candidate_block<L: Indexer>(
         .checked_add(net_issuance as u128)
         .ok_or(BlockError::ConservationError)?;
     let outside_pool = profile
+        .parameters()
         .initial_supply
         .checked_sub(lead_output.amount())
         .ok_or(BlockError::ConservationError)?;
@@ -597,7 +599,7 @@ mod tests {
             work_credit: CumulativeWork::ZERO,
             solved_difficulty: 0,
             announced_difficulty: 4,
-            locked_supply: profile.initial_supply,
+            locked_supply: profile.parameters().initial_supply,
             outside_pool: 0,
             historical_available_supply: 0,
             net_issuance: 0,
@@ -791,7 +793,7 @@ mod tests {
         let genesis = fixture.profile.genesis_block();
         let validated =
             verify_candidate_block(&genesis, &fixture.profile, &MockView::default(), true).unwrap();
-        assert_eq!(validated.hash, fixture.profile.genesis_hash);
+        assert_eq!(validated.hash, fixture.profile.genesis_hash());
         assert_eq!(validated.metadata.height, 0);
         assert_eq!(validated.metadata.outside_pool, 0);
         assert_eq!(validated.fees, 0);
@@ -815,7 +817,7 @@ mod tests {
         for sk in [[7u8; 32], [8u8; 32]] {
             let block = mine_candidate(
                 fixture.genesis_hash,
-                fixture.profile.initial_mask,
+                fixture.profile.parameters().initial_mask,
                 fixture.lead_id,
                 &sk,
                 999_000,
@@ -975,7 +977,7 @@ mod tests {
         let fee_tx = fee_tx(&mut fixture.view, &fee_payer, 20, 7);
         let block = mine_candidate(
             fixture.genesis_hash,
-            fixture.profile.initial_mask,
+            fixture.profile.parameters().initial_mask,
             fixture.lead_id,
             &[7; 32],
             999_000,
@@ -1077,7 +1079,7 @@ mod tests {
     fn conservation_vectors_and_metrics() {
         for (payout, valid) in [(35u64, true), (34, false), (36, false)] {
             let mut fixture = genesis_fixture();
-            let mask = fixture.profile.initial_mask;
+            let mask = fixture.profile.parameters().initial_mask;
             set_parent_lutxo(&mut fixture, 100, mask);
             let ordinary_id = OutputId::new([8; 32], 0);
             add_v1_utxo(&mut fixture.view, ordinary_id, 30, &[11; 32]);
@@ -1113,7 +1115,7 @@ mod tests {
     #[test]
     fn fee_replenishment_and_partial_multiple_payouts_are_accepted() {
         let mut fixture = genesis_fixture();
-        let mask = fixture.profile.initial_mask;
+        let mask = fixture.profile.parameters().initial_mask;
         set_parent_lutxo(&mut fixture, 100, mask);
         let ordinary_id = OutputId::new([8; 32], 0);
         add_v1_utxo(&mut fixture.view, ordinary_id, 30, &[11; 32]);
@@ -1141,7 +1143,7 @@ mod tests {
         assert_eq!(validated.metadata.outside_pool, 1_000_000 - 125);
 
         let mut fixture = genesis_fixture();
-        let mask = fixture.profile.initial_mask;
+        let mask = fixture.profile.parameters().initial_mask;
         set_parent_lutxo(&mut fixture, 100, mask);
         let block = mine_candidate(
             fixture.genesis_hash,
@@ -1165,7 +1167,7 @@ mod tests {
 
         // Ordinary contribution replenishes the pool with no issuance.
         let mut fixture = genesis_fixture();
-        let mask = fixture.profile.initial_mask;
+        let mask = fixture.profile.parameters().initial_mask;
         set_parent_lutxo(&mut fixture, 100, mask);
         let ordinary_id = OutputId::new([8; 32], 0);
         add_v1_utxo(&mut fixture.view, ordinary_id, 10, &[11; 32]);
@@ -1302,7 +1304,7 @@ mod tests {
     #[test]
     fn conservation_rejects_missing_unauthorized_and_overflowing_inputs() {
         let mut fixture = genesis_fixture();
-        let mask = fixture.profile.initial_mask;
+        let mask = fixture.profile.parameters().initial_mask;
         set_parent_lutxo(&mut fixture, 100, mask);
         let missing_id = OutputId::new([77; 32], 0);
         let tx = mining_tx_with_ordinary(
@@ -1320,7 +1322,7 @@ mod tests {
         ));
 
         let mut fixture = genesis_fixture();
-        let mask = fixture.profile.initial_mask;
+        let mask = fixture.profile.parameters().initial_mask;
         set_parent_lutxo(&mut fixture, 100, mask);
         let ordinary_id = OutputId::new([8; 32], 0);
         add_v1_utxo(&mut fixture.view, ordinary_id, 30, &[11; 32]);
@@ -1348,7 +1350,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .historical_available_supply = u128::MAX;
-        let mask = fixture.profile.initial_mask;
+        let mask = fixture.profile.parameters().initial_mask;
         set_parent_lutxo(&mut fixture, 100, mask);
         let block = mine_candidate(
             fixture.genesis_hash,
@@ -1370,7 +1372,7 @@ mod tests {
     #[test]
     fn successor_mask_bounds_equal_difficulty_and_downward_moves() {
         let fixture = genesis_fixture();
-        let initial_mask = fixture.profile.initial_mask;
+        let initial_mask = fixture.profile.parameters().initial_mask;
 
         let exact_increase_mask = {
             let mut mask = [0u8; 32];
@@ -1449,14 +1451,13 @@ mod tests {
         assert_eq!(validated.metadata.announced_difficulty, 0);
 
         // Alternate profile with max_difficulty = 4 isolates the upper bound.
-        let alt_profile = NetworkProfile {
+        let alt_profile = NetworkProfile::new(crate::NetworkProfileParams {
             max_difficulty: 4,
-            ..NetworkProfile::pilot()
-        }
-        .derive_identity()
+            ..*NetworkProfile::pilot().parameters()
+        })
         .unwrap();
         let alt = genesis_fixture_for(alt_profile);
-        let alt_initial = alt.profile.initial_mask;
+        let alt_initial = alt.profile.parameters().initial_mask;
 
         let block = mine_candidate(
             alt.genesis_hash,
@@ -1506,7 +1507,7 @@ mod tests {
     #[test]
     fn fixed_nonzero_mask_mutations_fail_with_old_nonce_after_resigning() {
         let fixture = genesis_fixture();
-        let parent_mask = fixture.profile.initial_mask;
+        let parent_mask = fixture.profile.parameters().initial_mask;
         let payout = Output::new_v1(1_000, &[9; 32], &[0; 32]);
         let block = mine_candidate(
             fixture.genesis_hash,

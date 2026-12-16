@@ -45,8 +45,6 @@ pub enum ProfileError {
     UnsupportedDescendantBlockVersion(u8),
     /// The stored Genesis hash does not match the canonical Genesis parameters.
     GenesisHashMismatch { expected: Hash, actual: Hash },
-    /// The stored `network_id` does not match the canonical profile identity.
-    NetworkIdMismatch { expected: Hash, actual: Hash },
 }
 
 impl fmt::Display for ProfileError {
@@ -89,21 +87,15 @@ impl fmt::Display for ProfileError {
                 hex::encode(expected),
                 hex::encode(actual)
             ),
-            Self::NetworkIdMismatch { expected, actual } => write!(
-                f,
-                "network_id mismatch: expected {}, got {}",
-                hex::encode(expected),
-                hex::encode(actual)
-            ),
         }
     }
 }
 
 impl std::error::Error for ProfileError {}
 
-/// Consensus parameters for an experimental HELM network.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NetworkProfile {
+/// Consensus inputs for constructing an experimental [`NetworkProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkProfileParams {
     /// Amount placed in the Genesis LUTXO.
     pub initial_supply: u64,
     /// Initial Mask placed in the Genesis LUTXO.
@@ -120,10 +112,13 @@ pub struct NetworkProfile {
     pub reward_den: u16,
     /// Required Block Version for non-Genesis Blocks.
     pub descendant_block_version: Version,
-    /// Derived hash of the pinned Genesis Block Header.
-    pub genesis_hash: Hash,
-    /// Derived identity of the complete profile.
-    pub network_id: Hash,
+}
+
+/// A validated experimental HELM network profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkProfile {
+    parameters: NetworkProfileParams,
+    genesis_hash: Hash,
 }
 
 #[derive(Deserialize)]
@@ -169,9 +164,19 @@ struct ProfileOutput {
 }
 
 impl NetworkProfile {
+    /// Validate consensus parameters and pin their Genesis Block Header hash.
+    pub fn new(parameters: NetworkProfileParams) -> Result<Self, ProfileError> {
+        parameters.validate()?;
+        let genesis_hash = parameters.genesis_block().header().hash();
+        Ok(Self {
+            parameters,
+            genesis_hash,
+        })
+    }
+
     /// Returns the published pilot profile.
     pub fn pilot() -> Self {
-        Self {
+        Self::new(NetworkProfileParams {
             initial_supply: 1_000_000,
             initial_mask: pilot_initial_mask(),
             max_difficulty: 16,
@@ -180,10 +185,7 @@ impl NetworkProfile {
             reward_num: 61,
             reward_den: 64,
             descendant_block_version: Version::ONE,
-            genesis_hash: [0; 32],
-            network_id: [0; 32],
-        }
-        .derive_identity()
+        })
         .expect("valid built-in pilot profile")
     }
 
@@ -194,7 +196,7 @@ impl NetworkProfile {
         let mask_hex = input.initial_mask.trim_start_matches("0x");
         let initial_mask = hex::decode_to_array(mask_hex)
             .map_err(|err| ProfileError::InvalidInitialMask(err.to_string()))?;
-        Self {
+        Self::new(NetworkProfileParams {
             initial_supply: input.initial_supply,
             initial_mask,
             max_difficulty: input.max_difficulty,
@@ -203,31 +205,39 @@ impl NetworkProfile {
             reward_num: input.reward_num,
             reward_den: input.reward_den,
             descendant_block_version: Version(input.descendant_block_version),
-            genesis_hash: [0; 32],
-            network_id: [0; 32],
-        }
-        .derive_identity()
+        })
+    }
+
+    /// Read the validated consensus parameters.
+    pub fn parameters(&self) -> &NetworkProfileParams {
+        &self.parameters
+    }
+
+    /// Return the pinned Genesis Block Header hash.
+    pub fn genesis_hash(&self) -> Hash {
+        self.genesis_hash
     }
 
     /// Serialize the consensus-input view accepted by [`Self::from_json`].
     pub fn to_json_pretty(&self) -> Result<String, ProfileError> {
+        let parameters = self.parameters();
         serde_json::to_string_pretty(&ProfileOutput {
-            initial_supply: self.initial_supply,
-            initial_mask: hex::encode(self.initial_mask),
-            max_difficulty: self.max_difficulty,
-            max_increase: self.max_increase,
-            reward_cap: self.reward_cap,
-            reward_num: self.reward_num,
-            reward_den: self.reward_den,
-            descendant_block_version: self.descendant_block_version.inner(),
+            initial_supply: parameters.initial_supply,
+            initial_mask: hex::encode(parameters.initial_mask),
+            max_difficulty: parameters.max_difficulty,
+            max_increase: parameters.max_increase,
+            reward_cap: parameters.reward_cap,
+            reward_num: parameters.reward_num,
+            reward_den: parameters.reward_den,
+            descendant_block_version: parameters.descendant_block_version.inner(),
             supply_semantics: SUPPLY_MARKER,
         })
         .map_err(|err| ProfileError::InvalidJson(err.to_string()))
     }
 
-    /// Validate parameter bounds and derived identity fields.
+    /// Validate parameter bounds and the pinned Genesis hash.
     pub fn verify_profile(&self) -> Result<(), ProfileError> {
-        self.validate_parameters()?;
+        self.parameters.validate()?;
         let expected_genesis = self.derived_genesis_hash();
         if self.genesis_hash != expected_genesis {
             return Err(ProfileError::GenesisHashMismatch {
@@ -235,17 +245,59 @@ impl NetworkProfile {
                 actual: self.genesis_hash,
             });
         }
-        let expected_network = self.derived_network_id(&expected_genesis);
-        if self.network_id != expected_network {
-            return Err(ProfileError::NetworkIdMismatch {
-                expected: expected_network,
-                actual: self.network_id,
-            });
-        }
         Ok(())
     }
 
-    fn validate_parameters(&self) -> Result<(), ProfileError> {
+    /// Reward Curve `R(d)` with deterministic floor rounding.
+    ///
+    /// `R(0) = 0`; each additional Difficulty bit multiplies the remaining gap
+    /// to `reward_cap` by `reward_num / reward_den`, rounded down.
+    pub fn reward(&self, difficulty: u16) -> u64 {
+        let parameters = self.parameters();
+        let mut gap = parameters.reward_cap as u128;
+        for _ in 0..difficulty {
+            gap = (gap * parameters.reward_num as u128) / parameters.reward_den as u128;
+        }
+        parameters.reward_cap - gap as u64
+    }
+
+    /// Construct the pinned Genesis Block from the consensus parameters.
+    pub fn genesis_block(&self) -> Block {
+        self.parameters.genesis_block()
+    }
+
+    /// Recompute the pinned Genesis Block Header hash from the parameters.
+    pub fn derived_genesis_hash(&self) -> Hash {
+        self.genesis_block().header().hash()
+    }
+
+    /// Canonical profile bytes, including the pinned Genesis hash.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let parameters = self.parameters();
+        let mut bytes =
+            Vec::with_capacity(PROFILE_DOMAIN.len() + 8 + 32 + 2 + 2 + 8 + 2 + 2 + 1 + 1 + 32);
+        bytes.extend_from_slice(PROFILE_DOMAIN);
+        bytes.extend_from_slice(&parameters.initial_supply.to_be_bytes());
+        bytes.extend_from_slice(&parameters.initial_mask);
+        bytes.extend_from_slice(&parameters.max_difficulty.to_be_bytes());
+        bytes.extend_from_slice(&parameters.max_increase.to_be_bytes());
+        bytes.extend_from_slice(&parameters.reward_cap.to_be_bytes());
+        bytes.extend_from_slice(&parameters.reward_num.to_be_bytes());
+        bytes.extend_from_slice(&parameters.reward_den.to_be_bytes());
+        bytes.push(parameters.descendant_block_version.inner());
+        bytes.push(SUPPLY_MARKER_BYTE);
+        bytes.extend_from_slice(&self.genesis_hash);
+        bytes
+    }
+
+    /// Compute the Network Identity from the consensus parameters.
+    pub fn network_id(&self) -> Hash {
+        Blake2s256::digest(self.canonical_bytes()).into()
+    }
+}
+
+impl NetworkProfileParams {
+    fn validate(&self) -> Result<(), ProfileError> {
         if self.initial_supply == 0 {
             return Err(ProfileError::ZeroInitialSupply);
         }
@@ -282,20 +334,7 @@ impl NetworkProfile {
         Ok(())
     }
 
-    /// Reward Curve `R(d)` with deterministic floor rounding.
-    ///
-    /// `R(0) = 0`; each additional Difficulty bit multiplies the remaining gap
-    /// to `reward_cap` by `reward_num / reward_den`, rounded down.
-    pub fn reward(&self, difficulty: u16) -> u64 {
-        let mut gap = self.reward_cap as u128;
-        for _ in 0..difficulty {
-            gap = (gap * self.reward_num as u128) / self.reward_den as u128;
-        }
-        self.reward_cap - gap as u64
-    }
-
-    /// Construct the pinned Genesis Block from the consensus parameters.
-    pub fn genesis_block(&self) -> Block {
+    fn genesis_block(&self) -> Block {
         let mut block = Block::new(Version::ONE, [0; 32]);
         let tx = Transaction::new(
             vec![],
@@ -308,46 +347,6 @@ impl NetworkProfile {
         block.transactions.push(tx);
         block
     }
-
-    /// Hash of the pinned Genesis Block Header.
-    pub fn derived_genesis_hash(&self) -> Hash {
-        self.genesis_block().header().hash()
-    }
-
-    fn canonical_bytes_with_genesis(&self, genesis_hash: &Hash) -> Vec<u8> {
-        let mut bytes =
-            Vec::with_capacity(PROFILE_DOMAIN.len() + 8 + 32 + 2 + 2 + 8 + 2 + 2 + 1 + 1 + 32);
-        bytes.extend_from_slice(PROFILE_DOMAIN);
-        bytes.extend_from_slice(&self.initial_supply.to_be_bytes());
-        bytes.extend_from_slice(&self.initial_mask);
-        bytes.extend_from_slice(&self.max_difficulty.to_be_bytes());
-        bytes.extend_from_slice(&self.max_increase.to_be_bytes());
-        bytes.extend_from_slice(&self.reward_cap.to_be_bytes());
-        bytes.extend_from_slice(&self.reward_num.to_be_bytes());
-        bytes.extend_from_slice(&self.reward_den.to_be_bytes());
-        bytes.push(self.descendant_block_version.inner());
-        bytes.push(SUPPLY_MARKER_BYTE);
-        bytes.extend_from_slice(genesis_hash);
-        bytes
-    }
-
-    /// Canonical profile bytes used to derive `network_id`.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        self.canonical_bytes_with_genesis(&self.genesis_hash)
-    }
-
-    fn derived_network_id(&self, genesis_hash: &Hash) -> Hash {
-        Blake2s256::digest(self.canonical_bytes_with_genesis(genesis_hash)).into()
-    }
-
-    /// Validate the parameters of a code-defined profile and derive its identity.
-    pub fn derive_identity(mut self) -> Result<Self, ProfileError> {
-        self.validate_parameters()?;
-        let genesis_hash = self.derived_genesis_hash();
-        self.genesis_hash = genesis_hash;
-        self.network_id = self.derived_network_id(&genesis_hash);
-        Ok(self)
-    }
 }
 
 fn pilot_initial_mask() -> Hash {
@@ -356,7 +355,7 @@ fn pilot_initial_mask() -> Hash {
     mask
 }
 
-/// Cached pilot profile for convenience callers that do not need mutability.
+/// Shared pilot profile.
 pub fn pilot_profile() -> &'static NetworkProfile {
     static PILOT: OnceLock<NetworkProfile> = OnceLock::new();
     PILOT.get_or_init(NetworkProfile::pilot)
@@ -380,8 +379,8 @@ mod tests {
         let json = profile.to_json_pretty().unwrap();
         let parsed = NetworkProfile::from_json(&json).unwrap();
         assert_eq!(parsed, profile);
-        assert_eq!(parsed.genesis_hash, profile.genesis_hash);
-        assert_eq!(parsed.network_id, profile.network_id);
+        assert_eq!(parsed.genesis_hash(), profile.genesis_hash());
+        assert_eq!(parsed.network_id(), profile.network_id());
 
         let genesis = profile.genesis_block();
         assert_eq!(genesis.version, Version::ONE);
@@ -393,7 +392,7 @@ mod tests {
         let lead = &tx.outputs[0];
         assert_eq!(lead.version, Version::ZERO);
         assert_eq!(lead.amount, 1_000_000);
-        assert_eq!(lead.data, profile.initial_mask);
+        assert_eq!(lead.data, profile.parameters().initial_mask);
         assert_eq!(lead.commitment, [0; 32]);
         assert_eq!(
             hex::encode(tx.hash()),
@@ -403,9 +402,9 @@ mod tests {
             hex::encode(genesis.header().hash()),
             "a8d58ddd62444c14a036b3a1d33d97b4f7e82f6abb808835905ccbf51aa36afc"
         );
-        assert_eq!(profile.genesis_hash, genesis.header().hash());
+        assert_eq!(profile.genesis_hash(), genesis.header().hash());
         assert_eq!(
-            hex::encode(profile.network_id),
+            hex::encode(profile.network_id()),
             "c3658bd0684dac6d3d837d8bca0ad2f4143d0b7348a1bce30b0cec59644d2a47"
         );
         assert_eq!(pilot_profile(), &profile);
@@ -549,19 +548,14 @@ mod tests {
     }
 
     #[test]
-    fn verify_profile_rejects_mismatched_derived_fields() {
-        let mut profile = NetworkProfile::pilot();
-        profile.genesis_hash = [1; 32];
+    fn verify_profile_rejects_mismatched_genesis_hash() {
+        let profile = NetworkProfile {
+            genesis_hash: [1; 32],
+            ..NetworkProfile::pilot()
+        };
         assert!(matches!(
             profile.verify_profile(),
             Err(ProfileError::GenesisHashMismatch { .. })
-        ));
-
-        let mut profile = NetworkProfile::pilot();
-        profile.network_id = [2; 32];
-        assert!(matches!(
-            profile.verify_profile(),
-            Err(ProfileError::NetworkIdMismatch { .. })
         ));
     }
 
@@ -572,16 +566,17 @@ mod tests {
             value["reward_cap"] = serde_json::json!(50_000);
         }))
         .unwrap();
-        assert_ne!(alternate.network_id, pilot.network_id);
+        assert_ne!(alternate.network_id(), pilot.network_id());
         assert_ne!(alternate.reward(16), pilot.reward(16));
 
         // Same Genesis, different non-Genesis parameter still changes identity.
-        let same_genesis = NetworkProfile::from_json(&alternate_json(|value| {
-            value["max_increase"] = serde_json::json!(1);
-        }))
+        let same_genesis = NetworkProfile::new(NetworkProfileParams {
+            max_increase: 1,
+            ..*pilot.parameters()
+        })
         .unwrap();
-        assert_eq!(same_genesis.genesis_hash, pilot.genesis_hash);
-        assert_ne!(same_genesis.network_id, pilot.network_id);
+        assert_eq!(same_genesis.genesis_hash(), pilot.genesis_hash());
+        assert_ne!(same_genesis.network_id(), pilot.network_id());
 
         let initial_mask_case = alternate_json(|value| {
             value["initial_mask"] = serde_json::json!(
@@ -605,12 +600,15 @@ mod tests {
         let offset = PROFILE_DOMAIN.len();
         assert_eq!(
             &bytes[offset..offset + 8],
-            &profile.initial_supply.to_be_bytes()
+            &profile.parameters().initial_supply.to_be_bytes()
         );
-        assert_eq!(&bytes[offset + 8..offset + 40], &profile.initial_mask);
+        assert_eq!(
+            &bytes[offset + 8..offset + 40],
+            &profile.parameters().initial_mask
+        );
         assert_eq!(
             Blake2s256::digest(&bytes).as_slice(),
-            profile.network_id.as_slice()
+            profile.network_id().as_slice()
         );
     }
 }

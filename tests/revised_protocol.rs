@@ -210,7 +210,7 @@ fn custom_profile(
     reward_num: u16,
     reward_den: u16,
 ) -> NetworkProfile {
-    NetworkProfile {
+    NetworkProfile::new(helm_core::NetworkProfileParams {
         initial_supply,
         initial_mask,
         max_difficulty,
@@ -218,9 +218,8 @@ fn custom_profile(
         reward_cap,
         reward_num,
         reward_den,
-        ..NetworkProfile::pilot()
-    }
-    .derive_identity()
+        descendant_block_version: Version::ONE,
+    })
     .expect("valid custom profile")
 }
 
@@ -408,8 +407,8 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
 
     let initial = snapshot(&node.client).await;
-    assert_eq!(initial.0.tip_hash, profile.genesis_hash);
-    assert_eq!(initial.0.network_id, hex::encode(profile.network_id));
+    assert_eq!(initial.0.tip_hash, profile.genesis_hash());
+    assert_eq!(initial.0.network_id, hex::encode(profile.network_id()));
     assert_eq!(initial.0.cumulative_work, "0");
     assert_eq!(initial.0.locked_supply, "1000000");
     assert_eq!(initial.0.tip_announced_difficulty, 4);
@@ -475,7 +474,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     // Substitute Genesis is rejected.
     let mut substitute = genesis.clone();
     substitute.transactions[0].outputs[0] =
-        Output::new_v0(999_999, &profile.initial_mask, &[0; 32]);
+        Output::new_v0(999_999, &profile.parameters().initial_mask, &[0; 32]);
     assert!(node.client.submit_block(substitute).await.is_err());
     assert_same_state(&initial, &snapshot(&node.client).await);
 
@@ -489,7 +488,7 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     let block1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         mask4,
         990_000,
@@ -500,8 +499,8 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
 
     // Misplaced extra Version 0 Output: valid proof + signature, rejected for placement.
     let misplaced = raw_signed_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         &[(genesis_lead, &miner_sk)],
         vec![
             Output::new_v0(990_000, &mask4, &[0; 32]),
@@ -532,8 +531,8 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     );
     // Wrong Nonce/proof-of-work failure on an otherwise signed candidate.
     let mut wrong_nonce = raw_signed_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         &[(genesis_lead, &miner_sk)],
         vec![
             Output::new_v0(990_000, &mask4, &[0; 32]),
@@ -543,9 +542,9 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     );
     let mut bad_nonce = [0xEE; 32];
     while helm_core::matches_mask(
-        &profile.initial_mask,
+        &profile.parameters().initial_mask,
         &miner::mining_solution(
-            &profile.genesis_hash,
+            &profile.genesis_hash(),
             &pk(&miner_sk),
             &wrong_nonce.mining_root(),
             &bad_nonce,
@@ -570,11 +569,15 @@ async fn signed_admission_rejects_invalid_candidates_without_state_change() {
     // One unit above the Reward Curve ceiling with equality conserving the pool.
     let ceiling_draw = profile.reward(4) + 1;
     let over_ceiling = raw_signed_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         &[(genesis_lead, &miner_sk)],
         vec![
-            Output::new_v0(profile.initial_supply - ceiling_draw, &mask4, &[0; 32]),
+            Output::new_v0(
+                profile.parameters().initial_supply - ceiling_draw,
+                &mask4,
+                &[0; 32],
+            ),
             Output::new_v1(ceiling_draw, &miner_pk, &[0; 32]),
         ],
         Vec::new(),
@@ -729,7 +732,7 @@ async fn signed_admission_replays_recycling_lifecycle_metrics() {
     let owner_sk = [32u8; 32];
     let owner_pk = pk(&owner_sk);
     let mut store = BodyStore::new(&profile);
-    let mut parent_hash = profile.genesis_hash;
+    let mut parent_hash = profile.genesis_hash();
 
     // B1: release 10,000 and raise announced Difficulty from 4 to 6.
     let b1 = template_block(
@@ -887,7 +890,7 @@ async fn signed_admission_enforces_sponsorship_fixtures() {
     let b1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         requested_mask,
         950_000,
@@ -1044,7 +1047,7 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
     let a1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         bits_mask(2),
         100_000,
@@ -1069,7 +1072,7 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
     let b1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         bits_mask(1),
         100_000,
@@ -1175,7 +1178,7 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
     let d1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         bits_mask(2),
         100_000,
@@ -1199,7 +1202,7 @@ async fn signed_fork_choice_paths_tie_opposite_order_extension_and_shorter_winne
     let e1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         [0u8; 32],
         100_000,
@@ -1308,7 +1311,7 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
     let b1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &miner_sk,
         bits_mask(1),
         97_000,
@@ -1450,7 +1453,7 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
     let dir2 = tempfile::tempdir().unwrap();
     let node2 = start_node_at(profile.clone(), &network, 18, dir2.path()).await;
     let gview =
-        helm_core::ReplayView::from_ledger(&store, &profile, &profile.genesis_hash).unwrap();
+        helm_core::ReplayView::from_ledger(&store, &profile, &profile.genesis_hash()).unwrap();
     assert!(gview.metadata().height == 0);
     assert!(
         node2
@@ -1622,7 +1625,7 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     let mut store = BodyStore::new(&profile);
     let mut unsupported = profile.genesis_block();
     unsupported.version = Version::TWO;
-    unsupported.prev_block_hash = profile.genesis_hash;
+    unsupported.prev_block_hash = profile.genesis_hash();
     let unsupported_hash = unsupported.header().hash();
     store.blocks.insert(unsupported_hash, unsupported);
     let err = helm_core::ReplayView::from_ledger(&store, &profile, &unsupported_hash).unwrap_err();
@@ -1659,7 +1662,7 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     let block1 = template_block(
         &profile,
         &store,
-        profile.genesis_hash,
+        profile.genesis_hash(),
         &[71u8; 32],
         bits_mask(4),
         999_000,
@@ -1673,9 +1676,9 @@ async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     // cross-profile rejection path is actually exercised before asserting.
     tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
     let b_info = node_b.client.get_node_info().await.unwrap();
-    assert_eq!(b_info.tip_hash, other_profile.genesis_hash);
+    assert_eq!(b_info.tip_hash, other_profile.genesis_hash());
     assert_eq!(b_info.cumulative_work, "0");
-    assert_eq!(b_info.network_id, hex::encode(other_profile.network_id));
+    assert_eq!(b_info.network_id, hex::encode(other_profile.network_id()));
 
     node_a.stop().await;
     node_b.stop().await;

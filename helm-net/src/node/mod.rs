@@ -650,10 +650,10 @@ fn supply_snapshot<I: Indexer>(
         })?;
     Ok(SupplyInfo {
         tip_hash: tip.hash,
-        network_id: const_hex::encode(profile.network_id),
+        network_id: const_hex::encode(profile.network_id()),
         network_name: gossip_namespace.unwrap_or_default().to_owned(),
         cumulative_work: tip.cumulative_work.to_string(),
-        initial_supply: profile.initial_supply.to_string(),
+        initial_supply: profile.parameters().initial_supply.to_string(),
         locked_supply: tip.locked_supply.to_string(),
         outside_pool: tip.outside_pool.to_string(),
         historical_available_supply: tip.historical_available_supply.to_string(),
@@ -1173,7 +1173,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
 
     /// The Network Identity in hex, optionally prefixed with `{namespace}/`.
     fn gossipsub_topic(&self) -> String {
-        let network_id = hex::encode(self.profile.network_id);
+        let network_id = hex::encode(self.profile.network_id());
         match &self.config.gossip_namespace {
             Some(namespace) => format!("{namespace}/{network_id}"),
             None => network_id,
@@ -1305,7 +1305,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         }
 
         let msg = GossipMessage::GetChainTip {
-            network_id: self.profile.network_id,
+            network_id: self.profile.network_id(),
         };
         if let Err(err) = swarm
             .behaviour_mut()
@@ -1413,7 +1413,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         swarm.behaviour_mut().sync.send_request(
             &peer_id,
             SyncRequest::GetBlockByHash {
-                network_id: self.profile.network_id,
+                network_id: self.profile.network_id(),
                 hash: state.tip_hash,
             },
         );
@@ -1456,7 +1456,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             swarm.behaviour_mut().sync.send_request(
                 &peer,
                 SyncRequest::GetBlockByHash {
-                    network_id: self.profile.network_id,
+                    network_id: self.profile.network_id(),
                     hash: missing_parent,
                 },
             );
@@ -1624,7 +1624,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     swarm.behaviour_mut().sync.send_request(
                         &peer,
                         SyncRequest::GetBlockByHash {
-                            network_id: self.profile.network_id,
+                            network_id: self.profile.network_id(),
                             hash: parent,
                         },
                     );
@@ -1644,11 +1644,12 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         I: Indexer + TryAsRef<dyn Ledger>,
     {
         let msg: GossipMessage = postcard::from_bytes(&message.data)?;
-        if msg.network_id() != self.profile.network_id {
+        let network_id = self.profile.network_id();
+        if msg.network_id() != network_id {
             debug!(
                 peer_id = ?message.source,
                 received = %hex::encode(msg.network_id()),
-                expected = %hex::encode(self.profile.network_id),
+                expected = %hex::encode(network_id),
                 "cross_profile_message",
             );
             return Ok(());
@@ -1745,7 +1746,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     && let Some(meta) = lg.get_last_block_metadata()
                 {
                     let msg = GossipMessage::ChainTip {
-                        network_id: self.profile.network_id,
+                        network_id,
                         hash: meta.hash,
                         cumulative_work: meta.cumulative_work.clone(),
                     };
@@ -1818,7 +1819,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 }
                 // Ask peers to advertise their chain tip via gossip.
                 let msg = GossipMessage::GetChainTip {
-                    network_id: self.profile.network_id,
+                    network_id: self.profile.network_id(),
                 };
                 if let Err(err) = swarm
                     .behaviour_mut()
@@ -1848,10 +1849,11 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 request_response::Message::Request {
                     request, channel, ..
                 } => {
-                    if request.network_id() != self.profile.network_id {
+                    let network_id = self.profile.network_id();
+                    if request.network_id() != network_id {
                         debug!(peer_id = %peer, "cross_profile_message");
                         let response = SyncResponse::Block {
-                            network_id: self.profile.network_id,
+                            network_id,
                             block: None,
                         };
                         let _ = swarm.behaviour_mut().sync.send_response(channel, response);
@@ -1873,13 +1875,8 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                                 })
                             });
                             let found = block.is_some();
-                            match swarm.behaviour_mut().sync.send_response(
-                                channel,
-                                SyncResponse::Block {
-                                    network_id: self.profile.network_id,
-                                    block,
-                                },
-                            ) {
+                            let response = SyncResponse::Block { network_id, block };
+                            match swarm.behaviour_mut().sync.send_response(channel, response) {
                                 Ok(()) => {
                                     debug!(peer_id = %peer, found, "send_block_response_ok");
                                 }
@@ -1895,7 +1892,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                     }
                 }
                 request_response::Message::Response { response, .. } => {
-                    if response.network_id() != self.profile.network_id {
+                    if response.network_id() != self.profile.network_id() {
                         self.handle_cross_profile_sync_response(peer);
                         return;
                     }
@@ -1968,7 +1965,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
         match mempool.add(tx.clone(), &*idxer, &self.profile) {
             Ok(outcome) => {
                 let msg = GossipMessage::Transaction {
-                    network_id: self.profile.network_id,
+                    network_id: self.profile.network_id(),
                     transaction: tx,
                 };
                 if let Err(err) = swarm
@@ -2044,7 +2041,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 .push((Instant::now() + Duration::from_millis(delay_ms), block));
             return;
         }
-        Self::publish_block_gossip_now(swarm, self.profile.network_id, topic, block);
+        Self::publish_block_gossip_now(swarm, self.profile.network_id(), topic, block);
     }
 
     fn flush_delayed_block_gossip(
@@ -2066,7 +2063,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
             }
         }
         self.delayed_block_gossip = pending;
-        let network_id = self.profile.network_id;
+        let network_id = self.profile.network_id();
         for block in ready {
             Self::publish_block_gossip_now(swarm, network_id, topic, block);
         }
@@ -2168,16 +2165,17 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                 let tip = idxer.get_last_block_metadata();
                 let profile = &self.profile;
                 let genesis_announced =
-                    u16::try_from(mask_difficulty(&profile.initial_mask)).unwrap_or(u16::MAX);
+                    u16::try_from(mask_difficulty(&profile.parameters().initial_mask))
+                        .unwrap_or(u16::MAX);
                 Ok(RpcResponse::NetworkInfo(NodeInfo {
                     status: NodeStatus::Ok,
                     syncing: self.is_syncing(),
                     tip_hash: tip.as_ref().map_or([0u8; 32], |meta| meta.hash),
                     tip_height: tip.as_ref().map_or(0, |meta| meta.height as u64),
                     network_name: self.config.gossip_namespace.clone().unwrap_or_default(),
-                    network_id: hex::encode(profile.network_id),
-                    genesis_hash: hex::encode(profile.genesis_hash),
-                    initial_supply: profile.initial_supply.to_string(),
+                    network_id: hex::encode(profile.network_id()),
+                    genesis_hash: hex::encode(profile.genesis_hash()),
+                    initial_supply: profile.parameters().initial_supply.to_string(),
                     cumulative_work: tip.as_ref().map_or_else(
                         || CumulativeWork::ZERO.to_string(),
                         |meta| meta.cumulative_work.to_string(),
@@ -2188,7 +2186,9 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
                         .map_or(genesis_announced, |meta| meta.announced_difficulty),
                     locked_supply: tip
                         .as_ref()
-                        .map_or(profile.initial_supply, |meta| meta.locked_supply)
+                        .map_or(profile.parameters().initial_supply, |meta| {
+                            meta.locked_supply
+                        })
                         .to_string(),
                     outside_pool: tip.as_ref().map_or(0, |meta| meta.outside_pool).to_string(),
                     historical_available_supply: tip
@@ -2567,7 +2567,7 @@ impl<I: Send + Sync + 'static, M: Mempool + Send + Sync + 'static> HelmNode<I, M
 mod tests {
     use super::*;
     use helm_core::{
-        BlockError, Version,
+        BlockError, NetworkProfileParams, Version,
         ledger::{BlockMetadata, Ledger},
     };
     use std::borrow::Cow;
@@ -2575,13 +2575,12 @@ mod tests {
 
     #[test]
     fn peer_topic_uses_the_selected_profile_identity() {
-        let profile = NetworkProfile {
+        let profile = NetworkProfile::new(NetworkProfileParams {
             max_increase: 1,
-            ..NetworkProfile::pilot()
-        }
-        .derive_identity()
+            ..*NetworkProfile::pilot().parameters()
+        })
         .unwrap();
-        let network_id = hex::encode(profile.network_id);
+        let network_id = hex::encode(profile.network_id());
         let mut node = HelmNode::new(
             Config::default(),
             profile,
@@ -3618,8 +3617,8 @@ mod tests {
         indexer.add_block(&genesis).unwrap();
         let mask1 = test_mask(1);
         let block1 = test_block(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             genesis_lead,
             &miner_sk,
             998_000,
@@ -3864,7 +3863,7 @@ mod tests {
                 vec![],
                 vec![Output::new_v0(
                     1_000_000,
-                    &NetworkProfile::pilot().initial_mask,
+                    &NetworkProfile::pilot().parameters().initial_mask,
                     &[0; 32],
                 )],
             );

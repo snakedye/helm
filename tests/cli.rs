@@ -365,13 +365,16 @@ fn cli_reports_revised_supply_settlement_and_block() {
     let node = Node::start(&miner, false);
     let profile = NetworkProfile::pilot();
     let genesis = profile.genesis_block();
-    let genesis_hash = hex::encode(profile.genesis_hash);
+    let genesis_hash = hex::encode(profile.genesis_hash());
     let genesis_tx_hash = hex::encode(genesis.transactions[0].hash());
     let network_name = format!("helm-cli-e2e-{}", std::process::id());
 
     let info = node.cli(&["info"]);
     assert_eq!(field(&info, "Network Name"), network_name);
-    assert_eq!(field(&info, "Network ID"), hex::encode(profile.network_id));
+    assert_eq!(
+        field(&info, "Network ID"),
+        hex::encode(profile.network_id())
+    );
     assert_eq!(field(&info, "Genesis Hash"), genesis_hash);
     assert_eq!(field(&info, "Initial Supply"), "1000000");
     assert_eq!(field(&info, "Cumulative Work"), "0");

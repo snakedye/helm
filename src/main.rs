@@ -56,22 +56,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         info!(
             hash = %const_hex::encode(genesis_block_hash),
-            network_id = %const_hex::encode(profile.network_id),
+            network_id = %const_hex::encode(profile.network_id()),
             gossip_namespace = ?config.gossip_namespace,
             "Added pinned revised genesis block",
         );
     } else {
-        if indexer.get_block_metadata(&profile.genesis_hash).is_none() {
+        if indexer
+            .get_block_metadata(&profile.genesis_hash())
+            .is_none()
+        {
             return Err(format!(
                 "storage_profile_mismatch: stored ledger does not contain pinned genesis {} for network {}; use fresh storage paths",
-                const_hex::encode(profile.genesis_hash),
-                const_hex::encode(profile.network_id)
+                const_hex::encode(profile.genesis_hash()),
+                const_hex::encode(profile.network_id())
             )
             .into());
         }
         info!(
-            hash = %const_hex::encode(profile.genesis_hash),
-            network_id = %const_hex::encode(profile.network_id),
+            hash = %const_hex::encode(profile.genesis_hash()),
+            network_id = %const_hex::encode(profile.network_id()),
             gossip_namespace = ?config.gossip_namespace,
             "Resumed revised ledger",
         );

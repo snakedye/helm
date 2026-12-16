@@ -359,7 +359,7 @@ impl RedbIndexer {
                     .get(NETWORK_ID_KEY)
                     .map_err(|err| StorageError::Database(err.to_string()))?
                     .map(|value| value.value());
-                if network_id.as_deref() != Some(profile.network_id.as_slice()) {
+                if network_id.as_deref() != Some(profile.network_id().as_slice()) {
                     return Err(StorageError::ProfileMismatch(format!(
                         "stored network identity does not match the compiled profile; {FRESH_PATH_GUIDANCE}"
                     )));
@@ -431,7 +431,7 @@ impl RedbIndexer {
                 .insert(SCHEMA_VERSION_KEY, expected_schema)
                 .map_err(|err| StorageError::Database(err.to_string()))?;
             recovery_table
-                .insert(NETWORK_ID_KEY, profile.network_id.to_vec())
+                .insert(NETWORK_ID_KEY, profile.network_id().to_vec())
                 .map_err(|err| StorageError::Database(err.to_string()))?;
         }
         write_tx
@@ -825,7 +825,7 @@ where
         }
         chain.reverse();
         let first = *chain.first().ok_or(BlockError::MissingParentHistory)?;
-        if first != self.profile.genesis_hash {
+        if first != self.profile.genesis_hash() {
             return Err(BlockError::GenesisMismatch);
         }
 
@@ -1289,7 +1289,11 @@ mod tests {
                 Err(BlockError::UnsupportedBlockVersion(version.inner()))
             );
             assert_eq!(indexer.get_tip(), None);
-            assert!(indexer.get_block_metadata(&profile.genesis_hash).is_none());
+            assert!(
+                indexer
+                    .get_block_metadata(&profile.genesis_hash())
+                    .is_none()
+            );
         }
     }
 
@@ -1314,7 +1318,7 @@ mod tests {
             assert_eq!(metadata.work_credit, CumulativeWork::ZERO);
             assert_eq!(metadata.solved_difficulty, 0);
             assert_eq!(metadata.announced_difficulty, 4);
-            assert_eq!(metadata.locked_supply, profile.initial_supply);
+            assert_eq!(metadata.locked_supply, profile.parameters().initial_supply);
             assert_eq!(metadata.outside_pool, 0);
             assert_eq!(metadata.historical_available_supply, 0);
 
@@ -1323,8 +1327,8 @@ mod tests {
             assert_eq!(metadata.lead_output, lead_id);
             let lead = indexer.get_output(&lead_id).unwrap();
             assert_eq!(lead.version(), Version::ZERO);
-            assert_eq!(lead.amount(), profile.initial_supply);
-            assert_eq!(lead.data(), &profile.initial_mask);
+            assert_eq!(lead.amount(), profile.parameters().initial_supply);
+            assert_eq!(lead.data(), &profile.parameters().initial_mask);
 
             // A second Genesis and a substitute Genesis are rejected.
             assert_eq!(indexer.add_block(&genesis), Err(BlockError::SecondGenesis));
@@ -1332,8 +1336,8 @@ mod tests {
             substitute.transactions[0] = Transaction::new(
                 vec![],
                 vec![Output::new_v0(
-                    profile.initial_supply - 1,
-                    &profile.initial_mask,
+                    profile.parameters().initial_supply - 1,
+                    &profile.parameters().initial_mask,
                     &[0; 32],
                 )],
             );
@@ -1364,7 +1368,7 @@ mod tests {
                     .unwrap()
                     .value()
                     .to_vec(),
-                profile.network_id.to_vec()
+                profile.network_id().to_vec()
             );
             assert!(recovery.get("profile_name").unwrap().is_none());
             assert!(
@@ -1383,21 +1387,20 @@ mod tests {
                 .with_fs(FileStore::new(&block_path).unwrap());
             assert_eq!(indexer.get_tip(), Some(genesis_hash));
             let metadata = indexer.get_block_metadata(&genesis_hash).unwrap();
-            assert_eq!(metadata.locked_supply, profile.initial_supply);
+            assert_eq!(metadata.locked_supply, profile.parameters().initial_supply);
             assert_eq!(metadata.announced_difficulty, 4);
             assert_eq!(indexer.get_block(&genesis_hash).as_deref(), Some(&genesis));
         }
 
         // Mismatched non-Genesis profile parameters are rejected without
         // modifying the stored identity, and fresh-path guidance is included.
-        let alternate = helm_core::NetworkProfile {
+        let alternate = helm_core::NetworkProfile::new(helm_core::NetworkProfileParams {
             max_increase: 1,
-            ..profile.clone()
-        }
-        .derive_identity()
+            ..*profile.parameters()
+        })
         .unwrap();
-        assert_eq!(alternate.genesis_hash, profile.genesis_hash);
-        assert_ne!(alternate.network_id, profile.network_id);
+        assert_eq!(alternate.genesis_hash(), profile.genesis_hash());
+        assert_ne!(alternate.network_id(), profile.network_id());
         let bytes_before = std::fs::read(&db_path).unwrap();
         let err = RedbIndexer::open_experimental(&db_path, &alternate)
             .err()
@@ -1421,7 +1424,7 @@ mod tests {
                     .unwrap()
                     .value()
                     .to_vec(),
-                profile.network_id.to_vec()
+                profile.network_id().to_vec()
             );
         }
         let reopened = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
@@ -1515,7 +1518,7 @@ mod tests {
                 let mut recovery = write_tx.open_table(RECOVERY_TABLE).unwrap();
                 recovery.insert(SCHEMA_VERSION_KEY, b"99".to_vec()).unwrap();
                 recovery
-                    .insert(NETWORK_ID_KEY, profile.network_id.to_vec())
+                    .insert(NETWORK_ID_KEY, profile.network_id().to_vec())
                     .unwrap();
                 recovery
                     .insert("schema_sentinel", b"keep".to_vec())
@@ -1745,7 +1748,7 @@ mod tests {
     fn revision_branch_switch_updates_all_canonical_views_and_survives_restart() {
         let profile = helm_core::NetworkProfile::pilot();
         let genesis = profile.genesis_block();
-        let genesis_hash = profile.genesis_hash;
+        let genesis_hash = profile.genesis_hash();
         let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
         let miner_sk = [7; 32];
         let miner_pk = helm_core::keypair(&miner_sk).verifying_key().to_bytes();
@@ -1760,7 +1763,7 @@ mod tests {
         let mask1 = mask_with_difficulty(1);
         let block1a = mine_candidate(
             genesis_hash,
-            profile.initial_mask,
+            profile.parameters().initial_mask,
             genesis_lead,
             &miner_sk,
             999_000,
@@ -1809,7 +1812,7 @@ mod tests {
         let mask2 = mask_with_difficulty(2);
         let block1b = mine_candidate(
             genesis_hash,
-            profile.initial_mask,
+            profile.parameters().initial_mask,
             genesis_lead,
             &miner_sk,
             999_000,
@@ -1943,7 +1946,7 @@ mod tests {
     fn duplicate_transactions_across_branches_resolve_canonical_first() {
         let profile = helm_core::NetworkProfile::pilot();
         let genesis = profile.genesis_block();
-        let genesis_hash = profile.genesis_hash;
+        let genesis_hash = profile.genesis_hash();
         let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
         let miner_sk = [8; 32];
         let miner_pk = helm_core::keypair(&miner_sk).verifying_key().to_bytes();
@@ -1960,7 +1963,7 @@ mod tests {
         let mask1 = mask_with_difficulty(1);
         let shared = mine_candidate(
             genesis_hash,
-            profile.initial_mask,
+            profile.parameters().initial_mask,
             genesis_lead,
             &miner_sk,
             999_000,
@@ -2056,8 +2059,8 @@ mod tests {
         indexer.add_block(&genesis).unwrap();
         let branch = |tag: u8| {
             mine_candidate(
-                profile.genesis_hash,
-                profile.initial_mask,
+                profile.genesis_hash(),
+                profile.parameters().initial_mask,
                 genesis_lead,
                 &miner_sk,
                 999_000,

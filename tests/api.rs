@@ -473,13 +473,13 @@ fn api_revised_supply_settlement_block_and_submission() {
     let node = Node::start(false, &[("HELM_GOSSIP_NAMESPACE", network_name)]);
     let profile = NetworkProfile::pilot();
     let genesis = profile.genesis_block();
-    let genesis_hash = profile.genesis_hash;
+    let genesis_hash = profile.genesis_hash();
     let genesis_tx_hash = genesis.transactions[0].hash();
 
     let info: serde_json::Value = node.get("/info").json().expect("info json");
     assert_eq!(info["network_name"], network_name);
-    assert_eq!(info["network_id"], hex::encode(profile.network_id));
-    assert_eq!(info["genesis_hash"], hex::encode(profile.genesis_hash));
+    assert_eq!(info["network_id"], hex::encode(profile.network_id()));
+    assert_eq!(info["genesis_hash"], hex::encode(profile.genesis_hash()));
     assert_eq!(info["initial_supply"], "1000000");
     assert_eq!(info["cumulative_work"], "0");
     assert_eq!(info["tip_solved_difficulty"], 0);
@@ -495,7 +495,7 @@ fn api_revised_supply_settlement_block_and_submission() {
     let supply: SupplyInfo = node.get("/supply").json().expect("supply json");
     assert_eq!(supply.tip_hash, genesis_hash);
     assert_eq!(supply.network_name, network_name);
-    assert_eq!(supply.network_id, hex::encode(profile.network_id));
+    assert_eq!(supply.network_id, hex::encode(profile.network_id()));
     assert_eq!(supply.initial_supply, "1000000");
     assert_eq!(supply.locked_supply, "1000000");
     assert_eq!(supply.outside_pool, "0");
@@ -571,12 +571,12 @@ fn pruned_node_resumes_and_mines_without_a_block_file() {
     let miner = keypair(&secret).verifying_key().to_bytes();
     let child = |tag| {
         signed_block(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             OutputId::new(genesis.transactions[0].hash(), 0),
             &secret,
-            profile.initial_supply - reward,
-            profile.initial_mask,
+            profile.parameters().initial_supply - reward,
+            profile.parameters().initial_mask,
             Output::new_v1(reward, &miner, &[tag; 32]),
         )
     };
@@ -633,12 +633,12 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     let x_sk = [61u8; 32];
     let x_pk = keypair(&x_sk).verifying_key().to_bytes();
     let x1 = signed_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         genesis_lead,
         &x_sk,
         999_000,
-        profile.initial_mask,
+        profile.parameters().initial_mask,
         Output::new_v1(1_000, &x_pk, &[0x11; 32]),
     );
     let x1_hash = x1.header().hash();
@@ -699,12 +699,12 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     let y_sk = [62u8; 32];
     let y_pk = keypair(&y_sk).verifying_key().to_bytes();
     let y1 = signed_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         genesis_lead,
         &y_sk,
         998_000,
-        profile.initial_mask,
+        profile.parameters().initial_mask,
         Output::new_v1(2_000, &y_pk, &[0x22; 32]),
     );
     let y1_hash = y1.header().hash();
@@ -720,11 +720,11 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     let y1_lead = OutputId::new(y1.transactions[0].hash(), 0);
     let y2 = signed_block(
         y1_hash,
-        profile.initial_mask,
+        profile.parameters().initial_mask,
         y1_lead,
         &y_sk,
         997_000,
-        profile.initial_mask,
+        profile.parameters().initial_mask,
         Output::new_v1(1_000, &y_pk, &[0x33; 32]),
     );
     let y2_hash = y2.header().hash();

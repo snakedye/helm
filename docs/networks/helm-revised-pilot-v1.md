@@ -93,8 +93,9 @@ genesis_hash: 32 bytes
 `network_id = Blake2s256(canonical_bytes())`. Every consensus parameter and the
 derived Genesis hash are bound into the identity, so alternate curves,
 ceilings, or increase bounds get a distinct `network_id` even when they share
-the same Genesis. `NetworkProfile::verify_profile` recomputes both derived
-fields and rejects mismatches.
+the same Genesis. `NetworkProfile::network_id()` computes the identity on demand.
+`NetworkProfile::verify_profile` validates the parameter bounds and checks the
+pinned Genesis hash.
 
 Version 2 of the profile encoding changes the Network Identity while
 preserving the Genesis Block. Start with fresh storage and use the same
@@ -206,9 +207,10 @@ HELM_PEER_DISCOVERY=explicit \
 ```
 
 For an alternate network, construct its profile in `src/main.rs` and build a
-matching node binary. `NetworkProfile::derive_identity()` validates the parameters
-and derives the Genesis hash and Network Identity. Fresh paths initialize storage
-with that identity. Restarting with matching storage resumes the same Ledger
+matching node binary. `NetworkProfile::new` validates the supplied
+`NetworkProfileParams` and pins the Genesis hash. The resulting profile exposes
+the parameters through a shared reference. Fresh paths initialize storage with
+the derived Network Identity. Restarting with matching storage resumes the same Ledger
 and pinned Genesis. Omit `HELM_BLOCK_FILE` to run a pruned node that persists
 only the index DB. Pruned nodes can extend the current Tip. Block body reads
 and fork switches require the full store. Legacy v1 paths and

@@ -194,8 +194,8 @@ async fn peers_sync_competing_branches_and_isolate_explicit_runs() {
 
     // Two equal-work branches built independently before the peers connect.
     let x1 = test_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         genesis_lead,
         &x_sk,
         999_000,
@@ -204,8 +204,8 @@ async fn peers_sync_competing_branches_and_isolate_explicit_runs() {
         vec![],
     );
     let y1 = test_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         genesis_lead,
         &y_sk,
         998_000,
@@ -249,7 +249,7 @@ async fn peers_sync_competing_branches_and_isolate_explicit_runs() {
     // explicit discovery/mDNS-off isolation keeps it disconnected and at genesis.
     let c_info = c.client.get_node_info().await.unwrap();
     assert!(c_info.peers.is_empty(), "unrelated explicit run connected");
-    assert_eq!(c_info.tip_hash, profile.genesis_hash);
+    assert_eq!(c_info.tip_hash, profile.genesis_hash());
 
     // Extend branch A. B has not seen x1, so it must fetch the missing parent
     // (via out-of-order gossip or the ChainTip sync path) before adopting x2.
@@ -343,22 +343,22 @@ async fn equal_work_branches_in_opposite_delivery_orders_keep_local_tips() {
     let y_sk = [82u8; 32];
     let y_pk = helm_core::keypair(&y_sk).verifying_key().to_bytes();
     let x1 = test_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         genesis_lead,
         &x_sk,
         999_000,
-        profile.initial_mask,
+        profile.parameters().initial_mask,
         vec![Output::new_v1(1_000, &x_pk, &[0x11; 32])],
         vec![],
     );
     let y1 = test_block(
-        profile.genesis_hash,
-        profile.initial_mask,
+        profile.genesis_hash(),
+        profile.parameters().initial_mask,
         genesis_lead,
         &y_sk,
         998_000,
-        profile.initial_mask,
+        profile.parameters().initial_mask,
         vec![Output::new_v1(2_000, &y_pk, &[0x22; 32])],
         vec![],
     );
@@ -387,12 +387,12 @@ async fn equal_work_branches_in_opposite_delivery_orders_keep_local_tips() {
     let duplicate = b
         .client
         .submit_block(test_block(
-            profile.genesis_hash,
-            profile.initial_mask,
+            profile.genesis_hash(),
+            profile.parameters().initial_mask,
             genesis_lead,
             &x_sk,
             999_000,
-            profile.initial_mask,
+            profile.parameters().initial_mask,
             vec![Output::new_v1(1_000, &x_pk, &[0x11; 32])],
             vec![],
         ))

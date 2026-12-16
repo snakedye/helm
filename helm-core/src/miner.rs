@@ -94,8 +94,8 @@ pub fn prepare_mining_template(
     let next_mask = request.next_mask;
     let next_pool_amount = request.next_pool_amount;
     let next_difficulty = mask_difficulty(&next_mask);
-    if next_difficulty > profile.max_difficulty as u32
-        || next_difficulty > solved_difficulty as u32 + profile.max_increase as u32
+    if next_difficulty > profile.parameters().max_difficulty as u32
+        || next_difficulty > solved_difficulty as u32 + profile.parameters().max_increase as u32
     {
         return Err(TemplateError::MaskBounds);
     }
@@ -282,7 +282,7 @@ fn mining_prefix(prev_block_hash: &Hash, pubkey: &PublicKey, mining_root: &Hash)
 mod tests {
     use super::*;
     use crate::{
-        Block, BlockError, NetworkProfile, Output, OutputId,
+        Block, BlockError, NetworkProfile, NetworkProfileParams, Output, OutputId,
         ledger::{BlockMetadata, Indexer, Ledger, OutputEntry, Query},
         sighash,
         validation::verify_candidate_block,
@@ -330,18 +330,17 @@ mod tests {
         let profile = NetworkProfile::pilot();
         let genesis = profile.genesis_block();
         let mut ledger = MockLedger::default();
-        ledger.blocks.insert(profile.genesis_hash, genesis);
-        let view = ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap();
+        ledger.blocks.insert(profile.genesis_hash(), genesis);
+        let view = ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash()).unwrap();
         (profile, view)
     }
 
     fn large_reward_profile() -> NetworkProfile {
-        NetworkProfile {
+        NetworkProfile::new(NetworkProfileParams {
             initial_supply: 950_007,
             reward_cap: 1_000_000,
-            ..NetworkProfile::pilot()
-        }
-        .derive_identity()
+            ..*NetworkProfile::pilot().parameters()
+        })
         .unwrap()
     }
 
@@ -360,14 +359,14 @@ mod tests {
     ) -> (ReplayView, Vec<OutputId>) {
         let genesis = profile.genesis_block();
         let mut ledger = MockLedger::default();
-        ledger.blocks.insert(profile.genesis_hash, genesis);
+        ledger.blocks.insert(profile.genesis_hash(), genesis);
         let genesis_view =
-            ReplayView::from_ledger(&ledger, profile, &profile.genesis_hash).unwrap();
+            ReplayView::from_ledger(&ledger, profile, &profile.genesis_hash()).unwrap();
         let total_payout: u64 = payout_outputs.iter().map(Output::amount).sum();
-        let next_pool_amount = profile.initial_supply - total_payout;
+        let next_pool_amount = profile.parameters().initial_supply - total_payout;
         let miner_sk = [7u8; 32];
         let request = MiningTemplateRequest {
-            parent_hash: profile.genesis_hash,
+            parent_hash: profile.genesis_hash(),
             next_mask,
             next_pool_amount,
             ordinary_inputs: Vec::new(),
@@ -376,7 +375,7 @@ mod tests {
         };
         let prepared = prepare_mining_template(&genesis_view, profile, &miner_sk, request).unwrap();
         let nonce = find_template_nonce(&prepared, 0..2_000_000).expect("block 1 Nonce found");
-        let block = finalize_template_block(prepared, nonce, &profile.genesis_hash).unwrap();
+        let block = finalize_template_block(prepared, nonce, &profile.genesis_hash()).unwrap();
         let validated = verify_candidate_block(&block, profile, &genesis_view, false).unwrap();
         assert_eq!(validated.fees, 0);
         let block_hash = block.header().hash();
@@ -401,7 +400,7 @@ mod tests {
         let (view, ids) = parent_view_with_payouts(profile, vec![sponsor_output], next_mask);
         assert_eq!(
             view.metadata().locked_supply,
-            profile.initial_supply - offer_amount
+            profile.parameters().initial_supply - offer_amount
         );
         (view, ids[0])
     }
@@ -463,7 +462,7 @@ mod tests {
         let request = MiningTemplateRequest {
             parent_hash: view.parent_hash(),
             next_mask: [0; 32],
-            next_pool_amount: profile.initial_supply,
+            next_pool_amount: profile.parameters().initial_supply,
             ordinary_inputs: vec![],
             payout_outputs: vec![],
             extra_transactions: vec![],
@@ -494,7 +493,7 @@ mod tests {
         let miner_sk = [7u8; 32];
         let miner_pk = key_pk(&miner_sk);
         let request = MiningTemplateRequest {
-            parent_hash: profile.genesis_hash,
+            parent_hash: profile.genesis_hash(),
             next_mask: [0; 32],
             next_pool_amount: 990_000,
             ordinary_inputs: Vec::new(),
@@ -503,13 +502,13 @@ mod tests {
         };
         let prepared = prepare_mining_template(&view, &profile, &miner_sk, request).unwrap();
         let nonce = find_template_nonce(&prepared, 0..2_000_000).unwrap();
-        let block = finalize_template_block(prepared, nonce, &profile.genesis_hash).unwrap();
+        let block = finalize_template_block(prepared, nonce, &profile.genesis_hash()).unwrap();
         assert_eq!(block.transactions[0].outputs[0].nonce(), Some(&nonce));
         verify_candidate_block(&block, &profile, &view, false).unwrap();
 
         // Wrong current parent is a stale template.
         let request = MiningTemplateRequest {
-            parent_hash: profile.genesis_hash,
+            parent_hash: profile.genesis_hash(),
             next_mask: [0; 32],
             next_pool_amount: 990_000,
             ordinary_inputs: Vec::new(),
@@ -526,7 +525,7 @@ mod tests {
 
         // An unsolved Nonce is rejected at finalization.
         let request = MiningTemplateRequest {
-            parent_hash: profile.genesis_hash,
+            parent_hash: profile.genesis_hash(),
             next_mask: [0; 32],
             next_pool_amount: 990_000,
             ordinary_inputs: Vec::new(),
@@ -554,7 +553,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            finalize_template_block(prepared, bad_nonce, &profile.genesis_hash)
+            finalize_template_block(prepared, bad_nonce, &profile.genesis_hash())
                 .err()
                 .unwrap(),
             TemplateError::NonceNotSolution
@@ -567,7 +566,7 @@ mod tests {
         let miner_sk = [8u8; 32];
         let miner_pk = key_pk(&miner_sk);
         let make = |next_mask: Hash, next_pool_amount: u64, payout: u64| MiningTemplateRequest {
-            parent_hash: profile.genesis_hash,
+            parent_hash: profile.genesis_hash(),
             next_mask,
             next_pool_amount,
             ordinary_inputs: Vec::new(),
@@ -749,14 +748,14 @@ mod tests {
         verify_candidate_block(&block, &profile, &view, false).unwrap();
         let mut ledger = MockLedger::default();
         let genesis = profile.genesis_block();
-        ledger.blocks.insert(profile.genesis_hash, genesis);
+        ledger.blocks.insert(profile.genesis_hash(), genesis);
         // Rebuild the parent chain in the mock ledger by verifying the offered
         // Block again from the genesis view.
         let genesis_view =
-            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash).unwrap();
+            ReplayView::from_ledger(&ledger, &profile, &profile.genesis_hash()).unwrap();
         let parent_block = {
             let request = MiningTemplateRequest {
-                parent_hash: profile.genesis_hash,
+                parent_hash: profile.genesis_hash(),
                 next_mask: mask_with_difficulty(4),
                 next_pool_amount: 950_000,
                 ordinary_inputs: Vec::new(),
@@ -766,7 +765,7 @@ mod tests {
             let prepared =
                 prepare_mining_template(&genesis_view, &profile, &[7u8; 32], request).unwrap();
             let nonce = find_template_nonce(&prepared, 0..2_000_000).unwrap();
-            finalize_template_block(prepared, nonce, &profile.genesis_hash).unwrap()
+            finalize_template_block(prepared, nonce, &profile.genesis_hash()).unwrap()
         };
         let parent_hash = parent_block.header().hash();
         let block_hash = block.header().hash();
