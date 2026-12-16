@@ -11,3 +11,9 @@ impl TryAsRef<FileStore> for () {
         None
     }
 }
+
+impl TryAsRef<FileStore> for Option<FileStore> {
+    fn try_as_ref(&self) -> Option<&FileStore> {
+        self.as_ref()
+    }
+}

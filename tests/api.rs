@@ -41,6 +41,14 @@ struct Node {
 
 impl Node {
     fn start(mining_enabled: bool, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with_block_file(mining_enabled, extra_env, true)
+    }
+
+    fn start_with_block_file(
+        mining_enabled: bool,
+        extra_env: &[(&str, &str)],
+        full_store: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("create node directory");
         let log = File::create(dir.path().join("node.log")).expect("create node log");
         let port = free_port();
@@ -50,7 +58,6 @@ impl Node {
             .current_dir(dir.path())
             .env_clear()
             .env("HELM_INDEX_DB_PATH", dir.path().join("index.db"))
-            .env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"))
             .env("HELM_API_PORT", port.to_string())
             .env("HELM_SECRET_KEY", hex::encode([1u8; 32]))
             .env("HELM_API_RATE_LIMIT_PER_MIN", "0")
@@ -59,6 +66,9 @@ impl Node {
             .env("HELM_PEER_DISCOVERY", "explicit")
             .stdout(log.try_clone().expect("clone node log"))
             .stderr(log);
+        if full_store {
+            command.env("HELM_BLOCK_FILE", dir.path().join("blocks.dat"));
+        }
         if mining_enabled {
             command.env("HELM_MINING_ENABLED", "true");
         }
@@ -544,6 +554,73 @@ fn api_revised_supply_settlement_block_and_submission() {
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value = rejected.json().expect("block rejection json");
     assert_eq!(body["code"], "invalid_request");
+}
+
+#[test]
+#[ignore = "end-to-end: spawns a helm node"]
+fn pruned_node_resumes_and_mines_without_a_block_file() {
+    let storage = tempfile::tempdir().expect("create persistent storage directory");
+    let index_path = storage.path().join("index.db");
+    let index_path = index_path.to_str().unwrap();
+    let node = Node::start_with_block_file(false, &[("HELM_INDEX_DB_PATH", index_path)], false);
+
+    let profile = NetworkProfile::pilot();
+    let genesis = profile.genesis_block();
+    let reward = profile.reward(4);
+    let secret = [8; 32];
+    let miner = keypair(&secret).verifying_key().to_bytes();
+    let child = |tag| {
+        signed_block(
+            profile.genesis_hash,
+            profile.initial_mask,
+            OutputId::new(genesis.transactions[0].hash(), 0),
+            &secret,
+            profile.initial_supply - reward,
+            profile.initial_mask,
+            Output::new_v1(reward, &miner, &[tag; 32]),
+        )
+    };
+    let block = child(1);
+    let hash = block.header().hash();
+    let response = node.post_json("/blocks", &block);
+    assert!(response.status().is_success());
+    let submission: BlockSubmission = response.json().unwrap();
+    assert_eq!(submission.status, BlockSubmissionStatus::Accepted);
+    assert_eq!(submission.tip_hash, hash);
+
+    let body_path = format!("/blocks/{}/body", hex::encode(hash));
+    let response = node.get(&body_path);
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let error: serde_json::Value = response.json().unwrap();
+    assert_eq!(error["code"], "full_block_store_required");
+    assert_eq!(
+        node.post_json("/blocks", &child(2)).status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!node.dir.path().join("blocks.dat").exists());
+    drop(node);
+
+    let node = Node::start_with_block_file(
+        true,
+        &[
+            ("HELM_INDEX_DB_PATH", index_path),
+            ("HELM_BLOCK_FILE", ""),
+            ("HELM_MINING_LAZY", "false"),
+        ],
+        false,
+    );
+    let block_path = format!("/blocks/{}", hex::encode(hash));
+    let summary: BlockSummary = node.get(&block_path).json().unwrap();
+    assert_eq!(summary.hash, hash);
+    node.wait_until(
+        "a mined Block after restart",
+        Duration::from_secs(20),
+        || {
+            let tip: BlockSummary = node.get("/blocks/latest").json().unwrap();
+            tip.height > 1
+        },
+    );
+    assert!(!node.dir.path().join("blocks.dat").exists());
 }
 
 #[test]

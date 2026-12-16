@@ -1,4 +1,4 @@
-//! Read-only parent-branch validation view built by replaying stored Blocks.
+//! Read-only parent-branch snapshots for validation and mining.
 
 use std::{
     borrow::Cow,
@@ -42,8 +42,8 @@ impl std::error::Error for BranchViewError {}
 #[derive(Clone, Debug)]
 pub struct ReplayView(Arc<ReplayState>);
 
-// Only the replay builder mutates this state. Mining templates can retain
-// the completed snapshot without copying the branch history or UTXO Set.
+// Mining templates share the completed snapshot without copying Block Metadata
+// or the captured UTXOs.
 #[derive(Debug)]
 struct ReplayState {
     parent_hash: Hash,
@@ -53,6 +53,41 @@ struct ReplayState {
 }
 
 impl ReplayView {
+    /// Snapshot the current Tip, its LUTXO, and the specified inputs and their
+    /// creating Block metadata for mining without access to Block bodies.
+    pub fn from_tip<I: Indexer>(
+        indexer: &I,
+        inputs: impl IntoIterator<Item = OutputId>,
+    ) -> Option<Self> {
+        let tip = indexer.get_last_block_metadata()?.into_owned();
+        let parent_hash = tip.hash;
+        let lead_output = tip.lead_output;
+        let mut state = ReplayState {
+            parent_hash,
+            metadata_by_hash: HashMap::from([(parent_hash, tip)]),
+            utxos: HashMap::new(),
+            creators: HashMap::new(),
+        };
+        for id in std::iter::once(lead_output).chain(inputs) {
+            let Some(output) = indexer.get_output(&id) else {
+                continue;
+            };
+            state.utxos.insert(id, output);
+
+            let Some(hash) = indexer.get_block_from_output(&id) else {
+                continue;
+            };
+            state.creators.insert(id, hash);
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                state.metadata_by_hash.entry(hash)
+                && let Some(metadata) = indexer.get_block_metadata(&hash)
+            {
+                entry.insert(metadata.into_owned());
+            }
+        }
+        Some(Self(Arc::new(state)))
+    }
+
     /// Replay stored Blocks from the pinned Genesis to `parent_hash` in memory.
     ///
     /// Requires every ancestor body via `Ledger::get_block`; never reads or
@@ -125,17 +160,17 @@ impl ReplayView {
         Ok(view)
     }
 
-    /// Hash of the parent Block at the tip of this replayed branch view.
+    /// Hash of the parent Block at the tip of this branch view.
     pub fn parent_hash(&self) -> Hash {
         self.0.parent_hash
     }
 
-    /// Metadata of the parent Block at the tip of this replayed branch view.
+    /// Metadata of the parent Block at the tip of this branch view.
     pub fn metadata(&self) -> &BlockMetadata {
         self.0
             .metadata_by_hash
             .get(&self.0.parent_hash)
-            .expect("a replayed view always has parent metadata")
+            .expect("a completed view always has parent metadata")
     }
 }
 

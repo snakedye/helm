@@ -1,8 +1,7 @@
 mod api;
-mod indexer;
 
 use helm_core::{
-    MAX_BLOCK_SIZE, NetworkProfile, Output, ReplayView, SecretKey, VirtualSize,
+    MAX_BLOCK_SIZE, NetworkProfile, Output, ReplayView, SecretKey, TryAsRef, VirtualSize,
     ledger::{Indexer, Ledger},
     mask_difficulty, miner,
 };
@@ -11,7 +10,6 @@ use helm_net::{
     ApiConfig, Config, HelmNode, RpcClient, SyncHandle,
     mempool::{MempoolConfig, SimpleMempool, fee_rate_cmp},
 };
-use indexer::NodeStore;
 use rand::{TryRngCore, rngs::OsRng};
 use std::{
     net::SocketAddr,
@@ -33,10 +31,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_env()?;
     let profile = NetworkProfile::pilot();
-    let block_file_path = config
-        .block_file_path()
-        .ok_or("experimental_network_requires_block_store: HELM_BLOCK_FILE is required")?
-        .to_owned();
     // Create a ledger
     // Index every output, not just the node's own wallet. Address queries are
     // how wallets find their UTXOs; restricting the index to the node's key
@@ -45,13 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => RedbIndexer::open_experimental(path, &profile)?,
         None => RedbIndexer::in_memory_experimental(&profile)?,
     };
-    let indexer = indexer.with_scanner(|_| true);
-    // Every node uses the full block store; attach it before admission so
-    // every stored Metadata cursor references a persisted Block body.
-    let mut indexer = indexer.with_fs(FileStore::new(block_file_path)?);
+    let block_store = config.block_file_path().map(FileStore::new).transpose()?;
+    let mut indexer = indexer.with_scanner(|_| true).with_block_store(block_store);
 
-    // Rebuild canonical tables and the undo journal from stored retained
-    // Blocks before serving requests, repairing any interrupted switch.
+    // Reconcile a full store from retained Blocks before serving requests.
     indexer.reconcile()?;
 
     let genesis_block = profile.genesis_block();
@@ -86,9 +77,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Every node uses the full block store.
-    let ledger = NodeStore::new(indexer);
-
     // Create a mempool
     let mempool = SimpleMempool::new(MempoolConfig {
         min_relay_fee_rate: config.min_relay_fee_rate,
@@ -106,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
     info!(address = %api_addr, "Starting HTTP API");
 
-    let node = HelmNode::new(config.clone(), profile.clone(), ledger, mempool);
+    let node = HelmNode::new(config.clone(), profile.clone(), indexer, mempool);
     let sync_handle = node.sync_handle();
     let indexer_handle = node.indexer_handle();
 
@@ -169,7 +157,7 @@ async fn mining_loop<I>(
     profile: NetworkProfile,
     lazy: bool,
 ) where
-    I: Indexer + Ledger + Send + Sync + 'static,
+    I: Indexer + Ledger + TryAsRef<dyn Ledger> + Send + Sync + 'static,
 {
     let node_pk = helm_core::keypair(&secret_key).verifying_key().to_bytes();
     // Larger batch size for more mining attempts per iteration
@@ -226,12 +214,20 @@ async fn mining_loop<I>(
             let Some(parent_hash) = guard.get_tip() else {
                 continue;
             };
-            let view = match ReplayView::from_ledger(&*guard, &profile, &parent_hash) {
-                Ok(view) => view,
-                Err(err) => {
+            let view = if guard.try_as_ref().is_some() {
+                let view = ReplayView::from_ledger(&*guard, &profile, &parent_hash);
+                if let Err(err) = &view {
                     debug!(?err, "cannot build mining parent view");
-                    continue;
                 }
+                view.ok()
+            } else {
+                let inputs = selected
+                    .iter()
+                    .flat_map(|tx| tx.inputs.iter().map(|input| input.output_id()));
+                ReplayView::from_tip(&*guard, inputs)
+            };
+            let Some(view) = view else {
+                continue;
             };
             let Some(parent_lutxo) = view.get_output(&view.metadata().lead_output) else {
                 debug!("parent LUTXO missing");

@@ -43,13 +43,19 @@ cargo build -p helm --release
 ```sh
 openssl rand -hex 32
 ```
-2. Export the required settings and run:
+2. Configure and run a full node:
 ```sh
 export HELM_SECRET_KEY=<your-64-hex>
 export HELM_BLOCK_FILE=./var/node/blocks.dat
 export HELM_INDEX_DB_PATH=./var/node/index.db
 cargo run -p helm --release
 ```
+
+For a pruned node, omit `HELM_BLOCK_FILE` from the environment and `.env`,
+or set it to an empty value. Keep `HELM_INDEX_DB_PATH` set to persist the
+UTXO Set and Block Metadata across restarts. Pruned nodes validate extensions
+of the current Tip. Serving Block bodies and switching forks require a full
+store. Use fresh storage and resync to build a full store from a pruned node.
 
 The node binary uses the published `helm-revised-pilot-v1` Network Profile
 defined in Rust. Build a node with different profile parameters to run a
@@ -86,6 +92,8 @@ Override any configuration via environment variables or an env file:
 ```
 docker run -d --name helm-node --env-file .env -p 3333:3333 helm
 ```
+
+Pass `-e HELM_BLOCK_FILE=` to run the image in pruned mode.
 
 Persist chain data across restarts with a volume:
 ```

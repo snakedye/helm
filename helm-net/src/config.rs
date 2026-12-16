@@ -129,8 +129,7 @@ pub struct Config {
     /// Environment variable: `HELM_INDEX_DB_PATH`
     pub index_db_path: Option<String>,
 
-    /// Path to the block file where all blocks are stored on disk. Startup
-    /// requires this full block store on every node.
+    /// Optional path to the full block store. Omit it to run a pruned node.
     ///
     /// Environment variable: `HELM_BLOCK_FILE`
     pub block_file_path: Option<String>,
@@ -260,7 +259,7 @@ impl Config {
     /// - `HELM_MINING_ENABLED` - optional bool, defaults to `false`
     /// - `HELM_MINING_LAZY` - optional bool, defaults to `true`; `false` mines even with an empty mempool
     /// - `HELM_INDEX_DB_PATH` - optional path to the indexing database used by `helm-db`
-    /// - `HELM_BLOCK_FILE` - required path to the full block store
+    /// - `HELM_BLOCK_FILE` - optional path to the full block store (omit for pruning)
     /// - `HELM_GOSSIP_NAMESPACE` - optional prefix for the gossipsub topic
     /// - `HELM_BLOCK_PROPAGATION_DELAY_MS` - optional outbound block gossip delay (default 0)
     /// - `HELM_MDNS` - optional bool (default `true`; harness sets `false`)
@@ -302,7 +301,7 @@ impl Config {
             .unwrap_or(true);
 
         let index_db_path = env_var("HELM_INDEX_DB_PATH");
-        let block_file_path = Some(require_block_file_path(env_var("HELM_BLOCK_FILE"))?);
+        let block_file_path = env_var("HELM_BLOCK_FILE");
 
         let mdns_requested = env_var("HELM_MDNS")
             .map(|value| parse_bool("HELM_MDNS", &value))
@@ -444,15 +443,6 @@ fn parse_bool(var: &'static str, value: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn require_block_file_path(path: Option<String>) -> Result<String, ConfigError> {
-    path.ok_or_else(|| {
-        ConfigError::new(
-            "HELM_BLOCK_FILE",
-            "experimental_network_requires_block_store: HELM_BLOCK_FILE is required",
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,16 +484,5 @@ mod tests {
     #[test]
     fn mining_is_disabled_by_default() {
         assert!(!Config::default().mining_enabled);
-    }
-
-    #[test]
-    fn missing_block_file_fails_configuration() {
-        let err = require_block_file_path(None).unwrap_err();
-        assert_eq!(err.var, "HELM_BLOCK_FILE");
-        assert!(err.to_string().contains("HELM_BLOCK_FILE"));
-        assert_eq!(
-            require_block_file_path(Some("./blocks.dat".into())).unwrap(),
-            "./blocks.dat"
-        );
     }
 }

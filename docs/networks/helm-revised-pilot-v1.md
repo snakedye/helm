@@ -190,8 +190,8 @@ validation and propagation timings separately.
 
 ## Running a revised node
 
-Every node requires the full block store and fresh or matching revised storage.
-Start the published pilot with the following settings.
+Nodes require fresh or matching revised storage. Start a full node on the
+published pilot with the following settings.
 
 ```bash
 HELM_GOSSIP_NAMESPACE=helm-exp-pilot \
@@ -209,7 +209,9 @@ For an alternate network, construct its profile in `src/main.rs` and build a
 matching node binary. `NetworkProfile::derive_identity()` validates the parameters
 and derives the Genesis hash and Network Identity. Fresh paths initialize storage
 with that identity. Restarting with matching storage resumes the same Ledger
-and pinned Genesis. Startup requires `HELM_BLOCK_FILE`. Legacy v1 paths and
+and pinned Genesis. Omit `HELM_BLOCK_FILE` to run a pruned node that persists
+only the index DB. Pruned nodes can extend the current Tip. Block body reads
+and fork switches require the full store. Legacy v1 paths and
 storage with a mismatched revised identity or schema fail with
 `storage_profile_mismatch` and fresh-path guidance.
 

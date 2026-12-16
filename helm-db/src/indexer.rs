@@ -193,7 +193,7 @@ pub struct RedbIndexer<S = fn(&Output) -> bool, T = ()> {
     fs: T,
     profile: helm_core::NetworkProfile,
     /// Fallback body cache for in-memory indexers without a `FileStore`.
-    blocks: HashMap<Hash, Block>,
+    blocks: Option<HashMap<Hash, Block>>,
 }
 
 enum IdentityState {
@@ -221,7 +221,7 @@ impl RedbIndexer {
             scanner: |_| false,
             fs: (),
             profile,
-            blocks: HashMap::new(),
+            blocks: Some(HashMap::new()),
         })
     }
 
@@ -442,6 +442,15 @@ impl RedbIndexer {
 }
 
 impl<S, Fs> RedbIndexer<S, Fs> {
+    /// Use a full block file when provided, or discard Block bodies in pruned mode.
+    pub fn with_block_store(self, fs: Option<FileStore>) -> RedbIndexer<S, Option<FileStore>> {
+        let mut indexer = self.with_fs(fs);
+        if indexer.fs.is_none() {
+            indexer.blocks = None;
+        }
+        indexer
+    }
+
     /// Enables the `Ledger` to be used with a file system.
     pub fn with_fs<T>(self, fs: T) -> RedbIndexer<S, T> {
         RedbIndexer {
@@ -502,18 +511,23 @@ where
     S: Fn(&Output) -> bool,
     Fs: TryAsRef<FileStore>,
 {
+    fn is_pruned(&self) -> bool {
+        self.fs.try_as_ref().is_none() && self.blocks.is_none()
+    }
+
     fn append_block_body(&mut self, block: &Block) -> Result<Option<Cursor>, BlockError> {
         if let Some(fs) = self.fs.try_as_ref() {
             let (pos, len) = fs.append(block).map_err(BlockError::other)?;
             fs.commit().map_err(BlockError::other)?;
-            Ok(Some(Cursor {
+            return Ok(Some(Cursor {
                 pos: pos as usize,
                 len,
-            }))
-        } else {
-            self.blocks.insert(block.header().hash(), block.clone());
-            Ok(None)
+            }));
         }
+        if let Some(blocks) = &mut self.blocks {
+            blocks.insert(block.header().hash(), block.clone());
+        }
+        Ok(None)
     }
 
     fn read_block_body(&self, meta: &BlockMetadata) -> Result<Option<Block>, BlockError> {
@@ -523,7 +537,10 @@ where
                 .map(Some)
                 .map_err(BlockError::other);
         }
-        Ok(self.blocks.get(&meta.hash).cloned())
+        Ok(self
+            .blocks
+            .as_ref()
+            .and_then(|blocks| blocks.get(&meta.hash).cloned()))
     }
 
     fn read_all_metadata(&self) -> Result<HashMap<Hash, BlockMetadata>, BlockError> {
@@ -672,8 +689,14 @@ where
     }
 
     /// Re-build canonical tables, the undo journal, and the canonical
-    /// transaction index from stored retained Blocks.
+    /// transaction index from stored retained Blocks. In pruned mode the last
+    /// committed index already contains the state available on restart.
     pub fn reconcile(&mut self) -> Result<(), BlockError> {
+        if self.is_pruned() {
+            // redb commits the canonical tables and the Tip in a single transaction.
+            // Pruned nodes resume from that committed index.
+            return Ok(());
+        }
         let metadata = self.read_all_metadata()?;
         if metadata.is_empty() {
             let write_tx = self.db.begin_write().map_err(BlockError::other)?;
@@ -702,7 +725,9 @@ where
             }
             write_tx.commit().map_err(BlockError::other)?;
             self.tip = None;
-            self.blocks.clear();
+            if let Some(blocks) = &mut self.blocks {
+                blocks.clear();
+            }
             return Ok(());
         }
 
@@ -896,7 +921,6 @@ where
         }
         block.check_size()?;
         let profile = self.profile.clone();
-        let block_hash = block.header().hash();
 
         if block.prev_block_hash == [0; 32] {
             let validated =
@@ -904,57 +928,10 @@ where
             if !self.read_all_metadata()?.is_empty() {
                 return Err(BlockError::SecondGenesis);
             }
-            let cursor = self.append_block_body(block)?;
-            let mut metadata = validated.metadata;
-            metadata.cursor = cursor;
-            let write_tx = self.db.begin_write().map_err(BlockError::other)?;
-            {
-                let mut metadata_table = write_tx
-                    .open_table(METADATA_TABLE_V2)
-                    .map_err(BlockError::other)?;
-                metadata_table
-                    .insert(block_hash, metadata)
-                    .map_err(BlockError::other)?;
-                let mut tx_blocks = write_tx
-                    .open_multimap_table(TRANSACTION_BLOCKS_TABLE_V2)
-                    .map_err(BlockError::other)?;
-                for transaction in &block.transactions {
-                    tx_blocks
-                        .insert(transaction.hash(), block_hash)
-                        .map_err(BlockError::other)?;
-                }
-                let mut utxo_set = write_tx
-                    .open_table(UTXO_TABLE_V2)
-                    .map_err(BlockError::other)?;
-                let mut address_table = write_tx
-                    .open_multimap_table(ADDRESS_TABLE_V2)
-                    .map_err(BlockError::other)?;
-                let mut canonical_tx = write_tx
-                    .open_table(CANONICAL_TX_TABLE_V2)
-                    .map_err(BlockError::other)?;
-                let mut undo_table = write_tx
-                    .open_table(BLOCK_UNDO_TABLE_V2)
-                    .map_err(BlockError::other)?;
-                self.apply_canonical_block(
-                    block,
-                    block_hash,
-                    &mut utxo_set,
-                    &mut address_table,
-                    &mut canonical_tx,
-                    &mut undo_table,
-                )?;
-                let mut recovery = write_tx
-                    .open_table(RECOVERY_TABLE)
-                    .map_err(BlockError::other)?;
-                recovery
-                    .insert(CANONICAL_TIP_KEY, block_hash.to_vec())
-                    .map_err(BlockError::other)?;
-            }
-            write_tx.commit().map_err(BlockError::other)?;
-            self.tip = Some(block_hash);
-            return Ok(());
+            return self.commit_block(block, validated.metadata, true, &[], &[]);
         }
 
+        let block_hash = block.header().hash();
         if self.get_block_metadata(&block_hash).is_some() {
             return Ok(());
         }
@@ -962,34 +939,41 @@ where
         if self.get_block_metadata(&parent_hash).is_none() {
             return Err(BlockError::InvalidBlockHash(parent_hash));
         }
-        let view = helm_core::ReplayView::from_ledger(self, &profile, &parent_hash)
-            .map_err(Self::map_branch_error)?;
-        let validated =
-            helm_core::validation::verify_candidate_block(block, &profile, &view, false)?;
         let old_tip = self
             .get_tip()
             .ok_or(BlockError::InvalidBlockHash(parent_hash))?;
+        let pruned = self.is_pruned();
+        if pruned && parent_hash != old_tip {
+            return Err(BlockError::MissingParentHistory);
+        }
+        let validated = if pruned {
+            helm_core::validation::verify_candidate_block(block, &profile, self, false)?
+        } else {
+            let view = helm_core::ReplayView::from_ledger(self, &profile, &parent_hash)
+                .map_err(Self::map_branch_error)?;
+            helm_core::validation::verify_candidate_block(block, &profile, &view, false)?
+        };
         let old_tip_meta = self
             .get_block_metadata(&old_tip)
             .ok_or(BlockError::MissingParentHistory)?;
         let should_adopt = validated.metadata.cumulative_work > old_tip_meta.cumulative_work;
 
-        let mut old_set = HashSet::new();
-        let mut cursor = old_tip;
-        loop {
-            old_set.insert(cursor);
-            let meta = self
-                .get_block_metadata(&cursor)
-                .ok_or(BlockError::MissingParentHistory)?;
-            if meta.prev_block_hash == [0; 32] {
-                break;
-            }
-            cursor = meta.prev_block_hash;
-        }
-
         let mut unwind_hashes = Vec::new();
-        let mut branch_blocks: Vec<(Hash, Block, BlockMetadata)> = Vec::new();
-        if should_adopt {
+        let mut branch_blocks = Vec::new();
+        if should_adopt && parent_hash != old_tip {
+            let mut old_set = HashSet::new();
+            let mut cursor = old_tip;
+            loop {
+                old_set.insert(cursor);
+                let meta = self
+                    .get_block_metadata(&cursor)
+                    .ok_or(BlockError::MissingParentHistory)?;
+                if meta.prev_block_hash == [0; 32] {
+                    break;
+                }
+                cursor = meta.prev_block_hash;
+            }
+
             let mut ancestors = Vec::new();
             let mut cursor = parent_hash;
             while !old_set.contains(&cursor) && cursor != [0u8; 32] {
@@ -1012,25 +996,40 @@ where
             for hash in ancestors {
                 let meta = self
                     .get_block_metadata(&hash)
-                    .ok_or(BlockError::MissingParentHistory)?
-                    .into_owned();
+                    .ok_or(BlockError::MissingParentHistory)?;
                 let block = self
                     .read_block_body(&meta)?
                     .ok_or(BlockError::MissingParentHistory)?;
-                branch_blocks.push((hash, block, meta));
+                branch_blocks.push((hash, block));
             }
         }
 
-        let cursor = self.append_block_body(block)?;
-        let mut new_metadata = validated.metadata;
-        new_metadata.cursor = cursor;
+        self.commit_block(
+            block,
+            validated.metadata,
+            should_adopt,
+            &unwind_hashes,
+            &branch_blocks,
+        )
+    }
+
+    fn commit_block(
+        &mut self,
+        block: &Block,
+        mut metadata: BlockMetadata,
+        should_adopt: bool,
+        unwind_hashes: &[Hash],
+        branch_blocks: &[(Hash, Block)],
+    ) -> Result<(), BlockError> {
+        let block_hash = metadata.hash;
+        metadata.cursor = self.append_block_body(block)?;
         let write_tx = self.db.begin_write().map_err(BlockError::other)?;
         {
             let mut metadata_table = write_tx
                 .open_table(METADATA_TABLE_V2)
                 .map_err(BlockError::other)?;
             metadata_table
-                .insert(block_hash, new_metadata.clone())
+                .insert(block_hash, metadata)
                 .map_err(BlockError::other)?;
             let mut tx_blocks = write_tx
                 .open_multimap_table(TRANSACTION_BLOCKS_TABLE_V2)
@@ -1055,16 +1054,6 @@ where
                     .map_err(BlockError::other)?;
                 for hash in unwind_hashes {
                     self.unwind_canonical_block(
-                        hash,
-                        &mut utxo_set,
-                        &mut address_table,
-                        &mut canonical_tx,
-                        &mut undo_table,
-                    )?;
-                }
-                for (hash, branch_block, _) in &branch_blocks {
-                    self.apply_canonical_block(
-                        branch_block,
                         *hash,
                         &mut utxo_set,
                         &mut address_table,
@@ -1072,14 +1061,20 @@ where
                         &mut undo_table,
                     )?;
                 }
-                self.apply_canonical_block(
-                    block,
-                    block_hash,
-                    &mut utxo_set,
-                    &mut address_table,
-                    &mut canonical_tx,
-                    &mut undo_table,
-                )?;
+                let blocks_to_apply = branch_blocks
+                    .iter()
+                    .map(|(hash, block)| (*hash, block))
+                    .chain(std::iter::once((block_hash, block)));
+                for (hash, block) in blocks_to_apply {
+                    self.apply_canonical_block(
+                        block,
+                        hash,
+                        &mut utxo_set,
+                        &mut address_table,
+                        &mut canonical_tx,
+                        &mut undo_table,
+                    )?;
+                }
                 let mut recovery = write_tx
                     .open_table(RECOVERY_TABLE)
                     .map_err(BlockError::other)?;
@@ -1234,7 +1229,7 @@ where
         {
             return fs.get(cursor.pos as u64, cursor.len).ok().map(Cow::Owned);
         }
-        self.blocks.get(hash).map(Cow::Borrowed)
+        self.blocks.as_ref()?.get(hash).map(Cow::Borrowed)
     }
 }
 
