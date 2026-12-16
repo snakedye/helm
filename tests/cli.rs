@@ -20,8 +20,7 @@ use axum::{
 };
 use const_hex as hex;
 use helm_core::{
-    Hash, Input, NetworkProfile, Output, PublicKey, SecretKey, Transaction, Version, commitment,
-    keypair,
+    Hash, Input, Output, PublicKey, SecretKey, Transaction, Version, commitment, keypair,
     ledger::{OutputEntry, Query},
     sighash,
 };
@@ -36,7 +35,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::{HttpClient, HttpResult, JsonResponse};
+use support::{HttpClient, HttpResult, JsonResponse, node_profile};
 
 /// Output data used by single-key wallets, matching `helm-cli`.
 const DATA: Hash = [0; 32];
@@ -318,7 +317,7 @@ fn funded_node() -> (Node, Wallet) {
         });
     }
     let funded = node.balance(miner.address());
-    let expected = NetworkProfile::pilot().reward(4) * 2;
+    let expected = node_profile().reward(4) * 2;
     assert!(
         funded >= expected,
         "miner should be funded after two blocks, has {funded} (expected at least {expected})"
@@ -363,7 +362,8 @@ fn cli_reports_revised_supply_settlement_and_block() {
     let _guard = exclusive_node();
     let miner = Wallet::new(1);
     let node = Node::start(&miner, false);
-    let profile = NetworkProfile::pilot();
+    let profile = node_profile();
+    let initial_supply = u64::MAX.to_string();
     let genesis = profile.genesis_block();
     let genesis_hash = hex::encode(profile.genesis_hash());
     let genesis_tx_hash = hex::encode(genesis.transactions[0].hash());
@@ -376,11 +376,11 @@ fn cli_reports_revised_supply_settlement_and_block() {
         hex::encode(profile.network_id())
     );
     assert_eq!(field(&info, "Genesis Hash"), genesis_hash);
-    assert_eq!(field(&info, "Initial Supply"), "1000000");
+    assert_eq!(field(&info, "Initial Supply"), initial_supply);
     assert_eq!(field(&info, "Cumulative Work"), "0");
     assert_eq!(field(&info, "Tip Solved Difficulty"), "0");
     assert_eq!(field(&info, "Tip Announced Difficulty"), "4");
-    assert_eq!(field(&info, "Locked Supply"), "1000000");
+    assert_eq!(field(&info, "Locked Supply"), initial_supply);
     assert_eq!(field(&info, "Outside Pool"), "0");
     assert_eq!(field(&info, "Historical Available Supply"), "0");
     assert!(info.contains(&miner.public_hex()));
@@ -388,7 +388,7 @@ fn cli_reports_revised_supply_settlement_and_block() {
     let supply = node.cli(&["supply"]);
     assert_eq!(field(&supply, "Tip Hash"), genesis_hash);
     assert_eq!(field(&supply, "Network Name"), network_name);
-    assert_eq!(field(&supply, "Locked Supply"), "1000000");
+    assert_eq!(field(&supply, "Locked Supply"), initial_supply);
     assert_eq!(field(&supply, "Historical Available Supply"), "0");
 
     let latest = node.cli(&["block", "latest"]);
@@ -396,7 +396,7 @@ fn cli_reports_revised_supply_settlement_and_block() {
     assert_eq!(field(&latest, "Cumulative Work"), "0");
     assert_eq!(field(&latest, "Solved Difficulty"), "0");
     assert_eq!(field(&latest, "Announced Difficulty"), "4");
-    assert_eq!(field(&latest, "Locked Supply"), "1000000");
+    assert_eq!(field(&latest, "Locked Supply"), initial_supply);
 
     let by_hash = node.cli(&["block", &genesis_hash]);
     assert_eq!(field(&by_hash, "Hash"), genesis_hash);
@@ -418,7 +418,7 @@ fn cli_send_to_self_funds_the_miner() {
     let (node, miner) = funded_node();
 
     let funded = node.balance(miner.address());
-    let expected = NetworkProfile::pilot().reward(4) * 2;
+    let expected = node_profile().reward(4) * 2;
     assert!(
         funded >= expected,
         "miner should be funded after two blocks, has {funded} (expected at least {expected})"

@@ -16,8 +16,8 @@ use axum::{
 };
 use const_hex as hex;
 use helm_core::{
-    Block, Hash, Input, NetworkProfile, Output, OutputId, SecretKey, Transaction, Version,
-    commitment, keypair, matches_mask, miner::mining_solution, sighash,
+    Block, Hash, Input, Output, OutputId, SecretKey, Transaction, Version, commitment, keypair,
+    matches_mask, miner::mining_solution, sighash,
 };
 use helm_net::protocol::{
     AddressSummary, BlockSubmission, BlockSubmissionStatus, BlockSummary, DeriveAddressResponse,
@@ -31,7 +31,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::{HttpClient, JsonResponse};
+use support::{HttpClient, JsonResponse, node_profile};
 
 struct Node {
     child: Child,
@@ -355,7 +355,7 @@ fn api_plan_and_broadcast_flow() {
         .get(&format!("/addresses/{}", hex::encode(miner_address)))
         .json()
         .expect("address summary");
-    let expected_balance = NetworkProfile::pilot().reward(4) * 2;
+    let expected_balance = node_profile().reward(4) * 2;
     assert!(
         summary.balance >= expected_balance,
         "miner should be funded, has {} (expected at least {expected_balance})",
@@ -471,7 +471,8 @@ fn api_timeout_returns_json() {
 fn api_revised_supply_settlement_block_and_submission() {
     let network_name = "helm-api-revised-test";
     let node = Node::start(false, &[("HELM_GOSSIP_NAMESPACE", network_name)]);
-    let profile = NetworkProfile::pilot();
+    let profile = node_profile();
+    let initial_supply = u64::MAX.to_string();
     let genesis = profile.genesis_block();
     let genesis_hash = profile.genesis_hash();
     let genesis_tx_hash = genesis.transactions[0].hash();
@@ -480,11 +481,11 @@ fn api_revised_supply_settlement_block_and_submission() {
     assert_eq!(info["network_name"], network_name);
     assert_eq!(info["network_id"], hex::encode(profile.network_id()));
     assert_eq!(info["genesis_hash"], hex::encode(profile.genesis_hash()));
-    assert_eq!(info["initial_supply"], "1000000");
+    assert_eq!(info["initial_supply"], initial_supply);
     assert_eq!(info["cumulative_work"], "0");
     assert_eq!(info["tip_solved_difficulty"], 0);
     assert_eq!(info["tip_announced_difficulty"], 4);
-    assert_eq!(info["locked_supply"], "1000000");
+    assert_eq!(info["locked_supply"], initial_supply);
     assert_eq!(info["outside_pool"], "0");
     assert_eq!(info["historical_available_supply"], "0");
     assert!(info.get("available_supply").is_none());
@@ -496,8 +497,8 @@ fn api_revised_supply_settlement_block_and_submission() {
     assert_eq!(supply.tip_hash, genesis_hash);
     assert_eq!(supply.network_name, network_name);
     assert_eq!(supply.network_id, hex::encode(profile.network_id()));
-    assert_eq!(supply.initial_supply, "1000000");
-    assert_eq!(supply.locked_supply, "1000000");
+    assert_eq!(supply.initial_supply, initial_supply);
+    assert_eq!(supply.locked_supply, initial_supply);
     assert_eq!(supply.outside_pool, "0");
     assert_eq!(supply.historical_available_supply, "0");
     assert_eq!(supply.tip_solved_difficulty, 0);
@@ -511,7 +512,7 @@ fn api_revised_supply_settlement_block_and_submission() {
     assert_eq!(latest["announced_difficulty"], 4);
     let summary: BlockSummary = serde_json::from_value(latest).expect("typed BlockSummary");
     assert_eq!(summary.hash, genesis_hash);
-    assert_eq!(summary.locked_supply, "1000000");
+    assert_eq!(summary.locked_supply, initial_supply);
 
     let body: Block = node
         .get(&format!("/blocks/{}/body", hex::encode(genesis_hash)))
@@ -564,7 +565,7 @@ fn pruned_node_resumes_and_mines_without_a_block_file() {
     let index_path = index_path.to_str().unwrap();
     let node = Node::start_with_block_file(false, &[("HELM_INDEX_DB_PATH", index_path)], false);
 
-    let profile = NetworkProfile::pilot();
+    let profile = node_profile();
     let genesis = profile.genesis_block();
     let reward = profile.reward(4);
     let secret = [8; 32];
@@ -627,7 +628,8 @@ fn pruned_node_resumes_and_mines_without_a_block_file() {
 #[ignore = "end-to-end: spawns a helm node"]
 fn api_branch_switch_updates_settlement_supply_and_orphans() {
     let node = Node::start(false, &[]);
-    let profile = NetworkProfile::pilot();
+    let profile = node_profile();
+    let initial_supply = profile.parameters().initial_supply;
     let genesis = profile.genesis_block();
     let genesis_lead = OutputId::new(genesis.transactions[0].hash(), 0);
     let x_sk = [61u8; 32];
@@ -637,7 +639,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
         profile.parameters().initial_mask,
         genesis_lead,
         &x_sk,
-        999_000,
+        initial_supply - 1_000,
         profile.parameters().initial_mask,
         Output::new_v1(1_000, &x_pk, &[0x11; 32]),
     );
@@ -657,7 +659,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     assert_eq!(info.cumulative_work, "16");
     assert_eq!(info.tip_solved_difficulty, 4);
     assert_eq!(info.tip_announced_difficulty, 4);
-    assert_eq!(info.locked_supply, "999000");
+    assert_eq!(info.locked_supply, (initial_supply - 1_000).to_string());
     assert_eq!(info.outside_pool, "1000");
     assert_eq!(info.historical_available_supply, "1000");
 
@@ -703,7 +705,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
         profile.parameters().initial_mask,
         genesis_lead,
         &y_sk,
-        998_000,
+        initial_supply - 2_000,
         profile.parameters().initial_mask,
         Output::new_v1(2_000, &y_pk, &[0x22; 32]),
     );
@@ -723,7 +725,7 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
         profile.parameters().initial_mask,
         y1_lead,
         &y_sk,
-        997_000,
+        initial_supply - 3_000,
         profile.parameters().initial_mask,
         Output::new_v1(1_000, &y_pk, &[0x33; 32]),
     );
@@ -741,13 +743,13 @@ fn api_branch_switch_updates_settlement_supply_and_orphans() {
     assert_eq!(info.tip_hash, y2_hash);
     assert_eq!(info.tip_height, 2);
     assert_eq!(info.cumulative_work, "32");
-    assert_eq!(info.locked_supply, "997000");
+    assert_eq!(info.locked_supply, (initial_supply - 3_000).to_string());
     assert_eq!(info.outside_pool, "3000");
     assert_eq!(info.historical_available_supply, "3000");
     let supply: SupplyInfo = node.get("/supply").json().expect("switched supply json");
     assert_eq!(supply.tip_hash, y2_hash);
     assert_eq!(supply.cumulative_work, "32");
-    assert_eq!(supply.locked_supply, "997000");
+    assert_eq!(supply.locked_supply, (initial_supply - 3_000).to_string());
     assert_eq!(supply.outside_pool, "3000");
     assert_eq!(supply.historical_available_supply, "3000");
 

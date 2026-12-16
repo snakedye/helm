@@ -1,7 +1,8 @@
 mod api;
 
 use helm_core::{
-    MAX_BLOCK_SIZE, NetworkProfile, Output, ReplayView, SecretKey, TryAsRef, VirtualSize,
+    MAX_BLOCK_SIZE, NetworkProfile, NetworkProfileParams, Output, ReplayView, SecretKey, TryAsRef,
+    VirtualSize,
     ledger::{Indexer, Ledger},
     mask_difficulty, miner,
 };
@@ -30,7 +31,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("HELM node starting...");
 
     let config = Config::from_env()?;
-    let profile = NetworkProfile::pilot();
+    let profile = NetworkProfile::new(NetworkProfileParams {
+        initial_supply: u64::MAX,
+        max_difficulty: 256,
+        reward_cap: 10_000_000,
+        ..*NetworkProfile::pilot().parameters()
+    })?;
     // Create a ledger
     // Index every output, not just the node's own wallet. Address queries are
     // how wallets find their UTXOs; restricting the index to the node's key

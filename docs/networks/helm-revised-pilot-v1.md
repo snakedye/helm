@@ -2,9 +2,9 @@
 
 This document publishes the consensus parameters, pinned Genesis, network
 identity, Reward Curve, script-visible supply semantics, and target experiment
-workload for the revised HELM network. The `helm` binary selects its Network
-Profile in [`src/main.rs`](../../src/main.rs) by calling
-[`NetworkProfile::pilot()`](../../helm-core/src/network.rs).
+workload for the pilot network. Select `NetworkProfile::pilot()` in `src/main.rs`
+and rebuild `helm` to run this profile.
+[Pilot definition](../../helm-core/src/network.rs) · [Node startup](../../src/main.rs)
 
 ## Profile parameters
 
@@ -191,8 +191,8 @@ validation and propagation timings separately.
 
 ## Running a revised node
 
-Nodes require fresh or matching revised storage. Start a full node on the
-published pilot with the following settings.
+Nodes require fresh or matching revised storage. Build `helm` with
+`NetworkProfile::pilot()` and start a full node with the following settings.
 
 ```bash
 HELM_GOSSIP_NAMESPACE=helm-exp-pilot \

@@ -57,11 +57,11 @@ UTXO Set and Block Metadata across restarts. Pruned nodes validate extensions
 of the current Tip. Serving Block bodies and switching forks require a full
 store. Use fresh storage and resync to build a full store from a pruned node.
 
-The node binary uses the published `helm-revised-pilot-v1` Network Profile
-defined in Rust. Build a node with different profile parameters to run a
-different network. Use fresh paths for a new network and matching storage
-to resume a Ledger. See
-[docs/networks/helm-revised-pilot-v1.md](./docs/networks/helm-revised-pilot-v1.md).
+The default Network Profile in `src/main.rs` starts with `u64::MAX` supply,
+sets the Reward Curve cap to 10,000,000, and allows the full 256-bit Mask
+Difficulty range. Use fresh storage paths to start this network. To run the
+published pilot, build the node with `NetworkProfile::pilot()`.
+[Published pilot profile](./docs/networks/helm-revised-pilot-v1.md)
 
 Set `HELM_GOSSIP_NAMESPACE` if you need a separate gossip topic on the same
 profile. Set `HELM_MINING_ENABLED=true` to start the node miner.

@@ -1595,12 +1595,11 @@ async fn signed_branch_switch_scripts_mempool_replay_and_restart() {
 async fn rejected_startup_profile_storage_and_cross_profile_peer_data() {
     let temp = tempfile::tempdir().unwrap();
 
-    // Mismatched revised storage fails with actionable fresh-path guidance.
+    // Storage from the published pilot is rejected by the default node binary.
     let profile = NetworkProfile::pilot();
     let db_path = temp.path().join("mismatch.db");
-    let alternate = custom_profile(1_000_000, bits_mask(4), 16, 1, 100_000, 61, 64);
-    let mut db = RedbIndexer::open_experimental(&db_path, &alternate).unwrap();
-    db.add_block(&alternate.genesis_block()).unwrap();
+    let mut db = RedbIndexer::open_experimental(&db_path, &profile).unwrap();
+    db.add_block(&profile.genesis_block()).unwrap();
     drop(db);
     let mut command = Command::new(env!("CARGO_BIN_EXE_helm"));
     command
