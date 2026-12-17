@@ -13,6 +13,45 @@ See [deployment and recovery](docs/operations.md) before running a public node.
 
 ## Run a local node
 
+The Docker image is the recommended way to run a node locally. It needs no Rust
+toolchain and stores the ledger under `/home/helm`. [Build from
+source](#build-from-source) when you need `helm-cli` or want to change the code.
+
+### Docker image (recommended)
+
+[`compose.yaml`](compose.yaml) runs the node from the local `.env`. Create
+`.env` from [`.env.template`](.env.template) if it does not exist, then set
+`HELM_SECRET_KEY` to the output of `openssl rand -hex 32`.
+
+```sh
+docker compose up -d --build
+docker compose logs -f helm-node
+```
+
+Compose reads `.env` and passes every `HELM_*` setting to the container. It
+maps `HELM_API_PORT` (3000 in the template) and `HELM_P2P_PORT` (9000) from the
+same file. The container needs `HELM_API_BIND=0.0.0.0` to accept traffic from
+the published port, so compose overrides the template's loopback value; the
+host mapping still binds the API to `127.0.0.1`. Other containers on the same
+network reach the API too, so treat them as trusted.
+
+The `helm-data` volume is mounted at `/home/helm`, so the relative
+`HELM_INDEX_DB_PATH` and `HELM_BLOCK_FILE` paths in `.env` stay inside the
+volume and survive `docker compose up -d` and `docker compose down`. The image
+carries the `helm` binary alone, so query the HTTP API from the host, or build
+the CLI and point it at the API port.
+
+```sh
+curl -s http://127.0.0.1:3000/info
+curl -s http://127.0.0.1:3000/supply
+curl -s http://127.0.0.1:3000/blocks/latest
+```
+
+Set `HELM_API_PORT` in `.env` to change the API port, and run
+`docker compose up -d` after editing `.env` to apply the change.
+
+### Build from source
+
 Install stable Rust, Cargo and a C toolchain. The CLI also needs the native
 TLS development libraries (on Debian, `pkg-config` and `libssl-dev`).
 Run these commands in a fresh checkout. The example keeps the node key in a
@@ -38,13 +77,15 @@ In a second terminal, check the Network Identity and Tip.
 ./target/release/helm-cli http://127.0.0.1:3000 block latest
 ```
 
-An isolated node stays at Height zero until it receives or mines a Block.
-To mine locally, restart with `HELM_MINING_ENABLED=true` and
-`HELM_MINING_LAZY=false`. The default lazy miner waits for Transactions.
+An isolated node stays at Height zero until it receives or mines a Block. To
+mine locally, restart the source node with `HELM_MINING_ENABLED=true` and
+`HELM_MINING_LAZY=false`, or set those values in `.env` and run
+`docker compose up -d`. The default lazy miner waits for Transactions.
 
-The node reads [`.env`](.env.template) in its working directory. Process
-variables override file values. **The HTTP API has no built-in authentication
-or TLS.** Keep it on loopback. `GET /openapi.json` lists the routes and schemas.
+The source node reads [`.env`](.env.template) in its working directory, and
+process variables override file values. Compose passes the repository `.env`
+to the container directly. **The HTTP API has no built-in authentication or
+TLS.** Keep it on loopback. `GET /openapi.json` lists the routes and schemas.
 
 ## Develop
 
