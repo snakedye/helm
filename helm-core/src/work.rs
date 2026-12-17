@@ -179,7 +179,7 @@ impl CumulativeWork {
             return Err(WorkError::Overflow);
         }
         let mut bytes = [0; 32];
-        for (limb, chunk) in self.0.iter().zip(bytes.chunks_exact_mut(8)) {
+        for (limb, chunk) in self.0.iter().zip(bytes.as_chunks_mut::<8>().0) {
             chunk.copy_from_slice(&limb.to_le_bytes());
         }
         Ok(U256::from_le_bytes(bytes))

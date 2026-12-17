@@ -3,6 +3,8 @@ name: Build and push Docker image to CEDILLE registry
 on:
   push:
     tags: [ v* ]
+  pull_request:
+    branches: [ releases/* ]
   workflow_dispatch:
 
 permissions:
@@ -11,8 +13,7 @@ permissions:
 
 jobs:
   build-and-push:
-    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
-    uses: clubcedille/cedille-workflows/.github/workflows/external-build-push-ghcr.yaml@e3e2c70d79f653834372bdccecba7e88dcffb932
+    uses: clubcedille/cedille-workflows/.github/workflows/external-build-push-ghcr.yaml@master
     with:
       container-name: byzantium-helm
       context: .

@@ -1,3 +1,8 @@
+// `libp2p-swarm-derive` 0.36 generates delegation calls for the uninhabited
+// connection-handler events of `gossipsub` and `mdns`; rustc 1.100 flags those
+// unreachable calls as warnings.
+#![allow(unreachable_code)]
+
 use crate::protocol::{SyncRequest, SyncResponse};
 use libp2p::{
     gossipsub, mdns, request_response,
