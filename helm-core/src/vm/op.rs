@@ -8,7 +8,7 @@
 /// Opcode constants are collected in this submodule so they are grouped and
 /// can be managed independently of the `Op` type.
 pub mod r#const {
-    //! Raw opcode byte values.
+    // Raw opcode byte values.
 
     // Stack Manipulation
     pub const OP_FALSE: u8 = 0x00; // Pushes the byte 0 (decoded as `OP_PUSH_BYTE 0`).
@@ -26,21 +26,21 @@ pub mod r#const {
     pub const OP_SELF_AMT: u8 = 0x20; // Pushes the amount of the UTXO being spent.
     pub const OP_SELF_DATA: u8 = 0x21; // Pushes the 32-byte Output Data of the UTXO being spent.
     pub const OP_SELF_COMM: u8 = 0x22; // Pushes the commitment of the UTXO being spent.
-    pub const OP_OUT_AMT: u8 = 0x23; // Pops a U8 index, pushes the amount of Output[index].
-    pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of Output[index].
-    pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of Output[index].
+    pub const OP_OUT_AMT: u8 = 0x23; // Pops a U8 index, pushes the amount of `Output[index]`.
+    pub const OP_OUT_DATA: u8 = 0x24; // Pops a U8 index, pushes the 32-byte Output Data of `Output[index]`.
+    pub const OP_OUT_COMM: u8 = 0x25; // Pops a U8 index, pushes the commitment of `Output[index]`.
     pub const OP_OUT_COUNT: u8 = 0x26; // Pushes the number of outputs in the transaction as a U32.
     pub const OP_SELF_VERSION: u8 = 0x27; // Pushes the version of the UTXO being spent as a U8.
-    pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of Output[index] as a U8.
-    pub const OP_LOCK_VERSION: u8 = 0x29; // Macro: expands to [OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]. Pops a U8 index; fails unless Output[index] has the spent UTXO's version. Leaves a U8(0) on success.
+    pub const OP_OUT_VERSION: u8 = 0x28; // Pops a U8 index, pushes the version of `Output[index]` as a U8.
+    pub const OP_LOCK_VERSION: u8 = 0x29; // Macro: expands to [OP_OUT_VERSION, OP_SELF_VERSION, OP_EQUAL, OP_VERIFY]. Pops a U8 index; fails unless `Output[index]` has the spent UTXO's version. Leaves a U8(0) on success.
 
     // Sighash Operations
     pub const OP_SIGHASH_ALL: u8 = 0x30; // Pushes the sighash for all inputs and outputs onto the stack.
     pub const OP_SIGHASH_OUT: u8 = 0x31; // Pushes the sighash for only the outputs onto the stack.
 
     // Blockchain State
-    pub const OP_PUSH_SUPPLY: u8 = 0x40; // Pushes the available supply recorded at the indexer's tip.
-    pub const OP_SELF_SUPPLY: u8 = 0x43; // Push the supply of the UTXO being spent onto the stack.
+    pub const OP_PUSH_SUPPLY: u8 = 0x40; // Pushes the value outside the Mint Pool at the validation context Block.
+    pub const OP_SELF_SUPPLY: u8 = 0x43; // Pushes the value outside the Mint Pool at the Block that created the spent Output.
     pub const OP_PUSH_HEIGHT: u8 = 0x41; // Pushes the height of the indexer's tip, not of the block being validated.
     pub const OP_SELF_HEIGHT: u8 = 0x42; // Pushes the block height of the UTXO onto the stack.
 
@@ -116,22 +116,22 @@ pub enum Op<'a> {
     SelfComm,
     /// Pushes the version of the UTXO being spent as a `U8`.
     SelfVersion,
-    /// Pops a `U8` index, pushes Amount of Output[index].
+    /// Pops a `U8` index, pushes Amount of `Output[index]`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutAmt,
-    /// Pops a `U8` index, pushes the 32-byte Output Data of Output[index].
+    /// Pops a `U8` index, pushes the 32-byte Output Data of `Output[index]`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutData,
-    /// Pops a `U8` index, pushes Commitment of Output[index].
+    /// Pops a `U8` index, pushes Commitment of `Output[index]`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
     OutComm,
-    /// Pops a `U8` index, pushes the version of Output[index] as a `U8`.
+    /// Pops a `U8` index, pushes the version of `Output[index]` as a `U8`.
     ///
     /// The index is taken from the stack at runtime; the opcode itself carries
     /// no immediate operand.
@@ -139,9 +139,9 @@ pub enum Op<'a> {
     /// Pushes the number of outputs in the transaction as a `U32`.
     OutCount,
     // `OP_LOCK_VERSION` is a scanner macro, not an `Op`.
-    /// Pushes the available supply recorded at the indexer's tip.
+    /// Pushes the value outside the Mint Pool at the candidate parent or canonical Tip.
     Supply,
-    /// Pushes the supply of the UTXO being spent onto the stack.
+    /// Pushes the value outside the Mint Pool at the Block that created the spent Output.
     SelfSupply,
     /// Pushes the height of the indexer's tip, not of the block being validated.
     Height,

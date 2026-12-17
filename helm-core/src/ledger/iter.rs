@@ -59,7 +59,6 @@ mod tests {
         block::BlockError,
         ledger::{IndexerExt, LedgerExt, OutputId, Query},
     };
-    use ethnum::U256;
     use std::collections::HashMap;
 
     const GENESIS: Hash = [10; 32];
@@ -104,9 +103,18 @@ mod tests {
             hash,
             prev_block_hash,
             height,
-            available_supply: 0,
+            outside_pool: 0,
             lead_output: OutputId::new([0; 32], 0),
-            cumulative_work: U256::MIN,
+            cumulative_work: crate::CumulativeWork::ZERO,
+            work_credit: crate::CumulativeWork::ZERO,
+            solved_difficulty: 0,
+            announced_difficulty: 0,
+            locked_supply: 0,
+            historical_available_supply: 0,
+            net_issuance: 0,
+            net_replenishment: 0,
+            fees: 0,
+            ordinary_mining_inputs: 0,
             merkle_root: [0; 32],
             cursor: None,
         }

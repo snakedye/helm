@@ -44,12 +44,6 @@ Binding the work to the **Merkle Root** directly would create a circular depende
 - **Relayers can no longer swap the body.** Any change to `tx_1..n` changes `R̃` and invalidates the **Proof of Work**.
 - **The wire format doesn't change.** `Block`, `BlockHeader`, `Transaction`, `Input`, and `Output` keep their fields and encodings. The **LUTXO** keeps its meaning: `data` is the next **Mask** and `commitment` is the **Nonce**. ADR 0002's positional rules are unchanged and become load-bearing for the proof: the **Mining Transaction** must be leaf 0.
 - **Hashing cost per attempt doesn't change.** Blake2s uses 64-byte blocks. The old input (96 bytes) and the new one (128 bytes) both take two compressions. The first block, `H(B_{n-1}) ‖ pk`, is fixed for a given parent and miner, so it can be computed once, leaving one compression per **Nonce** attempt in both cases. That holds only while the **Nonce** stays last.
-- **Template changes become real work, as in Bitcoin.** Refreshing the **Transaction** set or **Fees** means recomputing `R̃` and restarting the search. The node in `src/main.rs` already selects **Transactions** before mining, so only the call into `build_mining_tx` changes.
-- **It's a consensus change.** Nodes on the old rule reject new **Blocks** and the reverse. Gate the new rule on `Block.version = 1`: `version = 0` keeps the old **Mining Solution** and `version = 1` uses the **Mining Root**. Alternatively, start a new **Genesis Block** if no existing chain needs to be kept.
-- **Code that changes:**
-  - `helm-core/src/block.rs`: `merkle_root` builds the tree from leaf hashes instead of `&[Transaction]`; add `Block::mining_root()`; `Block::verify` passes it to `mining_solution`.
-  - `helm-core/src/transaction.rs`: add the **Mining Template Hash**.
-  - `helm-core/src/miner.rs`: `mining_solution` takes `R̃`; `build_mining_tx` takes the hashes of the other **Transactions** in the **Block**.
-  - `src/main.rs`: pass the selected **Transactions**' hashes when mining.
-- **Docs:** when accepted, update `WHITEPAPER.md` §4.1.1 and the **Mining Solution** and **Nonce** entries in `GLOSSARY.md`, and add **Mining Root** and **Mining Template Hash** to the glossary.
+- **Template changes become real work, as in Bitcoin.** Refreshing the **Transaction** set or **Fees** means recomputing `R̃` and restarting the search. The node in `src/main.rs` already selects **Transactions** before mining, then prepares a template bound to those Transactions.
+- **Activation.** [ADR 0013](0013-native-proof-of-work-with-a-fixed-lutxo-covenant.md) selects a fresh Genesis and Version 1 exclusively. See the [protocol](../../WHITEPAPER.md#chained-mask-proof-of-work).
 - **Out of scope:** binding makes each variant cost about `2^Difficulty`. Miners choose the next **Mask**, so at very low **Difficulty** equivocation stays cheap. That is a question for the **Mask** and fork-choice rules, not for binding.

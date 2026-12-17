@@ -2,7 +2,7 @@
 //! error-body finalizer.
 
 use super::ApiError;
-use super::dto::{ApiErrorBody, StructuredBody};
+use super::dto::ApiErrorBody;
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{HeaderValue, StatusCode, header},
@@ -51,7 +51,7 @@ impl RateLimiter {
         }
 
         self.checks = self.checks.wrapping_add(1);
-        if self.checks % SWEEP_EVERY == 0 {
+        if self.checks.is_multiple_of(SWEEP_EVERY) {
             self.windows
                 .retain(|_, window| now.duration_since(window.last_seen) < SWEEP_AFTER);
         }
@@ -172,10 +172,6 @@ pub async fn error_body(req: Request, next: Next) -> Response {
         .unwrap_or_default();
 
     let response = next.run(req).await;
-    if response.extensions().get::<StructuredBody>().is_some() {
-        return response;
-    }
-
     if let Some(body) = response.extensions().get::<ApiErrorBody>().cloned() {
         let mut body = body;
         body.request_id = request_id;

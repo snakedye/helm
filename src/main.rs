@@ -1,20 +1,20 @@
 mod api;
-mod indexer;
 
 use helm_core::{
-    Block, MAX_BLOCK_SIZE, Output, SecretKey, Transaction, Version, VirtualSize,
-    ledger::{Indexer, Query},
-    miner,
+    MAX_BLOCK_SIZE, NetworkProfile, Output, ReplayView, SecretKey, VirtualSize, ledger::Indexer,
+    mask_difficulty, miner,
 };
 use helm_db::{FileStore, RedbIndexer};
 use helm_net::{
     ApiConfig, Config, HelmNode, RpcClient, SyncHandle,
     mempool::{MempoolConfig, SimpleMempool, fee_rate_cmp},
-    protocol::NodeStatus,
 };
-use indexer::NodeStore;
 use rand::{TryRngCore, rngs::OsRng};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tracing::{Level, debug, error, info};
 
 #[tokio::main]
@@ -28,58 +28,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("HELM node starting...");
 
-    // Create a config
     let config = Config::from_env()?;
-    let public_key = config.public_key();
+    let profile = NetworkProfile::default();
 
-    // Create a ledger
-    // Index every output, not just the node's own wallet. Address queries are
-    // how wallets find their UTXOs; restricting the index to the node's key
-    // makes those outputs invisible to clients.
-    let mut indexer = config
-        .index_db_path()
-        .map(RedbIndexer::from)
-        .unwrap_or_default()
-        .with_scanner(|_| true);
-
-    // Store the public key in the recovery table
-    indexer.store("public_key", public_key)?;
-
-    // A persisted marker means a fork was refused before a restart.
-    let needs_reindex = indexer.needs_reindex();
-    if needs_reindex {
-        error!(
-            "Node is quarantined (needs reindex): delete HELM_INDEX_DB_PATH and restart to resync from peers"
-        );
-    }
-
-    // Build coinbase (genesis) block
-    let mask = [0_u8; 32];
-
-    let coinbase_tx = Transaction {
-        inputs: vec![], // coinbase has no inputs
-        outputs: vec![Output::new_v0(u64::MAX, &mask, &[0; 32])],
+    // Address queries must include every wallet.
+    let indexer = match config.index_db_path() {
+        Some(path) => RedbIndexer::open(path, &profile)?,
+        None => RedbIndexer::in_memory(&profile)?,
     };
-    let mut genesis_block = Block::new(Version::ZERO, [0u8; 32]);
-    genesis_block.transactions.push(coinbase_tx);
-    let genesis_block_hash = genesis_block.header().hash();
+    let block_store = config.block_file_path().map(FileStore::new).transpose()?;
+    let mut indexer = indexer.with_scanner(|_| true).with_block_store(block_store);
 
-    // Add genesis block to ledger. Genesis bootstrap runs before the node
-    // exists; all runtime block paths go through HelmNode::accept_block.
-    if indexer.add_block(&genesis_block).is_ok() {
+    // Reconcile a full store from retained Blocks before serving requests.
+    indexer.reconcile()?;
+
+    let genesis_block_hash = profile.genesis_hash();
+    if indexer.get_tip().is_none() {
+        indexer.add_block(&profile.genesis_block()).map_err(|err| {
+            format!(
+                "failed to add pinned genesis {}: {err}",
+                const_hex::encode(genesis_block_hash)
+            )
+        })?;
         info!(
             hash = %const_hex::encode(genesis_block_hash),
-            "Added genesis block",
+            network_id = %const_hex::encode(profile.network_id()),
+            gossip_namespace = ?config.gossip_namespace,
+            "Added pinned genesis block",
+        );
+    } else {
+        if indexer
+            .get_block_metadata(&profile.genesis_hash())
+            .is_none()
+        {
+            return Err(format!(
+                "storage_profile_mismatch: stored ledger does not contain pinned genesis {} for network {}; use fresh storage paths",
+                const_hex::encode(profile.genesis_hash()),
+                const_hex::encode(profile.network_id())
+            )
+            .into());
+        }
+        info!(
+            hash = %const_hex::encode(profile.genesis_hash()),
+            network_id = %const_hex::encode(profile.network_id()),
+            gossip_namespace = ?config.gossip_namespace,
+            "Resumed ledger",
         );
     }
 
-    // Select the node store
-    let ledger = match config.block_file_path() {
-        Some(path) => NodeStore::Full(indexer.with_fs(FileStore::new(path)?)),
-        None => NodeStore::Pruned(indexer),
-    };
-
-    // Create a mempool
     let mempool = SimpleMempool::new(MempoolConfig {
         min_relay_fee_rate: config.min_relay_fee_rate,
     });
@@ -92,87 +88,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_body_bytes: config.api_max_body_bytes,
         timeout_secs: config.api_timeout_secs,
     };
+    let api_addr = SocketAddr::from((api_config.bind, api_config.port));
+    let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
+    info!(address = %api_listener.local_addr()?, "Starting HTTP API");
 
-    // Create the EuppNode (do not block the current task yet)
-    let node = HelmNode::new(config.clone(), ledger, mempool).with_reindex_required(needs_reindex);
+    let node = HelmNode::new(config.clone(), profile.clone(), indexer, mempool);
     let sync_handle = node.sync_handle();
+    let indexer_handle = node.indexer_handle();
 
-    // Run the node in the current task. If it returns an error, log it.
-    if let Err(e) = node
-        .run(move |rpc_client| {
-            // Build the Axum router using the `api` module (routes wired to RpcClient).
-            // Wrap the RpcClient in an Arc and hand it to the router creator.
-            let app = api::router(rpc_client.clone(), api_config.clone());
+    let (ready, client) = tokio::sync::oneshot::channel();
+    let network = node.run(move |rpc| {
+        let _ = ready.send(rpc);
+    });
+    let services = async move {
+        let rpc_client = client.await?;
+        if let Some(multiaddr) = config.bootstrap_multiaddr.as_deref()
+            && let Err(err) = rpc_client.dial(multiaddr).await
+        {
+            error!(?err, multiaddr, "bootstrap dial failed");
+        }
+        if config.mining_enabled {
+            tokio::spawn(mining_loop(
+                sync_handle,
+                config.secret_key(),
+                rpc_client.clone(),
+                indexer_handle,
+                profile,
+                config.lazy,
+            ));
+        }
 
-            let addr = SocketAddr::from((api_config.bind, api_config.port));
-            info!(address = %addr, "Starting HTTP API");
+        let app = api::router(rpc_client, api_config);
+        axum::serve(
+            api_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+        Ok(())
+    };
 
-            let rpc_client_clone = rpc_client.clone();
-            let bootstrap_multiaddr = config.bootstrap_multiaddr.clone();
-
-            // Spawn the HTTP server as a background task, and run the node in the main task.
-            tokio::spawn(async move {
-                if let Some(multiaddr) = bootstrap_multiaddr.as_deref() {
-                    rpc_client_clone.dial(multiaddr).await.unwrap();
-                }
-                let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await
-                .unwrap()
-            });
-
-            // Launch mining loop if difficulty is set.
-            if let Some(difficulty) = config.difficulty {
-                let secret_key = config.secret_key();
-                tokio::spawn(mining_loop(
-                    sync_handle,
-                    secret_key,
-                    rpc_client,
-                    difficulty,
-                    config.lazy,
-                ));
-            }
-        })
-        .await
-    {
-        error!(?e, "Node error");
+    // Keep the network and HTTP server under one supervisor. The node applies
+    // a Block synchronously, so cancellation cannot interrupt a commit.
+    tokio::select! {
+        result = network => result,
+        result = services => result,
+        result = shutdown_signal() => {
+            result?;
+            info!("Stopping HELM node");
+            Ok(())
+        }
     }
-
-    Ok(())
 }
 
-/// Set the first `n` bits of a 32-byte array to 1.
-/// Bits are filled starting from byte index 0, LSB-first within each byte.
-fn set_n_bits(arr: &mut [u8; 32], n: usize) {
-    let full_bytes = n / 8;
-    let remaining_bits = n % 8;
-
-    arr[..full_bytes.min(32)].fill(0xFF);
-
-    if remaining_bits > 0 && full_bytes < 32 {
-        arr[full_bytes] |= (1u8 << remaining_bits) - 1;
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
     }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 /// Conservative upper bound on the virtual size of the mining transaction plus
 /// the block header. Used to reserve space before selecting mempool transactions.
 const MINING_TX_RESERVE: usize = 260;
 
-/// Mine a block with the given difficulty.
-async fn mining_loop(
+/// Mine template Blocks, refreshing the template every iteration.
+async fn mining_loop<I>(
     sync: SyncHandle,
     secret_key: SecretKey,
     rpc_client: RpcClient,
-    difficulty: usize,
+    indexer: Arc<RwLock<I>>,
+    profile: NetworkProfile,
     lazy: bool,
-) {
-    let mut mask = [0_u8; 32];
-    set_n_bits(&mut mask, difficulty);
-
-    // Larger batch size for more mining attempts per iteration
+) where
+    I: Indexer + Send + Sync + 'static,
+{
+    let node_pk = helm_core::keypair(&secret_key).verifying_key().to_bytes();
     const BATCH_SIZE: u64 = 10_000;
 
     loop {
@@ -181,88 +178,138 @@ async fn mining_loop(
             debug!("Node is syncing; skipping mining iteration");
             continue;
         }
-        let Ok(info) = rpc_client.get_node_info().await else {
+        let Ok(mut entries) = rpc_client.get_mempool().await else {
             continue;
         };
-        if info.status == NodeStatus::Quarantined {
-            debug!("Node requires reindex; skipping mining iteration");
+        if lazy && entries.is_empty() {
+            debug!("Mempool is empty; skipping mining iteration");
             continue;
         }
-        if let Ok(mut entries) = rpc_client.get_mempool().await {
-            if lazy && entries.is_empty() {
-                debug!("Mempool is empty; skipping mining iteration");
+        // Highest fee rate first, tie-broken by transaction hash.
+        entries.sort_by(|a, b| {
+            fee_rate_cmp(
+                a.fee,
+                a.transaction.vsize() as u64,
+                b.fee,
+                b.transaction.vsize() as u64,
+            )
+            .reverse()
+            .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
+        });
+        let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
+        let mut selected = Vec::new();
+        let mut fees = 0_u128;
+        for entry in entries {
+            let tx_vsize = entry.transaction.vsize();
+            if tx_vsize > remaining {
                 continue;
             }
-            // Highest fee rate first, tie-broken by transaction hash.
-            entries.sort_by(|a, b| {
-                fee_rate_cmp(
-                    a.fee,
-                    a.transaction.vsize() as u64,
-                    b.fee,
-                    b.transaction.vsize() as u64,
-                )
-                .reverse()
-                .then_with(|| a.transaction.hash().cmp(&b.transaction.hash()))
-            });
-            if let Ok(block_summary) = rpc_client.get_block_by_hash(info.tip_hash).await {
-                if let Ok(outputs) = rpc_client
-                    .get_outputs(Query::TransactionID(block_summary.lead_tx_hash))
-                    .await
-                {
-                    // Select transactions and total their fees before mining, so
-                    // the miner output can claim the reward and the fees together.
-                    let mut remaining = MAX_BLOCK_SIZE.saturating_sub(MINING_TX_RESERVE);
-                    let mut selected = Vec::new();
-                    let mut fees = 0u64;
-                    for entry in entries {
-                        let tx_vsize = entry.transaction.vsize();
-                        if tx_vsize > remaining {
-                            break;
-                        }
-                        remaining -= tx_vsize;
-                        fees = fees.saturating_add(entry.fee);
-                        selected.push(entry.transaction);
-                    }
+            let Some(next_fees) = fees.checked_add(entry.fee as u128) else {
+                continue;
+            };
+            remaining -= tx_vsize;
+            fees = next_fees;
+            selected.push(entry.transaction);
+        }
+        if lazy && selected.is_empty() {
+            debug!("No mempool transactions fit; skipping mining iteration");
+            continue;
+        }
 
-                    if lazy && selected.is_empty() {
-                        debug!("No mempool transactions fit; skipping mining iteration");
-                        continue;
-                    }
+        let (parent_hash, view, parent_amount, parent_mask) = {
+            let Ok(guard) = indexer.read() else {
+                continue;
+            };
+            let Some(parent_hash) = guard.get_tip() else {
+                continue;
+            };
+            // Only the selected Inputs and their creators are needed to mine on the Tip.
+            let inputs = selected
+                .iter()
+                .flat_map(|tx| tx.inputs.iter().map(|input| input.output_id()));
+            let Some(view) = ReplayView::from_tip(&*guard, inputs) else {
+                continue;
+            };
+            let Some(parent_lutxo) = view.get_output(&view.metadata().lead_output) else {
+                debug!("parent LUTXO missing");
+                continue;
+            };
+            let Some(parent_mask) = parent_lutxo.mask().copied() else {
+                debug!("parent LUTXO is not Version 0");
+                continue;
+            };
+            (parent_hash, view, parent_lutxo.amount(), parent_mask)
+        };
 
-                    let transaction_hashes =
-                        selected.iter().map(Transaction::hash).collect::<Vec<_>>();
-                    let prev_block_hash = block_summary.hash;
-                    let lead_tx_hash = block_summary.lead_tx_hash;
-                    let lead_output = outputs[0].output;
-                    let start = OsRng.try_next_u64().unwrap();
+        let next_mask = parent_mask;
+        let solved_difficulty = mask_difficulty(&parent_mask);
+        let Ok(solved_difficulty) = u16::try_from(solved_difficulty) else {
+            continue;
+        };
+        let permitted = profile.reward(solved_difficulty).min(parent_amount);
+        let Some(next_pool_amount) = parent_amount.checked_sub(permitted) else {
+            continue;
+        };
+        let Some(total_value) = (parent_amount as u128).checked_add(fees) else {
+            continue;
+        };
+        let Some(remainder) = total_value.checked_sub(next_pool_amount as u128) else {
+            continue;
+        };
+        let payout_outputs = if remainder == 0 {
+            Vec::new()
+        } else {
+            let Ok(amount) = u64::try_from(remainder) else {
+                continue;
+            };
+            vec![Output::new_v1(amount, &node_pk, &[0; 32])]
+        };
+        let prepared = match miner::prepare_mining_template(
+            &view,
+            &profile,
+            &secret_key,
+            miner::MiningTemplateRequest {
+                parent_hash,
+                next_mask,
+                next_pool_amount,
+                ordinary_inputs: Vec::new(),
+                payout_outputs,
+                extra_transactions: selected,
+            },
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                debug!(?err, "template rejected");
+                continue;
+            }
+        };
 
-                    let result = tokio::task::spawn_blocking(move || {
-                        miner::build_mining_tx(
-                            &secret_key,
-                            &prev_block_hash,
-                            &lead_tx_hash,
-                            &lead_output,
-                            fees,
-                            Some(&mask),
-                            &transaction_hashes,
-                            start..start.saturating_add(BATCH_SIZE),
-                        )
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-
-                    if let Some(mining_tx) = result {
-                        let mut block = Block::new(Version::ONE, prev_block_hash);
-                        block.transactions.push(mining_tx);
-                        block.transactions.extend(selected);
-
-                        if let Err(err) = rpc_client.broadcast_block(block).await {
-                            error!(?err, "Failed to send block");
-                        }
-                    }
+        let start = OsRng.try_next_u64().unwrap_or(0);
+        let Ok((prepared, nonce)) = tokio::task::spawn_blocking(move || {
+            let nonce =
+                miner::find_template_nonce(&prepared, start..start.saturating_add(BATCH_SIZE));
+            (prepared, nonce)
+        })
+        .await
+        else {
+            continue;
+        };
+        let Some(nonce) = nonce else {
+            debug!("no Nonce found in search range; refreshing template");
+            continue;
+        };
+        let current_tip = indexer.read().ok().and_then(|guard| guard.get_tip());
+        if current_tip != Some(parent_hash) {
+            debug!("template became stale after Tip change");
+            continue;
+        }
+        match miner::finalize_template_block(prepared, nonce, &parent_hash) {
+            Ok(block) => {
+                if let Err(err) = rpc_client.broadcast_block(block).await {
+                    error!(?err, "Failed to send block");
                 }
             }
+            Err(err) => debug!(?err, "template finalization failed"),
         }
 
         tokio::task::yield_now().await;

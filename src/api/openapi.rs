@@ -1,4 +1,4 @@
-//! OpenAPI document for the Stage 1 wallet API.
+//! OpenAPI document for the wallet API.
 //!
 //! The document is assembled here so route registration and the published
 //! contract stay in one place. DTO shapes are generated from the `ToSchema`
@@ -29,6 +29,11 @@ fn components() -> Components {
         .schema_from::<MempoolStats>()
         .schema_from::<NodeStatus>()
         .schema_from::<NodeInfo>()
+        .schema_from::<BlockSummary>()
+        .schema_from::<TransactionSettlement>()
+        .schema_from::<SupplyInfo>()
+        .schema_from::<BlockSubmissionStatus>()
+        .schema_from::<BlockSubmission>()
         .schema_from::<AddressSummary>()
         .schema_from::<DialPeerRequest>()
         .schema_from::<AddOutcome>()
@@ -40,7 +45,7 @@ fn components() -> Components {
         .build()
 }
 
-/// Every Stage 1 route. Token authentication is deferred (ADR 0007), so no
+/// Wallet routes. Token authentication is deferred (ADR 0007), so no
 /// `securitySchemes` entry is published.
 pub fn document() -> OpenApi {
     let mut document: OpenApi = serde_json::from_value(json!({
@@ -53,8 +58,10 @@ pub fn document() -> OpenApi {
         "paths": {
             "/": { "get": { "summary": "Welcome message", "responses": {} } },
             "/info": { "get": { "summary": "Node info and health", "responses": {} } },
+            "/supply": { "get": { "summary": "Canonical supply and Mint Pool snapshot", "responses": {} } },
             "/transactions/{hash}/confirmations": { "get": { "summary": "Transaction confirmations", "responses": {} } },
             "/transactions/{hash}/block": { "get": { "summary": "Containing block", "responses": {} } },
+            "/transactions/{hash}/settlement": { "get": { "summary": "Canonical transaction settlement", "responses": {} } },
             "/transactions/{hash}/status": { "get": { "summary": "Transaction status", "responses": {} } },
             "/transactions/{hash}/outputs": { "get": { "summary": "Unspent transaction outputs", "responses": {} } },
             "/transactions/{hash}": { "get": { "summary": "Transaction details", "responses": {} } },
@@ -70,7 +77,9 @@ pub fn document() -> OpenApi {
             "/addresses": { "post": { "summary": "Derive an address", "responses": {} } },
             "/addresses/{address}": { "get": { "summary": "Address balance summary", "responses": {} } },
             "/addresses/{address}/utxos": { "get": { "summary": "Address UTXOs", "responses": {} } },
+            "/blocks": { "post": { "summary": "Submit a candidate block", "responses": {} } },
             "/blocks/latest": { "get": { "summary": "Latest block", "responses": {} } },
+            "/blocks/{hash}/body": { "get": { "summary": "Full block body", "responses": {} } },
             "/blocks/{hash}": { "get": { "summary": "Block by hash", "responses": {} } },
             "/peers": { "get": { "summary": "Connected peers", "responses": {} } },
             "/peers/dial": { "post": { "summary": "Dial a peer", "responses": {} } },

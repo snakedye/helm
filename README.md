@@ -1,132 +1,114 @@
-# HELM — The Next Generation UTXO Ledger
+# HELM
 
-## Introduction
-HELM is a compact UTXO ledger that ties transaction semantics to consensus via the Lead UTXO model. It includes a stack-based VM for programmable spending conditions and a Chained Mask Proof-of-Work for block production.
+HELM is a programmable UTXO ledger. Each Block spends and recreates a single
+Lead UTXO that holds the Mint Pool and sets the next Proof of Work challenge.
+Nodes select the chain with the greatest Cumulative Work.
 
-See [WHITEPAPER.md](./WHITEPAPER.md) for the full protocol rationale and design details.
+[Protocol](WHITEPAPER.md) · [Network Profile](helm-core/network.json) ·
+[Operations](docs/operations.md) · [Glossary](GLOSSARY.md) · [Decisions](docs/adr/)
 
-> [!NOTE]
-> AI is used in the development and coding of this project.
+**Upgrading from 0.2.x?** Start with fresh storage. This network has a different
+Genesis Block and consensus rules. Keep the previous data and keys separate.
+See [deployment and recovery](docs/operations.md) before running a public node.
 
-## Components
-- [helm](./) — Node binary. Boots and runs a local node, orchestrates networking, mempool, block assembly, consensus validation, and persistence.
-- [helm-core](./helm-core) — Core library. Defines blocks, transactions, the UTXO model, validation rules, and the VM used to enforce spending conditions.
-- [helm-net](./helm-net) — Networking layer. Implements libp2p-based peer discovery, gossip, mempool sync, and RPC endpoints consumed by the node.
-- [helm-db](./helm-db) — Storage backend. Durable store for blocks, indices, and UTXO state; intended to be the node's pluggable persistence layer.
-- [helm-cli](./helm-cli) — Command-line tools. Small utilities to inspect peers/state, construct and sign transactions, and broadcast them to a running node.
+## Run a local node
 
+The Docker image is the recommended way to run a node locally. It needs no Rust
+toolchain and stores the ledger under `/home/helm`. [Build from
+source](#build-from-source) when you need `helm-cli` or want to change the code.
 
-## Requirements
-- Rust (stable) + Cargo
-- `gcc` (for some deps)
+### Docker image (recommended)
 
-## Quick start
-
-Clone:
-```sh
-git clone https://github.com/snakedye/helm.git
-cd helm
-```
-
-## Build
-```sh
-cargo build --workspace --release
-```
-
-Build one crate:
-```sh
-cargo build -p helm --release
-```
-
-## Run (single node)
-1. Create a 32-byte secret (hex, 64 chars), e.g.:
-```sh
-openssl rand -hex 32
-```
-2. Export and run:
-```sh
-export HELM_SECRET_KEY=<your-64-hex>
-cargo run -p helm --release
-```
-
-## Docker
-
-Build the image:
-```
-docker build -t helm .
-```
-
-Run a node:
-```
-docker run -d --name helm-node \
-  -e HELM_SECRET_KEY=$(openssl rand -hex 32) \
-  -e HELM_MINING_DIFFICULTY=20 \
-  -e HELM_MINING_LAZY=false \
-  -e HELM_API_BIND=0.0.0.0 \
-  -p 3333:3333 \
-  helm
-```
-
-The image sets `HELM_API_BIND=127.0.0.1` by default. Override it (as above) only
-when a reverse proxy provides authentication and TLS, since token auth is not
-implemented yet.
-
-Override any configuration via environment variables or an env file:
-```
-docker run -d --name helm-node --env-file .env -p 3333:3333 helm
-```
-
-Persist chain data across restarts with a volume:
-```
-docker run -d --name helm-node \
-  -e HELM_SECRET_KEY=<your-64-hex> \
-  -p 3333:3333 \
-  -v helm-data:/home/helm \
-  helm
-```
-
-## Wallet HTTP API
-
-The node serves a wallet-facing HTTP API on `HELM_API_PORT` (default `3000`).
-It binds loopback by default. Token authentication is not implemented yet
-(see [ADR 0007](./docs/adr/0007-helm-api-token.md)); to expose it remotely, set
-`HELM_API_BIND` explicitly and put an authenticating, TLS-terminating reverse
-proxy in front of it.
-
-Stage 1 adds:
-
-- Transaction status, lookup, unspent outputs, validation, planning, and sighash.
-- Address balance, UTXOs, and V1/V2/V3 reads, plus address derivation.
-- Fee estimation and mempool statistics.
-- Latest block and block-by-hash reads.
-- JSON error envelopes, request IDs, CORS, per-IP rate limiting, body limits,
-  and timeouts.
-- A mempool spend index with fee-rate conflict priority and mining selection by
-  fee rate.
-- A shared block-acceptance path that quarantines the node instead of writing a
-  fork block. A quarantined node serves `/info`, `/version`, and
-  `/openapi.json` and returns `503 node_requires_reindex` elsewhere. Recovery is
-  deleting `HELM_INDEX_DB_PATH` and resyncing.
-- `GET /openapi.json` describes the HTTP surface.
-
-Request hardening is configured with `HELM_API_BIND`, `HELM_API_CORS_ORIGINS`,
-`HELM_API_RATE_LIMIT_PER_MIN`, `HELM_API_MAX_BODY_BYTES`, `HELM_API_TIMEOUT_SECS`,
-and `HELM_MIN_RELAY_FEE_RATE`. See [.env.template](./.env.template).
-
-The end-to-end wallet API tests are ignored by default:
+[`compose.yaml`](compose.yaml) runs the node from the local `.env`. Create
+`.env` from [`.env.template`](.env.template) if it does not exist, then set
+`HELM_SECRET_KEY` to the output of `openssl rand -hex 32`.
 
 ```sh
-cargo build -p helm-cli
-cargo test -p helm --test api -- --ignored
+docker compose up -d --build
+docker compose logs -f helm-node
 ```
 
-## Notes
-- The node reads configuration from [.env](./.env.template) or environment variables.
-- Use `helm-cli` to inspect peers, construct and broadcast transactions:
+Compose reads `.env` and passes every `HELM_*` setting to the container. It
+maps `HELM_API_PORT` (3000 in the template) and `HELM_P2P_PORT` (9000) from the
+same file. The container needs `HELM_API_BIND=0.0.0.0` to accept traffic from
+the published port, so compose overrides the template's loopback value; the
+host mapping still binds the API to `127.0.0.1`. Other containers on the same
+network reach the API too, so treat them as trusted.
+
+The `helm-data` volume is mounted at `/home/helm`, so the relative
+`HELM_INDEX_DB_PATH` and `HELM_BLOCK_FILE` paths in `.env` stay inside the
+volume and survive `docker compose up -d` and `docker compose down`. The image
+carries the `helm` binary alone, so query the HTTP API from the host, or build
+the CLI and point it at the API port.
+
 ```sh
-cargo run -p helm-cli -- --help
+curl -s http://127.0.0.1:3000/info
+curl -s http://127.0.0.1:3000/supply
+curl -s http://127.0.0.1:3000/blocks/latest
 ```
 
-## Resources
-- [Bitcoin Whitepaper](https://bitcoin.org/bitcoin.pdf)
-- [HELM Whitepaper](./WHITEPAPER.md)
+Set `HELM_API_PORT` in `.env` to change the API port, and run
+`docker compose up -d` after editing `.env` to apply the change.
+
+### Build from source
+
+Install stable Rust, Cargo and a C toolchain. The CLI also needs the native
+TLS development libraries (on Debian, `pkg-config` and `libssl-dev`).
+Run these commands in a fresh checkout. The example keeps the node key in a
+private directory and disables automatic peer discovery.
+
+```sh
+cargo build --locked --workspace --release
+umask 077
+mkdir -p var/node
+test -s var/node/key || openssl rand -hex 32 > var/node/key
+export HELM_SECRET_KEY="$(cat var/node/key)"
+export HELM_INDEX_DB_PATH=./var/node/index.db
+export HELM_BLOCK_FILE=./var/node/blocks.dat
+export HELM_PEER_DISCOVERY=explicit
+./target/release/helm
+```
+
+In a second terminal, check the Network Identity and Tip.
+
+```sh
+./target/release/helm-cli http://127.0.0.1:3000 info
+./target/release/helm-cli http://127.0.0.1:3000 supply
+./target/release/helm-cli http://127.0.0.1:3000 block latest
+```
+
+An isolated node stays at Height zero until it receives or mines a Block. To
+mine locally, restart the source node with `HELM_MINING_ENABLED=true` and
+`HELM_MINING_LAZY=false`, or set those values in `.env` and run
+`docker compose up -d`. The default lazy miner waits for Transactions.
+
+The source node reads [`.env`](.env.template) in its working directory, and
+process variables override file values. Compose passes the repository `.env`
+to the container directly. **The HTTP API has no built-in authentication or
+TLS.** Keep it on loopback. `GET /openapi.json` lists the routes and schemas.
+
+## Develop
+
+| Crate | Responsibility |
+| --- | --- |
+| [helm](src) | Node startup, mining loop and wallet HTTP API |
+| [helm-core](helm-core) | Consensus, Transactions, VM and mining templates |
+| [helm-db](helm-db) | Block storage, canonical indexes and rollback |
+| [helm-net](helm-net) | Peer discovery, gossip, synchronization and Mempool |
+| [helm-cli](helm-cli) | Node queries, local signing and broadcast |
+
+Build both binaries before running the end-to-end tests. They use temporary
+storage, open local sockets and mine real Blocks.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+cargo build --locked --workspace
+cargo test --locked --workspace --all-features -- --include-ignored
+```
+
+[CI](.github/workflows/test.yml) also checks feature combinations, audits the
+lockfile and builds the [Docker image](Dockerfile).
+
+HELM is [MIT licensed](LICENSE). AI tools contribute to development.

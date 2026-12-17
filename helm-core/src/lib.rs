@@ -5,12 +5,18 @@ use serde::{Deserialize, Serialize};
 mod block;
 pub mod ledger;
 pub mod miner;
+pub mod network;
 mod transaction;
+pub mod validation;
 pub mod vm;
+pub mod work;
 
 pub use block::*;
 use const_hex as hex;
+pub use ledger::{BranchViewError, ReplayView};
+pub use network::{NetworkProfile, NetworkProfileParams};
 pub use transaction::*;
+pub use work::{CumulativeWork, WorkError};
 
 pub use ed25519_dalek::Signer;
 
@@ -87,51 +93,12 @@ pub fn mask_difficulty(mask: &[u8; 32]) -> u32 {
     mask.iter().map(|byte| byte.count_ones()).sum()
 }
 
-/// Calculate block reward using an asymptotic curve.
-pub fn calculate_reward(mask: &[u8; 32]) -> u64 {
-    const MAX_REWARD: u64 = 1_000_000;
-    const MIN_REWARD: u64 = 1;
-    // Every 32 bits halves the distance to the cap.
-    const HALF_LIFE: u32 = 32;
-
-    let difficulty = mask_difficulty(mask);
-
-    if difficulty == 0 {
-        return MIN_REWARD;
-    }
-
-    // Reward formula: MAX - (MAX - MIN) / 2^(difficulty / HALF_LIFE)
-    // We use u128 to ensure no overflows during intermediate calculations.
-    let range = (MAX_REWARD - MIN_REWARD) as u128;
-
-    // Integer division for the exponent
-    let exponent = difficulty / HALF_LIFE;
-    let remainder_bits = difficulty % HALF_LIFE;
-
-    // Calculate the divisor: 2^exponent
-    let divisor = match 1u128.checked_shl(exponent) {
-        Some(v) => v,
-        None => return MAX_REWARD, // If difficulty is extremely high, we are at the cap
-    };
-
-    // Calculate the base reduction (the "gap" we subtract from MAX)
-    // To make the curve smooth for EVERY bit (not just every 32 bits),
-    // we approximate the fractional part of the exponent.
-    // This reduces the gap by ~2.18% per bit (since 1.0218^32 ≈ 2)
-    // Using fixed-point: gap = gap * (100 - 2) / 100 for each remainder bit
-    let gap = (0..remainder_bits).fold(range / divisor, |gap, _| (gap * 978) / 1000);
-
-    let final_reward = MAX_REWARD.saturating_sub(gap as u64);
-
-    final_reward.max(MIN_REWARD)
-}
-
 /// Serialize a byte slice to a hexadecimal string.
 pub fn serialize_to_hex<S>(hash: &[u8], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    serializer.serialize_str(&hex::encode(hash))
+    hex::serde::no_prefix::serialize(hash, serializer)
 }
 
 /// Serialize a list of hashes to hexadecimal strings.
@@ -139,11 +106,13 @@ pub fn serialize_hashes_to_hex<S>(hashes: &[Hash], serializer: S) -> Result<S::O
 where
     S: serde::Serializer,
 {
-    hashes
-        .iter()
-        .map(hex::encode)
-        .collect::<Vec<_>>()
-        .serialize(serializer)
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(hashes.len()))?;
+    let mut buffer = hex::Buffer::<32>::new();
+    for hash in hashes {
+        seq.serialize_element(buffer.format(hash))?;
+    }
+    seq.end()
 }
 
 /// Deserialize a hexadecimal string into a fixed-size array.
@@ -151,8 +120,7 @@ pub fn deserialize_arr<'de, D, const N: usize>(deserializer: D) -> Result<[u8; N
 where
     D: serde::Deserializer<'de>,
 {
-    let s = String::deserialize(deserializer)?;
-    hex::decode_to_array(&s).map_err(serde::de::Error::custom)
+    hex::deserialize(deserializer)
 }
 
 /// Deserialize a list of hexadecimal strings into hashes.
@@ -160,10 +128,14 @@ pub fn deserialize_hashes_from_hex<'de, D>(deserializer: D) -> Result<Vec<Hash>,
 where
     D: serde::Deserializer<'de>,
 {
-    Vec::<String>::deserialize(deserializer)?
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct HexHash(#[serde(deserialize_with = "deserialize_arr")] Hash);
+
+    Ok(Vec::<HexHash>::deserialize(deserializer)?
         .into_iter()
-        .map(|s| hex::decode_to_array(&s).map_err(serde::de::Error::custom))
-        .collect()
+        .map(|hash| hash.0)
+        .collect())
 }
 
 /// Deserialize a hexadecimal string into a vector.
@@ -171,8 +143,7 @@ pub fn deserialize_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let s = String::deserialize(deserializer)?;
-    hex::decode(&s).map_err(serde::de::Error::custom)
+    hex::deserialize(deserializer)
 }
 
 impl<U, T> TryAsRef<U> for T
@@ -187,6 +158,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_lists_and_long_witnesses_keep_their_wire_format() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Fields {
+            #[serde(
+                serialize_with = "serialize_hashes_to_hex",
+                deserialize_with = "deserialize_hashes_from_hex"
+            )]
+            hashes: Vec<Hash>,
+            #[serde(
+                serialize_with = "serialize_to_hex",
+                deserialize_with = "deserialize_vec"
+            )]
+            witness: Vec<u8>,
+        }
+        let fields = Fields {
+            hashes: vec![[0xab; 32], [0; 32]],
+            witness: vec![0xcd; 1024],
+        };
+        let json = serde_json::to_string(&fields).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"hashes":["{}","{}"],"witness":"{}"}}"#,
+                "ab".repeat(32),
+                "00".repeat(32),
+                "cd".repeat(1024)
+            )
+        );
+        assert_eq!(serde_json::from_str::<Fields>(&json).unwrap(), fields);
+        assert!(serde_json::from_str::<Fields>(r#"{"hashes":["ff"],"witness":""}"#).is_err());
+    }
 
     /// Helper to create a mask with exactly `ones` bits set.
     /// Bits are filled starting from byte index 0, LSB-first within each byte.
@@ -203,84 +207,6 @@ mod tests {
             }
         });
         mask
-    }
-
-    #[test]
-    fn reward_all_zeros() {
-        // mask all zeros => difficulty = 0
-        let mask = [0u8; 32];
-        let reward = calculate_reward(&mask);
-        // expectation: reward = 1 (spam protection)
-        assert_eq!(reward, 1);
-    }
-
-    #[test]
-    fn reward_all_ones() {
-        // mask all ones => difficulty = 256
-        let mask = [0xFFu8; 32];
-        let reward = calculate_reward(&mask);
-        // difficulty = 256 -> reward = capped at MAX_REWARD
-        assert_eq!(reward, 996_094);
-    }
-
-    #[test]
-    fn reward_60_zeros() {
-        // difficulty = 60
-        let mask = mask_with_ones(60);
-        let reward = calculate_reward(&mask);
-        // difficulty = 60 -> reward = 731,812
-        assert_eq!(reward, 731_812);
-    }
-
-    #[test]
-    fn reward_68_zeros() {
-        // difficulty = 68
-        let mask = mask_with_ones(68);
-        let reward = calculate_reward(&mask);
-        // difficulty = 68 -> reward = 771,286
-        assert_eq!(reward, 771_286);
-    }
-
-    #[test]
-    fn reward_80_zeros() {
-        // difficulty = 80
-        let mask = mask_with_ones(80);
-        let reward = calculate_reward(&mask);
-        // difficulty = 80 -> reward = 824,876
-        assert_eq!(reward, 824_876);
-    }
-
-    // Additional checks matching the requested table
-    #[test]
-    fn reward_difficulty_16() {
-        let mask = mask_with_ones(16);
-        let reward = calculate_reward(&mask);
-        // difficulty = 16 -> reward = 299,485
-        assert_eq!(reward, 299_485);
-    }
-
-    #[test]
-    fn reward_difficulty_32() {
-        let mask = mask_with_ones(32);
-        let reward = calculate_reward(&mask);
-        // difficulty = 32 -> reward = 500,001
-        assert_eq!(reward, 500_001);
-    }
-
-    #[test]
-    fn reward_difficulty_48() {
-        let mask = mask_with_ones(48);
-        let reward = calculate_reward(&mask);
-        // difficulty = 48 -> reward = 649,746
-        assert_eq!(reward, 649_746);
-    }
-
-    #[test]
-    fn reward_difficulty_64() {
-        let mask = mask_with_ones(64);
-        let reward = calculate_reward(&mask);
-        // difficulty = 64 -> reward = 750,001
-        assert_eq!(reward, 750_001);
     }
 
     // ── matches_mask tests ──────────────────────────────────────────────

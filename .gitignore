@@ -1,6 +1,12 @@
-/target
+/target/
 .env
-.*.dat
-.*.db
+.env.*
+!.env.template
+*.dat
+*.db
+/var/
+.zed/
+.absolute-work/
 
-.zed
+# Local run data from retired tooling
+/docs/experiments/

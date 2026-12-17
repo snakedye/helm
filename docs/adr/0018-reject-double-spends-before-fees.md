@@ -19,8 +19,8 @@ Redb to reject the Block only while applying it. [Issue #74](https://github.com/
 - Add `TransactionError::DoubleSpend(OutputId)`.
 - `Transaction::verify` rejects repeated Output IDs within the Transaction
   before UTXO lookups and VM execution.
-- `Block::verify` rejects repeated Output IDs across all Inputs in the candidate
-  Block before Fee calculation and before consulting the Indexer.
+- `verify_candidate_block` rejects repeated Output IDs across all Inputs in the candidate
+  Block before Fee calculation and UTXO lookups.
 - Keep the Indexer's removal-based defensive check as a backstop.
 
 ## Consequences

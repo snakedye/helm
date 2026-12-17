@@ -17,20 +17,13 @@ a lead transaction.
 
 - `Transaction::verify` returns `TransactionError::MissingInputs` when both the
   input list and the output list are empty.
-- `Block::verify` returns `BlockError::TransactionError(MissingInputs)` when the
+- `verify_candidate_block` returns `BlockError::TransactionError(MissingInputs)` when the
   block has no transactions, before any caller indexes `transactions[0]`.
 
-Zero-input funding transactions that create at least one output remain valid.
-The genesis block and the bootstrap flow that starts a fresh chain rely on
-them; only a transaction that carries neither side is rejected.
+The pinned Genesis Transaction has no Inputs. A zero-input ordinary Transaction still has to balance, so it can create only zero-value Outputs.
 
 ## Consequences
 
 - The change is a coordinated upgrade: every node must run the new rules before
   the tightened blocks are relayed. There is no activation height.
-- The node version is bumped from `0.2.2` to `0.3.0` because this changes
-  validation behavior.
-- A block that was previously accepted with an empty lead transaction must not
-  exist on a live chain; nodes that stored one should reindex from peers.
-- The persisted fork-quarantine marker added by the wallet API work prevents
-  new corrupt blocks; this ADR only closes the empty-value gap at the core.
+- The [candidate validation rules](0013-native-proof-of-work-with-a-fixed-lutxo-covenant.md) apply on every branch. Rejected candidates leave the canonical state unchanged.

@@ -1,123 +1,123 @@
-# Experimental UTXO Payment Protocol (HELM)
+# HELM protocol
 
-## 1. Abstract
+HELM ties Proof of Work and issuance to a single unowned Output, the **Lead
+UTXO** (LUTXO). Every non-Genesis Block must consume its parent's LUTXO and
+create exactly one successor. This makes the remaining Mint Pool and the next
+Mining Challenge visible in the same UTXO Set as ordinary payments.
 
-HELM is a compact, experimental UTXO ledger and reference node designed to explore programmable outputs and an alternative PoW construction. Its primary innovations are: the Lead UTXO (LUTXO) — a single, mutable UTXO that represents the mint pool; a Chained Mask proof-of-work that lets miners encode future difficulty; and a stack-based virtual machine that enables expressive spending conditions. The goal is a simple, auditable economic model and an expressive, verifiable transaction environment.
+## Network Identity
 
-## 2. UTXO model & transaction rules
+The node compiles the [Network Profile](helm-core/network.json) into
+[`helm-core`](helm-core/src/network.rs). The Genesis Block has Version 1,
+a zero parent hash and one Transaction with no Inputs. Its single Version 0
+Output holds the entire initial supply, the initial Mask and a zero Nonce.
+Only Block Version 1 is valid.
 
-HELM follows the UTXO model: state is a set of unspent outputs, and transactions consume outputs (inputs) and produce new outputs.
+| Parameter | Value |
+| --- | --- |
+| Initial supply | 18,446,744,073,709,551,615 units |
+| Initial Mask | `0f` followed by 31 zero bytes, Difficulty 4 |
+| Maximum Difficulty | 256 |
+| Maximum increase per Block | 2 bits |
+| Reward cap and gap multiplier | 10,000,000 units and 61/64 |
+| Genesis Block Header hash | `77a082128134c5cdd35059ff6a17b3f60199d0f6e7a9c3485d0dc68d4c77d05f` |
+| Network Identity | `5fb5ddf274aac2ed9502a96d6ecf33d758ad015f267f2755c4e052bf16184253` |
 
-### 2.1 Transaction structure
+The Network Identity is BLAKE2s-256 of the following bytes in order. Integers
+are unsigned and big-endian. The domain separator is literal consensus data.
 
-Transactions contain inputs and outputs. Inputs reference previous outputs and must satisfy the spending conditions defined by those outputs (typically by presenting signatures and any required witness data). Outputs carry an amount and a spending condition (script/data) that determines how they may be spent in the future.
+```text
+"helm.revised.network-profile.v2" || initial_supply:u64 || initial_mask:32 bytes
+|| max_difficulty:u16 || max_increase:u16 || reward_cap:u64
+|| reward_num:u16 || reward_den:u16 || descendant_block_version:u8
+|| 0x01 || genesis_header_hash:32 bytes
+```
 
-### 2.2 Lead UTXO (LUTXO) model
+The byte `0x01` selects the supply semantics described below. Changing the
+Reward Curve can change the Network Identity even when Genesis is identical.
+Peers check the identity, and the Indexer records it alongside the storage schema.
 
-The Lead UTXO (LUTXO) is a designated UTXO that functions as the mutable mint pool for the network. It is created at chain start to represent the initial unmined supply and is subsequently spent by miners when claiming block rewards.
+## Transactions and spending
 
-Policy summary:
+An Output ID pairs the creating Transaction Hash with a zero-based byte index.
+A Transaction has at most 256 Inputs and 256 Outputs. It cannot be empty.
+Every Input must spend an existing UTXO in the candidate parent's view and
+satisfy its Spending Condition. A Block cannot spend the same Output ID twice
+or spend an Output it creates.
 
-- Each mined block consumes the prior block's LUTXO as part of the mining transaction.
-- A successful mining transaction creates a new LUTXO that carries the updated mint pool, the next mining challenge (mask), and the miner’s commitment/proof.
-- The new LUTXO amount is bounded by the previous supply, the miner reward, and collected fees. In equation form:
-  
-$$ S_{prev} - Reward \leq S_{next} \leq S_{prev} + \sum Fees $$
+| Output Version | Spending Condition |
+| --- | --- |
+| 0 | The Mining Transaction spends the parent LUTXO with a Sighash All Signature and recreates Version 0 at index 0. |
+| 1 | An Ed25519 Signature authorizes all Inputs and Outputs. The Address commits to the Public Key and Output Data. |
+| 2 | The VM executes the Script in Output Data. The Address serves as an index key unless the Script enforces it. |
+| 3 | The Address commits to the Public Key and Witness script. The script chooses the signature check. The creator chooses the Output Data independently. |
 
-Fees are the difference between input and output totals for non-mining transactions in a block; miners collect fees and may roll them back into the LUTXO to replenish the mint pool. The reference miner claims the collected fees in the same output as the block reward.
+The [VM](helm-core/src/vm/) decodes Scripts before execution and rejects
+malformed instructions. It limits Witnesses to 1,024 bytes and expanded Scripts
+to 1,048 operations. Covenants can inspect the spending Transaction's Outputs.
 
-### 2.3 Merkle commitment
+[Transaction hashing](helm-core/src/transaction.rs) includes Input references,
+Witnesses, Public Keys and Outputs. It excludes the dedicated Signature fields.
+The Block Header hashes the Version, parent hash and Merkle Root. A single leaf
+is its Transaction Hash. For multiple leaves, split the ordered list at
+`floor(n / 2)` and hash the concatenated left and right roots with BLAKE2s-256.
+The Block Virtual Size limit is 1,000,000.
 
-The block header commits to its transactions with a binary Merkle tree over their hashes. The construction is:
+## Chained Mask Proof of Work
 
-- zero transactions: the root is 32 zero bytes;
-- one transaction: the root is that transaction's hash;
-- more than one: split the list at `floor(n / 2)`, compute the left and right roots recursively, and set the root to `Blake2s256(left_root || right_root)`.
+The first Input of the first Transaction spends the parent LUTXO. Its first
+Output stores the next Mask in Output Data and the winning Nonce in the
+Output Commitment. The miner selects the Transactions, payouts and next Mask
+before searching for a Nonce.
 
-The last element is not duplicated when a level has an odd number of nodes. A Merkle proof is the list of sibling hashes from the leaf to the root, each tagged with whether it is the left or right sibling; verification recomputes the root in that order and compares it to the header.
+The Mining Root uses the same tree as the Merkle Root, with leaf zero replaced
+by the Mining Transaction Hash computed with a zero Nonce. This lets the miner
+vary the Nonce without rebuilding the tree. The final Block Header commits to
+the actual Nonce.
 
-## 3. Programmability: the HELM VM
+```text
+solution = BLAKE2s-256(parent_header_hash || miner_public_key || mining_root || nonce)
+(solution & parent_mask) == 0
+```
 
-HELM supports multiple script/logic versions:
+Each set bit in the parent Mask requires a zero in the solution. Solving
+Difficulty `d` takes an expected `2^d` attempts. The successor can announce
+any Mask with Difficulty up to `min(256, d + 2)`. A decrease can happen in
+one step. The reference miner repeats the parent Mask.
 
-- v1: simple public-key based spending (P2PKH-style).
-- v2: programmable bytecode for richer spending conditions.
-- v3: extends programmability with segregated witness semantics.
+## Supply Preservation
 
-The VM is intentionally compact and stack-based. It enables:
+Let `S` and `S'` be the parent and successor LUTXO amounts. Let `A` and `P`
+be the ordinary Input and Output totals of the Mining Transaction. Each other
+Transaction pays a nonnegative Fee equal to Inputs minus Outputs. Only validated
+Fees contribute to their sum `F`. [Block validation](helm-core/src/validation.rs)
+uses checked, widened arithmetic and requires both conditions.
 
-- deterministic script execution,
-- access to transaction-level context when needed,
-- programmable covenants and time/height checks,
-- extensibility for new opcodes or logic versions.
+```text
+S' + P = S + A + F
+S' >= max(0, S - R(d))
+```
 
-These capabilities allow common primitives (multisig, timelocks, atomic swap patterns) while preserving clear validation semantics.
+The Reward Curve uses the Difficulty just solved. Start with `gap = 10,000,000`.
+Repeat `gap = floor(gap × 61 / 64)` exactly `d` times. Then
+`R(d) = 10,000,000 - gap`. At Difficulty 4 the maximum issuance is 1,747,237.
+At Difficulty 0 it is zero, though Fees can still fund a payout.
 
-## 4. Consensus: Chained Mask Proof-of-Work
+Locked Supply is `S'`. The VM supply opcodes expose the value outside the Mint
+Pool, `initial_supply - locked_supply`, at the relevant Block on the branch.
+Historical Available Supply accumulates `max(0, S - S')` at every transition.
+Fees and ordinary contributions can replenish the pool. Releasing that value
+again can make the historical total exceed the initial supply.
 
-HELM defines mining as a mask-based proof: miners must produce a candidate that satisfies constraints encoded by a mask. Consensus is expressed through spending and creating the LUTXO within the transaction graph rather than a separate header-only construction.
+## Fork choice and settlement
 
-### 4.1 Mask concept and mining solution
+Genesis contributes zero work. Each descendant contributes exactly `2^d` for
+the Mask it solved. Full nodes retain valid competing branches and switch
+only for strictly greater Cumulative Work. A tie preserves the local Tip.
+Work totals use arbitrary precision and travel as decimal strings.
 
-At a high level:
-
-- A mask encodes which bits in a miner's candidate must be zero: each set bit adds one constraint, so more set bits imply a stricter challenge.
-- A miner's candidate (solution) is derived from the previous block context, the miner's identity (e.g., public key), a nonce-blinded Merkle root of the block, and an arbitrary nonce; this candidate is tested against the mask.
-- When a miner finds a valid candidate, they include the corresponding proof/commitment in the new LUTXO created by their mining transaction.
-
-This design makes the mining challenge part of the spending semantics: the LUTXO is unowned, so any key that satisfies the carried mask may spend it, and the miner publishes the proof as part of the new LUTXO.
-
-#### 4.1.1 Proof-of-Work Verification
-
-For a version 1 block:
-
-$$
-\text{hash}(H(B_{n-1}) \,\|\, pk \,\|\, \tilde{R} \,\|\, nonce) \land M = 0
-$$
-
-Where:
-
-- $H(B_{n-1})$ is the hash of the previous block,
-- $pk$ is the miner's public key,
-- $\tilde{R}$ is the mining root: the block's Merkle root with leaf 0 replaced by the mining template hash,
-- the mining template hash is the mining transaction's hash with the new LUTXO's nonce replaced by 32 zero bytes,
-- $nonce$ is an arbitrary value chosen by the miner,
-- $M$ is the mask defining the mining challenge,
-
-Version 0 blocks retain the legacy $\text{hash}(H(B_{n-1}) \,\|\, pk \,\|\, nonce)$ rule. In version 1, changing any transaction or the next mask changes $\tilde{R}$ and requires new work. Changing only the nonce leaves $\tilde{R}$ unchanged.
-
-Here $\land$ is bitwise AND. Every bit set in $M$ must be zero in the resulting hash, so the masked hash is all zeroes. This proves that the miner has met the required difficulty constraints. Difficulty is the number of set bits in $M$; the direction of the constraint (zero rather than one) does not change the difficulty.
-
-
-
-### 4.2 Difficulty and rewards (intuitive)
-
-Rewards follow an asymptotic curve: as the mask-imposed difficulty increases, the per-block reward approaches an upper cap; low or zero difficulty yields a minimal base reward (a spam-protection floor). The curve is shaped to provide diminishing marginal reward as difficulty grows — the intent is to balance miner incentives against block scarcity.
-
-Conceptually:
-- Difficulty is determined by how many constraints the mask imposes.
-- Higher difficulty → larger reward (up to a cap).
-- A zero-difficulty challenge returns a small minimum reward to discourage trivial blocks.
-
-The reward curve is governed by the asymptotic formula:
-
-$$
-R(d) = M - \left\lfloor \frac{M - m}{2^{\lfloor d / H \rfloor}} \cdot (0.978)^{d \bmod H} \right\rfloor,
-$$
-
-where d is the difficulty (number of constrained mask bits), M is the maximum reward, m is the minimum reward, and H is the half-life parameter.
-
-### 4.3 Chain selection
-
-The canonical chain is chosen by accumulated work: each block contributes work proportional to the difficulty it enforces, and the chain with the most total work is preferred. This is the usual “heaviest-chain” principle adapted to mask-based difficulties.
-
-### 4.4 Economic and security considerations
-
-- Miner-set difficulty is an economic lever: miners may adjust the next mask based on fee conditions and expected rewards.
-- A market for block inclusion (fees) interacts with miner choices: when fees are high, miners can safely increase difficulty to chase larger rewards.
-- Clients must follow confirmations/finality best practices: heavier cumulative work gives stronger safety against reorgs, but recent blocks remain probabilistic until sufficient work accumulates.
-
-Short risks to keep in mind:
-
-- Miner strategies that repeatedly seek extreme masks can affect block times; fee dynamics and reward shaping constrain incentives.
-- As with any PoW system, reorgs and selfish-mining vectors are possible; confirmation depth remains the recommended protection.
+The containing Block counts as the first Confirmation. A branch switch can
+remove a Transaction from the Canonical Chain. Check canonical settlement
+and credited work before acting on a payment. Height measures Blocks, and
+elapsed time varies with the chosen Masks and available hash rate.
+See [operational limits](docs/operations.md#launch-criteria).

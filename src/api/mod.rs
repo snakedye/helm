@@ -19,7 +19,7 @@ use axum::{
 };
 use dto::*;
 use helm_core::{
-    Hash, OutputId, Transaction, commitment,
+    Block, Hash, OutputId, Transaction, commitment,
     ledger::{OutputEntry, Query as LedgerQuery},
     sighash,
 };
@@ -141,15 +141,15 @@ fn map_rpc_error(err: &RpcError) -> ErrorMapping {
             "block_body_unavailable".into(),
             None,
         ),
-        RpcError::NodeRequiresReindex => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "node_requires_reindex".into(),
-            None,
-        ),
         RpcError::StatusWalkTooLong => (
             StatusCode::SERVICE_UNAVAILABLE,
             "status_walk_too_long".into(),
             None,
+        ),
+        RpcError::MissingParent(parent) => (
+            StatusCode::NOT_FOUND,
+            "block_not_found".into(),
+            Some(json!({ "parent_hash": const_hex::encode(parent) })),
         ),
         RpcError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request".into(), None),
         RpcError::ChannelClosed => (
@@ -312,15 +312,19 @@ fn cors_layer(config: &ApiConfig) -> CorsLayer {
 pub fn router(state: RpcClient, config: ApiConfig) -> Router {
     let limiter = Arc::new(Mutex::new(RateLimiter::new(config.rate_limit_per_min)));
 
-    #[allow(unused_mut)]
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/", get(root_handler))
         .route("/info", get(get_node_info))
+        .route("/supply", get(get_supply))
         .route(
             "/transactions/{tx_hash}/confirmations",
             get(get_confirmations),
         )
         .route("/transactions/{tx_hash}/block", get(get_block_from_tx_id))
+        .route(
+            "/transactions/{tx_hash}/settlement",
+            get(get_transaction_settlement),
+        )
         .route(
             "/transactions/{tx_hash}/status",
             get(get_transaction_status),
@@ -342,7 +346,9 @@ pub fn router(state: RpcClient, config: ApiConfig) -> Router {
         .route("/addresses", post(derive_address))
         .route("/addresses/{address}", get(get_address_summary))
         .route("/addresses/{address}/utxos", get(get_address_utxos))
+        .route("/blocks", post(submit_block))
         .route("/blocks/latest", get(get_latest_block))
+        .route("/blocks/{hash}/body", get(get_block_body))
         .route("/blocks/{hash}", get(get_block))
         .route("/peers", get(get_peers))
         .route("/peers/dial", post(dial_peer))
@@ -352,18 +358,19 @@ pub fn router(state: RpcClient, config: ApiConfig) -> Router {
     // Deterministic slow handler for the timeout test. Debug builds only, and
     // only when explicitly enabled.
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var("HELM_TEST_SLOW_HANDLER_MS")
+    let router = match std::env::var("HELM_TEST_SLOW_HANDLER_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
-        router = router.route(
+        Some(ms) => router.route(
             "/__test/slow",
             get(move || async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 "slow"
             }),
-        );
-    }
+        ),
+        None => router,
+    };
 
     router
         .with_state(state)
@@ -385,13 +392,13 @@ async fn root_handler() -> &'static str {
 
 async fn get_node_info(State(client): State<RpcClient>) -> Result<Response, ApiError> {
     let info = client.get_node_info().await?;
-    if info.status == protocol::NodeStatus::Quarantined {
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(info)).into_response();
-        response.extensions_mut().insert(StructuredBody);
-        Ok(response)
-    } else {
-        Ok(Json(info).into_response())
-    }
+    Ok(Json(info).into_response())
+}
+
+async fn get_supply(
+    State(client): State<RpcClient>,
+) -> Result<Json<protocol::SupplyInfo>, ApiError> {
+    Ok(Json(client.get_supply().await?))
 }
 
 #[derive(Serialize)]
@@ -432,6 +439,14 @@ async fn get_transaction_status(
     Ok(Json(client.get_transaction_status(tx_hash).await?))
 }
 
+async fn get_transaction_settlement(
+    State(client): State<RpcClient>,
+    ApiPath(tx_hash_hex): ApiPath<String>,
+) -> Result<Json<protocol::TransactionSettlement>, ApiError> {
+    let tx_hash = parse_hash(&tx_hash_hex)?;
+    Ok(Json(client.get_transaction_settlement(tx_hash).await?))
+}
+
 async fn get_transaction_outputs(
     State(client): State<RpcClient>,
     ApiPath(tx_hash_hex): ApiPath<String>,
@@ -455,6 +470,21 @@ async fn get_block(
 ) -> Result<Json<protocol::BlockSummary>, ApiError> {
     let hash = parse_hash(&block_hash_hex)?;
     Ok(Json(client.get_block_by_hash(hash).await?))
+}
+
+async fn submit_block(
+    State(client): State<RpcClient>,
+    ApiJson(block): ApiJson<Block>,
+) -> Result<Json<protocol::BlockSubmission>, ApiError> {
+    Ok(Json(client.submit_block(block).await?))
+}
+
+async fn get_block_body(
+    State(client): State<RpcClient>,
+    ApiPath(block_hash_hex): ApiPath<String>,
+) -> Result<Json<Block>, ApiError> {
+    let hash = parse_hash(&block_hash_hex)?;
+    Ok(Json(client.get_block_body(hash).await?))
 }
 
 async fn get_latest_block(
@@ -590,9 +620,6 @@ async fn send_raw_tx(
 
 async fn get_peers(State(client): State<RpcClient>) -> Result<Json<PeerList>, ApiError> {
     let info = client.get_node_info().await?;
-    if info.status == protocol::NodeStatus::Quarantined {
-        return Err(ApiError::Rpc(RpcError::NodeRequiresReindex));
-    }
     Ok(Json(PeerList { peers: info.peers }))
 }
 

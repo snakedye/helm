@@ -1,0 +1,21 @@
+name: helm
+
+services:
+  helm-node:
+    build: .
+    image: helm:local
+    env_file: .env
+    environment:
+      # .env keeps the node API on loopback. The container must bind all its
+      # interfaces for the published host port to reach it; the host mapping
+      # below still restricts the API to loopback.
+      HELM_API_BIND: 0.0.0.0
+    working_dir: /home/helm
+    volumes:
+      - helm-data:/home/helm
+    ports:
+      - "127.0.0.1:${HELM_API_PORT:-3000}:${HELM_API_PORT:-3000}"
+      - "${HELM_P2P_PORT:-9000}:${HELM_P2P_PORT:-9000}"
+
+volumes:
+  helm-data:

@@ -112,7 +112,7 @@ The one-based position of a **Public Key** in a **Multisig Policy**'s sorted key
 _Avoid_: key slot, signer number
 
 **Fee**:
-The value of a **Transaction**'s **Inputs** minus its **Outputs**, paid to the miner of the **Block** that includes it. The miner claims fees in the same output as the **Miner Reward**.
+The value of an ordinary **Transaction**'s **Inputs** minus its **Outputs**. Validated non-mining **Fees** are collected once per **Block** and may fund a mining payout or be returned to the **Mint Pool**; they cannot make an invalid **Transaction** valid.
 _Avoid_: commission, tip
 
 **Double Spend**:
@@ -172,23 +172,27 @@ The unmined supply held by the **LUTXO**. It shrinks by the **Miner Reward** on 
 _Avoid_: reserve, treasury
 
 **Locked Supply**:
-The amount held by the current **LUTXO**, i.e. the size of the **Mint Pool**.
+The amount held by the current **LUTXO**, i.e. the size of the **Mint Pool**. It is recorded directly as `locked_supply`.
 _Avoid_: balance, reserve
 
+**Value Outside the Mint Pool**:
+`initial_supply - locked_supply`: the present value that has left the **Mint Pool**, whether by issuance, **Fees**, or ordinary contributions. `OP_PUSH_SUPPLY` and `OP_SELF_SUPPLY` expose this branch-relative quantity. It is distinct from historical issuance after recycling.
+_Avoid_: circulating supply, total supply, money supply
+
 **Available Supply**:
-The **Indexer**'s running total of **Mint Pool** decreases since the **Genesis Block**.
+The historical cumulative net issuance from **Genesis**: the exact sum of `max(0, old_locked_supply - new_locked_supply)` over each **Block**. It can exceed the initial supply after **Fees** or ordinary inputs replenish the pool and value is released again. It is an explorer/metric quantity and is not the value exposed by the supply opcodes.
 _Avoid_: circulating supply, total supply, money supply
 
 **Miner Reward**:
-The newly issued amount paid to a **Block**'s miner, set by the **Reward Curve** from the **Mask**'s **Difficulty** and taken from the **Mint Pool**.
+The newly issued value paid to a **Block**'s miner, bounded by the **Reward Curve** `R(d)` from the solved **Mask**'s **Difficulty** `d` and by the available **Mint Pool**, and taken from that pool. Validated **Fees** and ordinary mining inputs are separate funding sources recorded apart from issuance.
 _Avoid_: block reward, subsidy, coinbase reward
 
 **Reward Curve**:
-The asymptotic function from a **Mask**'s **Difficulty** to the **Miner Reward**, with a minimum at zero difficulty and an upper cap.
+The exact integer function `R(d)` from a **Mask**'s **Difficulty** `d` to the maximum issuance ceiling, with `R(0) = 0`, deterministic floor rounding, and an upper cap. The profile fixes the recurrence and all integer parameters.
 _Avoid_: emission schedule
 
 **Supply Preservation**:
-The rule that a **Block**'s new **LUTXO** amount must fall between the previous amount minus the maximum reward and the previous amount plus collected **Fees**.
+The pair of checked Block rules `S' + P = S + A + F` and `S' >= max(0, S - R(d))`, where `S`/`S'` are parent/successor **LUTXO** amounts, `A` is the ordinary **Mining Transaction** input total, `P` is its ordinary output total excluding output 0, `d` is the solved **Difficulty**, and `F` is validated non-mining **Fees**. A Difficulty-0 **Block** may pay **Fees** but cannot net-draw from the pool.
 _Avoid_: inflation check, balance check
 
 ### Mempool and fees
@@ -235,14 +239,14 @@ _Avoid_: puzzle
 The **Transaction Hash** of a **Mining Transaction** with the new **LUTXO**'s **Output Commitment** replaced by 32 zero bytes. Blinding the **Nonce** breaks the circular dependency between mining and the **Merkle Root**.
 
 **Mining Root**:
-The **Merkle Root** whose leaf 0 is the **Mining Template Hash** and whose remaining leaves are the other **Transaction Hashes**. Version 1 proof of work commits to it, binding the work to every **Block** field covered by those hashes except the **Nonce**.
+The **Merkle Root** whose leaf 0 is the **Mining Template Hash** and whose remaining leaves are the other **Transaction Hashes**. Proof of Work commits to it, binding the work to every **Block** field covered by those hashes except the **Nonce**.
 
 **Nonce**:
-The miner-chosen value combined with the previous **Block Header** hash, the miner's **Public Key**, and, in version 1, the **Mining Root** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
+The miner-chosen value combined with the previous **Block Header** hash, the miner's **Public Key**, and the **Mining Root** to produce a **Mining Solution**. It is stored in the new **LUTXO**'s **Output Commitment**.
 _Avoid_: counter, salt
 
 **Mining Solution**:
-The hash of the previous **Block Header** hash, the miner's **Public Key**, and the **Nonce** in version 0, with the **Mining Root** inserted before the **Nonce** in version 1, tested against the **Mask**.
+The BLAKE2s-256 hash of the parent **Block Header** hash, miner's **Public Key**, **Mining Root** and **Nonce**, concatenated in that order and tested against the parent **Mask**.
 _Avoid_: proof, hash attempt
 
 **Proof of Work**:
@@ -250,8 +254,19 @@ A **Mining Solution** that satisfies the **Mask**; publishing it in the new **LU
 _Avoid_: puzzle solution
 
 **Cumulative Work**:
-The sum over a chain of `2^Difficulty` per **Block**; the **Canonical Chain** is the chain with the greatest **Cumulative Work**.
+The exact sum over a chain of `2^Difficulty` per **Block**; the **Genesis Block** contributes zero work and each descendant contributes `2^d` for the **Difficulty** it solved. The **Canonical Chain** is the chain with the greatest **Cumulative Work**. The wire format uses an exact decimal string, including for totals above 256 bits.
 _Avoid_: chain weight, total difficulty
+
+**Network Profile**:
+The set of consensus parameters: initial supply, initial **Mask**, upper **Difficulty** bound, per-Block increase cap, **Reward Curve** parameters, and descendant **Block** version. A profile derives and verifies its own **Genesis Block** and **Network Identity**.
+_Avoid_: network config, chain params
+
+**Network Identity**:
+The derived `network_id`, `Blake2s256` over the canonical bytes of the **Network Profile** including the derived **Genesis Block** Header hash. Distinct consensus parameters produce distinct identities and peers reject cross-profile messages.
+_Avoid_: chain id, magic number
+
+**Network Name**:
+The optional peer gossip namespace configured through `HELM_GOSSIP_NAMESPACE` and reported as `network_name` by the API. The gossip topic is the **Network Identity** in hex, with the namespace and `/` prepended when configured. A given **Network Profile** can be used under multiple Network Names.
 
 ### Scripting and validation
 
